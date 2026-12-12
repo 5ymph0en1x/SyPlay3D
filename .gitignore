@@ -1,0 +1,53 @@
+# Local builds and generated release assets
+/build/
+/out/
+/dist/
+/x64/
+/.vs/
+**/bin/
+**/obj/
+*.user
+*.suo
+*.pdb
+*.ilk
+*.obj
+*.lib
+*.exe
+*.dll
+*.addon64
+*.zip
+*.zip.sha256
+*.lnk
+*.dmp
+*.VC.db
+
+# External SDKs and local dependencies
+/third_party/
+/.venv/
+__pycache__/
+*.pyc
+
+# Personal game sessions, diagnostics and settings
+/captures/
+*.sj3d
+*.log
+**/Cyberpunk2077.json
+**/borrowed_mode.txt
+**/SyPlay3D.install
+**/sylc_jeux3d_installed.json
+**/ReShade*.ini
+**/UserSettings.json
+/diagnostics/
+
+# Local tools and secrets
+.env
+.env.*
+*.key
+*.pem
+*.pfx
+*.p12
+.vscode/
+.idea/
+.superpowers/
+Thumbs.db
+.DS_Store

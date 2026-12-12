@@ -1,0 +1,56 @@
+// What the add-on's two halves (Direct3D 11 and 12) share.
+#pragma once
+
+#include <windows.h>
+
+#include <atomic>
+#include <string>
+
+#include <reshade.hpp>
+
+#include "bridge/producer_base.h"
+#include "core/color_space.h"
+
+namespace sj3d {
+
+// Each thing is said once in ReShade's log: a game presents thousands of pictures.
+void say(reshade::log::level level, const std::string& text);
+
+double now_ms();
+
+// The bridge's name: "main", unless the settings say otherwise.
+std::wstring bridge_name();
+
+// The game's program, without its path.
+std::string program_name();
+
+ColorSpace color_space_of(reshade::api::swapchain* chain);
+
+// What the capture did with each picture, and what it cost the game.
+class Ledger {
+public:
+    // `copy_ms` is the part of the cost spent on the scene's depth.
+    const CaptureStats& add(Publish result, double cost_ms, double copy_ms, bool flat,
+                            bool apart);
+    // One line; its mean and its worst start again.
+    std::string text();
+
+private:
+    CaptureStats stats_;
+    double sum_ = 0, worst_ = 0, worst_copy_ = 0;
+    unsigned count_ = 0;
+};
+
+// An exception must never reach the game.
+template <class F>
+void guarded(F&& f) noexcept {
+    try {
+        f();
+    } catch (...) {
+    }
+}
+
+void register_d3d11();
+void register_d3d12();
+
+}  // namespace sj3d

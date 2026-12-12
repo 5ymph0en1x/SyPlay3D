@@ -1,0 +1,599 @@
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <functional>
+#include <cstdlib>
+#include <cstring>
+
+#include "check.h"
+#include "core/layout.h"
+#include "relief/packer.h"
+#include "relief_for_tests.h"
+#include "scene/scene.h"
+
+using namespace sj3d;
+using namespace sj3d::test;
+
+namespace {
+
+// A picture with one flat nearness, and colours that tell every column apart.
+struct Flat {
+    Texture color, depth;
+    Image image;
+    Flat(uint32_t w, uint32_t h, float q) {
+        image = {w, h, std::vector<uint8_t>(size_t(w) * h * 4)};
+        std::vector<float> z(size_t(w) * h, q);
+        for (uint32_t y = 0; y < h; ++y)
+            for (uint32_t x = 0; x < w; ++x) {
+                uint8_t* p = &image.px[(size_t(y) * w + x) * 4];
+                p[0] = uint8_t(x * 5);
+                p[1] = uint8_t(x / 2 + y);
+                p[2] = uint8_t(x * 3 + y * 7);
+                p[3] = 255;
+            }
+        color = make_texture(gpu().device.Get(), w, h, DXGI_FORMAT_R8G8B8A8_UNORM,
+                             D3D11_BIND_SHADER_RESOURCE, image.px.data(), w * 4);
+        depth = make_texture(gpu().device.Get(), w, h, DXGI_FORMAT_R32_FLOAT,
+                             D3D11_BIND_SHADER_RESOURCE, z.data(), w * 4);
+    }
+};
+
+Scene& scene() {
+    static Scene s(gpu().device.Get(), shaders());
+    return s;
+}
+
+constexpr uint32_t kW = 1280, kH = 720;
+constexpr float kScreen = 4.0f;   // metres
+
+// The scene's true distances stay under the comfort knee with these.
+ReliefSettings true_geometry(float relief) {
+    ReliefSettings s;
+    s.relief = relief;
+    s.convergence_q = Scene::nearness_of(kScreen);
+    s.soft = s.hard = 0.06f;
+    return s;
+}
+
+double psnr(double squared, double count) {
+    return count > 0 && squared > 0 ? 10.0 * std::log10(65025.0 * count / squared)
+                                    : 99.0;
+}
+
+struct Score {
+    double all = 0, contours = 0;   // dB, over what the game's picture shows
+    double hidden = 0;              // dB, over what it does not
+    double invented = 0;            // share of the picture
+};
+
+// `band` marks the pixels within four columns of a contour of the TRUE eye;
+// `judge` is the eye whose alpha says which pixels the picture did not show, the
+// same for every method compared.
+Score score(const Image& eye, const Image& truth, const std::vector<bool>& band,
+            const Image& judge) {
+    double s_all = 0, n_all = 0, s_band = 0, n_band = 0, s_hidden = 0, holes = 0;
+    for (size_t i = 0; i < size_t(eye.w) * eye.h; ++i) {
+        double e = 0;
+        for (int c = 0; c < 3; ++c) {
+            const double d = double(eye.px[4 * i + c]) - truth.px[4 * i + c];
+            e += d * d / 3.0;
+        }
+        if (judge.px[4 * i + 3] < 255) {
+            s_hidden += e;
+            ++holes;
+            continue;
+        }
+        s_all += e;
+        ++n_all;
+        if (band[i]) {
+            s_band += e;
+            ++n_band;
+        }
+    }
+    return {psnr(s_all, n_all), psnr(s_band, n_band), psnr(s_hidden, holes),
+            holes / (n_all + holes)};
+}
+
+std::vector<bool> contour_band(const std::vector<float>& q, uint32_t w, uint32_t h,
+                               float relief) {
+    const float px = relief * float(w) / Scene::nearness_of(kScreen);
+    std::vector<bool> band(size_t(w) * h);
+    for (int y = 0; y < int(h); ++y)
+        for (int x = 1; x + 2 < int(w); ++x) {
+            const float* r = &q[size_t(y) * w];
+            const float a = r[x - 1] * px, b = r[x] * px, c = r[x + 1] * px,
+                        d = r[x + 2] * px;
+            if (std::fabs(c - b) > 0.75f && std::fabs(2 * b - a - c) > 0.75f &&
+                std::fabs(2 * c - d - b) > 0.75f)
+                for (int k = (std::max)(x - 3, 0); k <= (std::min)(x + 4, int(w) - 1); ++k)
+                    band[size_t(y) * w + k] = true;
+        }
+    return band;
+}
+
+}  // namespace
+
+// ---- the test scene itself ----------------------------------------------------
+
+TEST(scene_depth_is_near_over_z_both_ways) {
+    SceneView v;
+    v.only_floor = true;
+    v.reversed = true;
+    scene().render(gpu().ctx.Get(), 64, 36, v);
+    const auto q = grab_floats(scene().depth().tex.Get());
+    v.reversed = false;
+    scene().render(gpu().ctx.Get(), 64, 36, v);
+    const auto hw = grab_floats(scene().depth().tex.Get());
+    // Bottom row: the ray leaves at (35.5 - 18) / 64 / focal downwards.
+    const float z = 1.2f / ((35.5f - 18.0f) / 64.0f / Scene::kFocal);
+    CHECK_MSG(std::fabs(q[35 * 64] - Scene::kNear / z) < 1e-6f, "%g", q[35 * 64]);
+    float gap = 0;
+    for (size_t i = 0; i < q.size(); ++i)
+        gap = (std::max)(gap, std::fabs(1.0f - hw[i] - q[i]));
+    CHECK_MSG(gap < 1e-6f, "%g", gap);
+    CHECK(q[0] == 0.0f && hw[0] == 1.0f);   // the sky
+}
+
+TEST(scene_true_eyes_follow_the_convention) {
+    // The crate's front, at 4.2 m, against the screen plane at 2 m, 4.2 m and
+    // 9 m: behind, on, and in front of the screen.
+    const auto crate_left_edge = [](float eye, float screen) {
+        SceneView v;
+        v.reversed = true;
+        v.eye_offset = eye;
+        v.screen_depth = screen;
+        scene().render(gpu().ctx.Get(), kW, kH, v);
+        const auto q = grab_floats(scene().depth().tex.Get());
+        const float want = Scene::nearness_of(4.2f);
+        const int y = int(kH / 2 + 0.9f / 4.2f * Scene::kFocal * kW);
+        for (int x = 1; x < int(kW); ++x)
+            if (std::fabs(q[size_t(y) * kW + x] - want) < 1e-5f) return x;
+        return -1;
+    };
+    const float b = 0.12f;
+    for (const float screen : {2.0f, 4.2f, 9.0f}) {
+        const int left = crate_left_edge(-b / 2, screen);
+        const int right = crate_left_edge(+b / 2, screen);
+        const float want = Scene::kFocal * b * (1 / 4.2f - 1 / screen) * kW;
+        CHECK_MSG(left > 0 && right > 0 && std::fabs(left - right - want) <= 1.5f,
+                  "screen %.1f m: %d - %d, want %.1f", screen, left, right, want);
+    }
+}
+
+// ---- the relief -----------------------------------------------------------------
+
+TEST(relief_zero_gives_the_picture_back) {
+    SceneView v;
+    v.reversed = v.hud = v.weapon = true;
+    scene().render(gpu().ctx.Get(), 640, 360, v);
+    const Image source = grab(scene().color().tex.Get());
+    ReliefSettings s;
+    s.relief = 0.0f;
+    const Rendered r = run(scene().color().srv.Get(), scene().depth().srv.Get(), true, s);
+    CHECK_MSG(worst(r.left, source) <= 1, "left: %d", worst(r.left, source));
+    CHECK_MSG(worst(r.right, source) <= 1, "right: %d", worst(r.right, source));
+}
+
+TEST(relief_flat_picture_moves_as_a_whole) {
+    ReliefSettings s;
+    s.relief = 0.05f;            // 16 px of 320
+    s.convergence_q = 0.1f;
+    s.soft = s.hard = 0.06f;
+    struct { float q; int shift; } const cases[] = {
+        {0.0f, -8}, {0.1f, 0}, {0.15f, 4},   // D = 16 * (q / q0 - 1), halved
+    };
+    for (const auto& c : cases) {
+        const Flat flat(320, 8, c.q);
+        const Rendered r = run(flat.color.srv.Get(), flat.depth.srv.Get(), true, s);
+        int off = 0;
+        for (int x = 20; x < 300; ++x)
+            for (int k = 0; k < 3; ++k) {
+                off = (std::max)(off, std::abs(r.left.at(x + c.shift, 3)[k] -
+                                               flat.image.at(x, 3)[k]));
+                off = (std::max)(off, std::abs(r.right.at(x - c.shift, 3)[k] -
+                                               flat.image.at(x, 3)[k]));
+            }
+        CHECK_MSG(off <= 1, "q %.2f: off by %d codes", c.q, off);
+    }
+}
+
+TEST(relief_near_object_never_exceeds_the_comfort_limit) {
+    ReliefSettings s;            // the defaults
+    for (const float q : {0.02f, 0.1f, 0.5f, 1.0f}) {
+        const Flat flat(640, 8, q);
+        const Rendered r = run(flat.color.srv.Get(), flat.depth.srv.Get(), true, s);
+        const float d = r.disparity[640 * 3 + 320] / 640.0f;
+        CHECK_MSG(d <= s.hard && d >= -s.relief, "q %.2f: %.4f", q, d);
+        CHECK(r.left.at(320, 3)[3] == 255);
+    }
+}
+
+TEST(relief_a_fleeing_floor_is_never_cut) {
+    SceneView v;
+    v.only_floor = v.reversed = true;
+    v.screen_depth = kScreen;
+    scene().render(gpu().ctx.Get(), kW, kH, v);
+    const Rendered r = run(scene().color().srv.Get(), scene().depth().srv.Get(), true,
+                           true_geometry(0.02f));
+    int steps = 0, holes = 0;
+    const int side = 48;         // the picture's own sides are another matter
+    for (int y = 0; y < int(kH); ++y)
+        for (int x = side; x < int(kW) - side; ++x) {
+            steps += r.info[size_t(y) * kW + x] != 0;
+            holes += r.left.at(x, y)[3] < 255 || r.right.at(x, y)[3] < 255;
+        }
+    CHECK_MSG(steps == 0 && holes == 0, "%d steps, %d holes", steps, holes);
+    // ... and there was a floor: the sky at the top, the screen plane at the bottom.
+    CHECK(r.disparity[600] < -25.0f && r.disparity[(kH - 1) * kW + 600] > 0.5f);
+}
+
+TEST(relief_a_steep_wall_is_never_cut) {
+    // A wall whose disparity changes by 1.5 px per pixel: far over the step
+    // threshold, and still one surface.
+    const uint32_t w = 640, h = 8;
+    const Flat flat(w, h, 0.0f);
+    ReliefSettings s;
+    s.relief = 0.02f;
+    s.convergence_q = 0.01f;     // D = 12.8 * (q / 0.01 - 1) px
+    s.soft = s.hard = 0.06f;
+    std::vector<float> q(size_t(w) * h);
+    for (size_t i = 0; i < q.size(); ++i) {
+        const int x = int(i % w);
+        q[i] = 0.01f + 0.01f / 12.8f * 1.5f * float(std::clamp(x - 320, -8, 8));
+    }
+    const Texture depth = make_texture(gpu().device.Get(), w, h, DXGI_FORMAT_R32_FLOAT,
+                                       D3D11_BIND_SHADER_RESOURCE, q.data(), w * 4);
+    const Rendered r = run(flat.color.srv.Get(), depth.srv.Get(), true, s);
+    int cut = 0;
+    for (int x = 0; x < int(w); ++x) cut += r.info[3 * w + x] & 1;
+    CHECK_MSG(cut == 0, "%d steps", cut);
+}
+
+TEST(relief_is_the_same_with_either_depth) {
+    SceneView v;
+    v.weapon = true;
+    v.screen_depth = kScreen;
+    v.reversed = true;
+    scene().render(gpu().ctx.Get(), 640, 360, v);
+    const Rendered a = run(scene().color().srv.Get(), scene().depth().srv.Get(), true,
+                           ReliefSettings{});
+    v.reversed = false;
+    scene().render(gpu().ctx.Get(), 640, 360, v);
+    const Rendered b = run(scene().color().srv.Get(), scene().depth().srv.Get(), false,
+                           ReliefSettings{});
+    // Rounding may move a pixel sitting exactly on a threshold.
+    int off = 0;
+    for (size_t i = 0; i < a.left.px.size(); ++i)
+        off += std::abs(a.left.px[i] - b.left.px[i]) > 1 ||
+               std::abs(a.right.px[i] - b.right.px[i]) > 1;
+    CHECK_MSG(off < 40, "%d values differ", off);
+}
+
+TEST(relief_against_the_two_true_eyes) {
+    const float relief = 0.02f;
+    const float b = Scene::baseline_for(relief, kScreen);
+    SceneView v;
+    v.screen_depth = kScreen;
+    v.reversed = true;
+    Image truth[2];
+    std::vector<bool> band[2];
+    for (int eye = 0; eye < 2; ++eye) {
+        v.eye_offset = eye == 0 ? -b / 2 : b / 2;
+        scene().render(gpu().ctx.Get(), kW, kH, v);
+        truth[eye] = grab(scene().color().tex.Get());
+        band[eye] = contour_band(grab_floats(scene().depth().tex.Get()), kW, kH, relief);
+    }
+    v.eye_offset = 0.0f;
+    scene().render(gpu().ctx.Get(), kW, kH, v);
+    const Image source = grab(scene().color().tex.Get());
+
+    const Rendered reference = run(scene().color().srv.Get(),
+                                   scene().depth().srv.Get(), true,
+                                   true_geometry(relief));
+    const auto judge = [&](const char* name, const ReliefSettings& s) {
+        const Rendered r = run(scene().color().srv.Get(), scene().depth().srv.Get(),
+                               true, s);
+        const Score l = score(r.left, truth[0], band[0], reference.left);
+        const Score e = score(r.right, truth[1], band[1], reference.right);
+        std::printf("    %-12s seen %.1f / %.1f dB, contours %.1f / %.1f dB, "
+                    "hidden %.1f / %.1f dB (%.2f / %.2f %%)\n",
+                    name, l.all, e.all, l.contours, e.contours, l.hidden, e.hidden,
+                    100 * l.invented, 100 * e.invented);
+        if (const char* out = std::getenv("SJ3D_TEST_OUT")) {
+            const std::filesystem::path dir(out);
+            save_png(dir / (std::string(name) + "_left.png"), kW, kH, r.left.px.data());
+            save_png(dir / (std::string(name) + "_right.png"), kW, kH,
+                     r.right.px.data());
+        }
+        return Score{(std::min)(l.all, e.all), (std::min)(l.contours, e.contours),
+                     (std::min)(l.hidden, e.hidden), (std::max)(l.invented, e.invented)};
+    };
+    if (const char* out = std::getenv("SJ3D_TEST_OUT")) {
+        const std::filesystem::path dir(out);
+        save_png(dir / "truth_left.png", kW, kH, truth[0].px.data());
+        save_png(dir / "truth_right.png", kW, kH, truth[1].px.data());
+        save_png(dir / "source.png", kW, kH, source.px.data());
+    }
+    ReliefSettings s = true_geometry(relief);
+    const Score ours = judge("two_layers", s);
+    s.two_layers = false;
+    const Score hard = judge("hard_cut", s);
+    s.fixed_point = true;
+    const Score former = judge("fixed_point", s);
+    CHECK(ours.all >= 32.0);
+    CHECK(ours.contours > former.contours + 3.0);
+    CHECK(ours.contours > hard.contours);
+    CHECK(ours.invented < 0.05);
+    CHECK(ours.hidden > 22.0);            // invented, not wrong
+}
+
+// Where the game's picture had a contour, its far side keeps some of the near
+// side's colour. The near side moves away, and what was not taken back shows on
+// its own, in places where the true eye has nothing: that is what is judged here,
+// three pixels deep, for the contours crossed along a row and along a column.
+struct Residue {
+    std::vector<bool> beside, above;
+};
+Residue residue(const std::vector<float>& q, uint32_t w, uint32_t h, float relief,
+                float eye_sign) {
+    Residue r{std::vector<bool>(size_t(w) * h), std::vector<bool>(size_t(w) * h)};
+    const auto d = [&](int x, int y) {
+        return relief * float(w) * (q[size_t(y) * w + x] / Scene::nearness_of(kScreen) - 1);
+    };
+    const auto mark = [&](std::vector<bool>& where, int x, int y) {
+        const int at = int(std::lround(x + 0.5f * eye_sign * d(x, y)));
+        if (at >= 0 && at < int(w)) where[size_t(y) * w + at] = true;
+    };
+    for (int y = 4; y + 4 < int(h); ++y)
+        for (int x = 4; x + 4 < int(w); ++x)
+            for (const auto& [dx, dy] : {std::pair{1, 0}, {-1, 0}, {0, 1}, {0, -1}}) {
+                // From far to near, by more than any surface does here.
+                if (d(x + dx, y + dy) - d(x, y) < 3.0f) continue;
+                for (int k = 0; k < 3; ++k)
+                    if (std::fabs(d(x - k * dx, y - k * dy) - d(x, y)) < 3.0f)
+                        mark(dy ? r.above : r.beside, x - k * dx, y - k * dy);
+            }
+    for (size_t i = 0; i < r.above.size(); ++i)
+        if (r.beside[i]) r.above[i] = false;
+    return r;
+}
+
+TEST(relief_of_a_picture_smoothed_over_time) {
+    // Prey, December 2026: edges spread over three to four pixels, and a depth
+    // taken up to half a pixel away from where the colour says the edge is.
+    const float relief = 0.02f;
+    const float b = Scene::baseline_for(relief, kScreen);
+    const auto measure = [&](const ReliefSettings& s, const char* name) {
+        double sums[3] = {};
+        constexpr float kJitter[4][2] = {{0.4f, 0.4f}, {-0.4f, 0.3f}, {0.3f, -0.4f},
+                                         {-0.3f, -0.3f}};
+        for (const auto& jitter : kJitter) {
+            SceneView v;
+            v.screen_depth = kScreen;
+            v.reversed = true;
+            v.weapon = true;
+            v.spread = 2.2f;
+            Image truth[2];
+            for (int eye = 0; eye < 2; ++eye) {
+                v.eye_offset = eye == 0 ? -b / 2 : b / 2;
+                scene().render(gpu().ctx.Get(), kW, kH, v);
+                truth[eye] = grab(scene().color().tex.Get());
+            }
+            v.eye_offset = 0.0f;
+            v.jitter_x = jitter[0];
+            v.jitter_y = jitter[1];
+            scene().render(gpu().ctx.Get(), kW, kH, v);
+            const auto q = grab_floats(scene().depth().tex.Get());
+            const Rendered r = run(scene().color().srv.Get(), scene().depth().srv.Get(),
+                                   true, s);
+            for (int eye = 0; eye < 2; ++eye) {
+                const Image& got = eye ? r.right : r.left;
+                const Residue where = residue(q, kW, kH, relief, eye ? -1.0f : 1.0f);
+                const std::vector<bool> none(where.beside.size());
+                sums[0] += score(got, truth[eye], none, got).all / 8;
+                sums[1] += score(got, truth[eye], where.beside, got).contours / 8;
+                sums[2] += score(got, truth[eye], where.above, got).contours / 8;
+                if (const char* out = std::getenv("SJ3D_TEST_OUT"); out && &jitter == kJitter)
+                    save_png(std::filesystem::path(out) /
+                                 (std::string("smoothed_") + name + (eye ? "_right" : "_left") +
+                                  ".png"),
+                             kW, kH, got.px.data());
+            }
+        }
+        std::printf("    %-12s seen %.1f dB, left behind beside a contour %.1f dB, "
+                    "above or below one %.1f dB\n",
+                    name, sums[0], sums[1], sums[2]);
+        return std::array<double, 3>{sums[0], sums[1], sums[2]};
+    };
+    ReliefSettings s = true_geometry(relief);
+    const auto ours = measure(s, "two_layers");
+    s.two_layers = false;
+    const auto hard = measure(s, "hard_cut");
+    CHECK(ours[0] > hard[0]);
+    CHECK(ours[1] > 34.5 && ours[2] > 35.4);
+}
+
+// ---- the signals ------------------------------------------------------------------
+
+namespace {
+
+Image packed(Signal signal, const Texture& left, const Texture& right) {
+    Gpu& g = gpu();
+    static Packer packer(g.device.Get(), shaders());
+    const SignalLayout& l = layout_of(signal);
+    const Texture target =
+        make_texture(g.device.Get(), l.width, l.height,
+                     DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, D3D11_BIND_RENDER_TARGET);
+    packer.render(g.ctx.Get(), target.rtv.Get(), signal, left.srv.Get(),
+                  right.srv.Get());
+    return grab(target.tex.Get());
+}
+
+Texture painted(uint32_t w, uint32_t h, uint32_t even, uint32_t odd) {
+    std::vector<uint32_t> px(size_t(w) * h);
+    for (size_t i = 0; i < px.size(); ++i) px[i] = ((i % w + i / w) & 1) ? odd : even;
+    return make_texture(gpu().device.Get(), w, h, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+                        D3D11_BIND_SHADER_RESOURCE, px.data(), w * 4);
+}
+
+constexpr uint32_t kRed = 0xFF0000FFu, kBlue = 0xFFFF0000u;
+
+}  // namespace
+
+TEST(pack_each_eye_fills_its_place_and_the_gap_is_black) {
+    const Texture red = painted(2560, 1440, kRed, kRed);
+    const Texture blue = painted(2560, 1440, kBlue, kBlue);
+    for (const Signal signal :
+         {Signal::Fp720, Signal::Fp1080, Signal::Tab1080, Signal::Sbs1080}) {
+        const SignalLayout& l = layout_of(signal);
+        const Image image = packed(signal, red, blue);
+        size_t wrong = 0;
+        for (int y = 0; y < l.height; ++y)
+            for (int x = 0; x < l.width; ++x) {
+                const auto in = [&](const Rect& r) {
+                    return x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h;
+                };
+                const uint8_t* p = image.at(x, y);
+                const int red_want = in(l.eye[0]) ? 255 : 0;
+                const int blue_want = in(l.eye[1]) ? 255 : 0;
+                wrong += p[0] != red_want || p[1] != 0 || p[2] != blue_want;
+            }
+        CHECK_MSG(wrong == 0, "%s: %zu pixels", l.name, wrong);
+    }
+}
+
+TEST(pack_fine_detail_does_not_flicker) {
+    // A one-pixel checkerboard halved: one even grey, the same light.
+    const Texture checker = painted(2560, 1440, 0xFF000000u, 0xFFFFFFFFu);
+    const Image image = packed(Signal::Fp720, checker, checker);
+    int lo = 255, hi = 0;
+    for (int y = 0; y < 720; ++y)
+        for (int x = 0; x < 1280; ++x) {
+            lo = (std::min)(lo, int(image.at(x, y)[0]));
+            hi = (std::max)(hi, int(image.at(x, y)[0]));
+        }
+    CHECK_MSG(hi - lo <= 1 && std::abs(lo - 188) <= 1, "%d..%d", lo, hi);
+}
+
+TEST(pack_same_size_is_exact) {
+    const Flat flat(1280, 720, 0.0f);
+    const Texture eye = make_texture(gpu().device.Get(), 1280, 720,
+                                     DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+                                     D3D11_BIND_SHADER_RESOURCE, flat.image.px.data(),
+                                     1280 * 4);
+    const Image image = packed(Signal::Fp720, eye, eye);
+    int off = 0;
+    for (int y = 0; y < 720; ++y)
+        for (int x = 0; x < 1280; ++x)
+            for (int c = 0; c < 3; ++c) {
+                off = (std::max)(off, std::abs(image.at(x, y)[c] - flat.image.at(x, y)[c]));
+                off = (std::max)(off,
+                                 std::abs(image.at(x, y + 750)[c] - flat.image.at(x, y)[c]));
+            }
+    CHECK_MSG(off <= 1, "%d codes", off);
+}
+
+namespace {
+
+// The nearness of the screen plane chosen for a picture made of two distances: `near_q`
+// over a box, `far_q` elsewhere.
+struct Gaze {
+    static constexpr int kW = 320, kH = 180;
+    ReliefRenderer renderer{gpu().device.Get(), shaders()};
+    ReliefSettings settings;
+    Gaze() {
+        settings.follow = true;
+        settings.convergence_q = 0.005f;
+    }
+    float look(const std::function<float(int, int)>& q, float ms = 0.0f,
+               DepthLayout layout = {true}) {
+        Gpu& g = gpu();
+        std::vector<float> depth(size_t(kW) * kH);
+        for (int y = 0; y < kH; ++y)
+            for (int x = 0; x < kW; ++x) depth[size_t(y) * kW + x] = q(x, y);
+        const std::vector<uint8_t> grey(depth.size() * 4, 128);
+        const Texture z = make_texture(g.device.Get(), kW, kH, DXGI_FORMAT_R32_FLOAT,
+                                       D3D11_BIND_SHADER_RESOURCE, depth.data(), kW * 4);
+        const Texture c = make_texture(g.device.Get(), kW, kH, DXGI_FORMAT_R8G8B8A8_UNORM,
+                                       D3D11_BIND_SHADER_RESOURCE, grey.data(), kW * 4);
+        renderer.render(g.ctx.Get(), c.srv.Get(), z.srv.Get(), layout, settings, ms);
+        D3D11_BUFFER_DESC d;
+        renderer.plane()->GetDesc(&d);
+        d.Usage = D3D11_USAGE_STAGING;
+        d.BindFlags = d.MiscFlags = 0;
+        d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        ComPtr<ID3D11Buffer> staging;
+        check(g.device->CreateBuffer(&d, nullptr, &staging), "staging");
+        g.ctx->CopyResource(staging.Get(), renderer.plane());
+        D3D11_MAPPED_SUBRESOURCE map;
+        check(g.ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &map), "map");
+        const float at = *static_cast<const float*>(map.pData);
+        g.ctx->Unmap(staging.Get(), 0);
+        return at;
+    }
+};
+
+bool about(float got, float wanted, float by = 0.1f) {
+    return got > wanted * (1 - by) && got < wanted * (1 + by);
+}
+
+}  // namespace
+
+TEST(relief_screen_goes_where_one_looks) {
+    Gaze g;
+    const auto all = [](float q) { return [q](int, int) { return q; }; };
+    // A wall, near or not: the screen is on it.
+    for (const float q : {0.004f, 0.012f, 0.06f}) {
+        g.renderer.restart();
+        const float at = g.look(all(q));
+        CHECK_MSG(about(at, q), "%g for %g", at, q);
+    }
+    // Not further than three times its natural place, nor for a sky alone.
+    for (const float q : {0.0f, 0.0002f}) {
+        g.renderer.restart();
+        CHECK(about(g.look(all(q)), 0.005f / 3, 0.01f));
+    }
+    // Near walls on both sides of an avenue: they come out, but comfortably.
+    g.renderer.restart();
+    const auto street = [](int x, int) { return x < 48 || x >= 272 ? 0.02f : 0.001f; };
+    const float at = g.look(street);
+    CHECK_MSG(about(at, 0.02f / 1.65f), "%g", at);
+    // A weapon in the hands is not what one looks at ...
+    g.renderer.restart();
+    const auto armed = [](int x, int y) { return x > 180 && y > 100 ? 0.08f : 0.004f; };
+    CHECK_MSG(about(g.look(armed), 0.004f), "%g", g.look(armed));
+    // ... even when the game says so itself.
+    g.renderer.restart();
+    const auto own = [](int x, int y) { return x > 180 && y > 100 ? 0.95f : 0.004f; };
+    CHECK(about(g.look(own, 0, {true, 0.9f, 1.0f}), 0.004f));
+    // What the player asks for on top of it.
+    g.renderer.restart();
+    g.settings.closer = 2.0f;
+    CHECK(about(g.look(all(0.006f)), 0.012f));
+    // And when it must not follow, nothing moves.
+    g.settings.follow = false;
+    CHECK(g.look(all(0.06f)) == 0.005f);
+}
+
+TEST(relief_screen_moves_without_a_jump) {
+    Gaze g;
+    const auto all = [](float q) { return [q](int, int) { return q; }; };
+    CHECK(about(g.look(all(0.004f)), 0.004f));
+    // A little nearer: not followed, the scene stays still.
+    float at = g.look(all(0.004f));
+    CHECK(g.look(all(0.00425f), 40.0f) == at);
+    // Much nearer: most of the way in half a second, never past it, never back.
+    int steps = 0;
+    for (float was = at; steps < 12; ++steps, was = at) {
+        at = g.look(all(0.03f), 40.0f);
+        CHECK(at > was && at <= 0.03f);
+        CHECK(at / was < 1.6f);
+    }
+    CHECK_MSG(at > 0.02f, "%g", at);
+    // Away again: without haste.
+    const float from = at;
+    for (int i = 0; i < 12; ++i) at = g.look(all(0.004f), 40.0f);
+    CHECK_MSG(at < from && at > 0.007f, "%g", at);
+    for (int i = 0; i < 100; ++i) at = g.look(all(0.004f), 40.0f);
+    CHECK_MSG(about(at, 0.004f, 0.15f), "%g", at);
+}

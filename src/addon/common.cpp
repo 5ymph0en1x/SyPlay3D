@@ -1,0 +1,108 @@
+#include "addon/common.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <set>
+
+#include "bridge/protocol.h"
+
+extern "C" __declspec(dllexport) const char* NAME = "SyPlay 3D";
+extern "C" __declspec(dllexport) const char* DESCRIPTION =
+    "Hands the game's pictures and the depth of their scene to the SyPlay 3D engine.";
+
+namespace sj3d {
+
+void say(reshade::log::level level, const std::string& text) {
+    static std::mutex mutex;
+    static std::set<std::string> said;
+    const std::lock_guard lock(mutex);
+    if (said.size() < 200 && said.insert(text).second)
+        reshade::log::message(level, text.c_str());
+}
+
+double now_ms() {
+    static const double per_ms = [] {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        return double(f.QuadPart) / 1000.0;
+    }();
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return double(t.QuadPart) / per_ms;
+}
+
+std::wstring bridge_name() {
+    char name[64] = "";
+    size_t size = sizeof name;
+    if (reshade::get_config_value(nullptr, "SJ3D", "Bridge", name, &size) && name[0])
+        return std::wstring(name, name + strnlen(name, sizeof name));
+    return kDefaultBridge;
+}
+
+std::string program_name() {
+    char path[MAX_PATH] = "";
+    GetModuleFileNameA(nullptr, path, MAX_PATH);
+    const char* file = std::strrchr(path, '\\');
+    return file ? file + 1 : path;
+}
+
+const CaptureStats& Ledger::add(Publish result, double cost_ms, double copy_ms, bool flat,
+                                bool apart) {
+    switch (result) {
+        case Publish::Done:
+            ++stats_.sent;
+            stats_.flat += flat;
+            stats_.apart += apart;
+            break;
+        case Publish::Busy: ++stats_.busy; break;
+        case Publish::Settling: ++stats_.settling; break;
+        case Publish::Failed: ++stats_.failed; break;
+        case Publish::Idle: break;
+    }
+    stats_.slow += cost_ms > 4.0;
+    stats_.mean_ms += 0.01f * (float(cost_ms) - stats_.mean_ms);
+    stats_.worst_us = uint32_t(cost_ms * 1000.0);
+    stats_.worst_copy_us = uint32_t(copy_ms * 1000.0);
+    sum_ += cost_ms;
+    ++count_;
+    if (cost_ms > worst_) {
+        worst_ = cost_ms;
+        worst_copy_ = copy_ms;
+    }
+    return stats_;
+}
+
+std::string Ledger::text() {
+    char line[200];
+    std::snprintf(line, sizeof line,
+                  "capture: %u sent, %u busy, %u settling, %u failed; %.3f ms each, worst %.3f "
+                  "(%.3f of it the depth's copy)\n",
+                  stats_.sent, stats_.busy, stats_.settling, stats_.failed,
+                  count_ ? sum_ / count_ : 0.0, worst_, worst_copy_);
+    sum_ = worst_ = worst_copy_ = 0;
+    count_ = 0;
+    return line;
+}
+
+ColorSpace color_space_of(reshade::api::swapchain* chain) {
+    switch (chain->get_color_space()) {
+        case reshade::api::color_space::hdr10_pq: return ColorSpace::Pq;
+        case reshade::api::color_space::scrgb: return ColorSpace::ScRgb;
+        default: return ColorSpace::Sdr;
+    }
+}
+
+}  // namespace sj3d
+
+BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        if (!reshade::register_addon(module)) return FALSE;
+        sj3d::register_d3d11();
+        sj3d::register_d3d12();
+    } else if (reason == DLL_PROCESS_DETACH) {
+        reshade::unregister_addon(module);
+    }
+    return TRUE;
+}

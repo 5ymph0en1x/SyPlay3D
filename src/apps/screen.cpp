@@ -1,0 +1,257 @@
+#include "apps/screen.h"
+
+#include "apps/nvidia_mode.h"
+#include "core/paths.h"
+
+#include <algorithm>
+#include <cstdarg>
+#include <cstdio>
+#include <cwchar>
+#include <filesystem>
+
+namespace sj3d {
+namespace {
+
+bool test_session = false;
+
+const wchar_t* note_path() {
+    static const auto file = captures() / L"borrowed_mode.txt";
+    return file.c_str();
+}
+
+unsigned long long monitor_id(const wchar_t* device) {
+    DISPLAY_DEVICEW monitor = {};
+    monitor.cb = sizeof monitor;
+    if (!EnumDisplayDevicesW(device, 0, &monitor, EDD_GET_DEVICE_INTERFACE_NAME) ||
+        !monitor.DeviceID[0]) return 0;
+    // Keep hardware paths out of settings and the command line.
+    unsigned long long id = 14695981039346656037ull;
+    for (const wchar_t* p = monitor.DeviceID; *p; ++p) id = (id ^ *p) * 1099511628211ull;
+    return id;
+}
+
+bool same_timing(const DEVMODEW& a, const DEVMODEW& b) {
+    return a.dmPelsWidth == b.dmPelsWidth && a.dmPelsHeight == b.dmPelsHeight &&
+           a.dmDisplayFrequency == b.dmDisplayFrequency;
+}
+
+}  // namespace
+
+void disable_test_journal() { test_session = true; }
+
+void journal(const char* format, ...) {
+    if (test_session) return;
+    static std::FILE* const file = [] {
+        std::filesystem::create_directories(captures());
+        return _wfopen((captures() / L"engine.log").c_str(), L"ab");
+    }();
+    if (!file) return;
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    std::fprintf(file, "%04d-%02d-%02d %02d:%02d:%02d  ", t.wYear, t.wMonth, t.wDay, t.wHour,
+                 t.wMinute, t.wSecond);
+    va_list args;
+    va_start(args, format);
+    std::vfprintf(file, format, args);
+    va_end(args);
+    std::fputc('\n', file);
+    std::fflush(file);
+}
+
+bool Screen::look() {
+    DEVMODEW now = {};
+    now.dmSize = sizeof now;
+    if (!EnumDisplaySettingsW(device, ENUM_CURRENT_SETTINGS, &now)) return false;
+    mode = now;
+    for (const Screen& s : screens())
+        if (!wcscmp(s.device, device) && identity == s.identity && main == s.main) {
+            place = s.place;
+            return true;
+        }
+    return false;
+}
+
+std::vector<Screen> screens() {
+    std::vector<Screen> all;
+    EnumDisplayMonitors(
+        nullptr, nullptr,
+        [](HMONITOR monitor, HDC, LPRECT, LPARAM out) -> BOOL {
+            MONITORINFOEXW info = {};
+            info.cbSize = sizeof info;
+            Screen s = {};
+            s.mode.dmSize = sizeof s.mode;
+            if (GetMonitorInfoW(monitor, &info) &&
+                EnumDisplaySettingsW(info.szDevice, ENUM_CURRENT_SETTINGS, &s.mode)) {
+                s.place = info.rcMonitor;
+                s.main = (info.dwFlags & MONITORINFOF_PRIMARY) != 0;
+                wcscpy_s(s.device, info.szDevice);
+                s.identity = monitor_id(s.device);
+                reinterpret_cast<std::vector<Screen>*>(out)->push_back(s);
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&all));
+    std::sort(all.begin(), all.end(), [](const Screen& a, const Screen& b) {
+        return a.main != b.main ? a.main : a.place.left < b.place.left;
+    });
+    return all;
+}
+
+double true_rate(int hz) {
+    return hz > 1 && ((hz + 1) % 24 == 0 || (hz + 1) % 30 == 0) ? (hz + 1) * 1000.0 / 1001.0
+                                                              : double(hz);
+}
+
+namespace {
+
+// Among all the modes the driver has for it, announced by the monitor or not.
+bool find_mode(const Screen& screen, int width, int height, int hz, DEVMODEW& out) {
+    bool found = false;
+    DEVMODEW m = {};
+    m.dmSize = sizeof m;
+    for (DWORD i = 0; EnumDisplaySettingsExW(screen.device, i, &m, EDS_RAWMODE); ++i) {
+        const int rate = int(m.dmDisplayFrequency);
+        if (int(m.dmPelsWidth) != width || int(m.dmPelsHeight) != height ||
+            (m.dmDisplayFlags & DM_INTERLACED) || m.dmBitsPerPel != screen.mode.dmBitsPerPel ||
+            (rate != hz && !(hz == 24 && rate == 23)))
+            continue;
+        if (!found || rate == hz) out = m;
+        found = true;
+    }
+    return found;
+}
+
+bool set_mode(Screen& screen, DEVMODEW mode) {
+    if (screen.main || !screen.look()) return false;
+    // Its timing only: the place and the rotation of a listed mode are not the screen's.
+    mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY |
+                    DM_DISPLAYFLAGS;
+    LONG r = ChangeDisplaySettingsExW(screen.device, &mode, nullptr, CDS_TEST, nullptr);
+    if (r == DISP_CHANGE_SUCCESSFUL)
+        r = ChangeDisplaySettingsExW(screen.device, &mode, nullptr, CDS_UPDATEREGISTRY, nullptr);
+    journal("%ls to %lux%lu at %lu Hz: %ld", screen.device, mode.dmPelsWidth, mode.dmPelsHeight,
+            mode.dmDisplayFrequency, r);
+    screen.look();
+    return r == DISP_CHANGE_SUCCESSFUL;
+}
+
+// What was borrowed, and from which screen.
+bool read_note(wchar_t (&device)[32], int& w, int& h, int& hz, unsigned long long& id) {
+    std::FILE* note = _wfopen(note_path(), L"rb");
+    if (!note) return false;
+    id = 0;
+    const bool read = std::fwscanf(note, L"%31ls %d %d %d %llu", device, &w, &h, &hz, &id) >= 4;
+    std::fclose(note);
+    return read;
+}
+
+}  // namespace
+
+void return_forgotten_mode() {
+    // Held as long as this program runs: it says that an engine is at work.
+    static HANDLE at_work = nullptr;
+    at_work = CreateMutexW(nullptr, FALSE, L"Local\\SyLCJeux3D.engine");
+    if (!at_work || GetLastError() == ERROR_ALREADY_EXISTS) return;
+    wchar_t device[32] = L"";
+    int w = 0, h = 0, hz = 0;
+    unsigned long long id;
+    if (!read_note(device, w, h, hz, id)) return;
+    for (Screen& s : screens()) {
+        DEVMODEW mode;
+        if (s.main || (id ? s.identity != id : wcscmp(s.device, device) != 0) ||
+            !find_mode(s, w, h, hz, mode)) continue;
+        if (!same_timing(mode, s.mode) && !set_mode(s, mode)) continue;
+        DeleteFileW(note_path());
+        std::printf("a screen had been left in a borrowed mode: it is back at %dx%d, %d Hz\n", w,
+                    h, hz);
+    }
+}
+
+BorrowedMode::BorrowedMode(Screen& screen) : screen_(screen), before_(screen.mode) {}
+
+BorrowedMode::~BorrowedMode() { restore(); }
+
+bool BorrowedMode::restore() {
+    if (!borrowed_) return true;
+    borrowed_ = false;
+    if (set_mode(screen_, before_)) {
+        DeleteFileW(note_path());
+        return true;
+    }
+    // Keep the recovery note if, for example, the projector was unplugged.
+    std::printf("the screen could not be given back its mode\n");
+    return false;
+}
+
+bool BorrowedMode::want(int width, int height, int hz) {
+    DEVMODEW mode;
+    if (!find_mode(screen_, width, height, hz ? hz : int(before_.dmDisplayFrequency), mode)) {
+        std::printf("this screen has no %dx%d mode at %d Hz: it stays in %dx%d at %d Hz\n", width,
+                    height, hz, screen_.width(), screen_.height(), screen_.hz());
+        return false;
+    }
+    wanted_ = mode;
+    again_ = 0;
+    if (same_timing(mode, screen_.mode)) return true;
+    if (!borrowed_) {
+        wchar_t device[32];
+        int w, h, at;
+        unsigned long long id;
+        if (read_note(device, w, h, at, id)) return false;
+        std::filesystem::create_directories(captures());
+        std::FILE* note = _wfopen(note_path(), L"wbx");
+        if (!note) return false;
+        const int chars = std::fwprintf(note, L"%ls %lu %lu %lu %llu\n", screen_.device,
+            before_.dmPelsWidth, before_.dmPelsHeight, before_.dmDisplayFrequency, screen_.identity);
+        if (std::fclose(note) || chars <= 0) {
+            DeleteFileW(note_path());
+            return false;
+        }
+    }
+    if (!set_mode(screen_, mode)) {
+        std::printf("the screen refused %dx%d at %d Hz\n", width, height, hz);
+        if (!borrowed_) DeleteFileW(note_path());
+        return false;
+    }
+    borrowed_ = true;
+    return true;
+}
+
+bool BorrowedMode::has(int width, int height, int hz) const {
+    DEVMODEW mode;
+    return find_mode(screen_, width, height, hz, mode) &&
+           (int(mode.dmDisplayFrequency) == hz || hz == 24);
+}
+
+bool BorrowedMode::create(int width, int height, int hz) {
+    if (has(width, height, hz)) return true;
+    const PackedTiming* timing = packed_timing(width, height, hz);
+    std::string err = "not an HDMI frame-packing format";
+    const bool made = timing && add_packed_mode(screen_.device, *timing, err);
+    journal("%ls: mode %dx%d at %d Hz %s%s", screen_.device, width, height, hz,
+            made ? "created" : "not created: ", made ? "" : err.c_str());
+    if (!made) std::printf("the mode could not be created: %s\n", err.c_str());
+    // The driver leaves the screen as it likes.
+    screen_.look();
+    if (!same_timing(screen_.mode, before_)) set_mode(screen_, before_);
+    return made && has(width, height, hz);
+}
+
+bool BorrowedMode::watch(bool* available) {
+    const RECT place = screen_.place;
+    const DEVMODEW mode = screen_.mode;
+    const bool present = screen_.look();
+    if (available) *available = present;
+    if (!present) return false;
+    if (borrowed_ && !same_timing(screen_.mode, wanted_) && again_ < 3) {
+        ++again_;
+        std::printf("the screen had gone to %dx%d at %d Hz: it is put back\n", screen_.width(),
+                    screen_.height(), screen_.hz());
+        journal("the screen had gone to %dx%d at %d Hz", screen_.width(), screen_.height(),
+                screen_.hz());
+        set_mode(screen_, wanted_);
+    }
+    return !EqualRect(&place, &screen_.place) || !same_timing(mode, screen_.mode);
+}
+
+}  // namespace sj3d

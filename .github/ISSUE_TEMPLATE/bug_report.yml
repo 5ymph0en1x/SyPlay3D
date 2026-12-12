@@ -1,0 +1,57 @@
+name: Bug report
+description: Report a problem with setup, launch, stereo rendering or display recovery.
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: "Review any diagnostics before posting. Remove personal paths and account names. Do not upload game files or captures."
+  - type: dropdown
+    id: stage
+    attributes:
+      label: Where did the problem appear?
+      options:
+        - Setup or add-on detection
+        - Ten-second test
+        - Game launch or connection
+        - Stereo image or HUD
+        - Display recovery
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: software
+    attributes:
+      label: SyPlay version, game build, store and ReShade version
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Windows version, GPU and driver
+    validations:
+      required: true
+  - type: input
+    id: display
+    attributes:
+      label: Display model, 3D format, resolution and refresh rate
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Explain what happened in Test 3D and in the game. Mention any other active mods.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and actual result
+      description: Include whether the original display mode returned after exit.
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Optional diagnostic excerpt
+      render: text

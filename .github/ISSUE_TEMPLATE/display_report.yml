@@ -1,0 +1,30 @@
+name: Display compatibility
+description: Share a successful or partial test of a projector, TV or monitor.
+title: "[Display] "
+body:
+  - type: input
+    id: display
+    attributes:
+      label: Display manufacturer and model
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: GPU, driver and connection type
+      placeholder: Include any receiver, adapter or wireless link.
+    validations:
+      required: true
+  - type: input
+    id: format
+    attributes:
+      label: Stereo format, resolution and refresh rate
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What worked?
+      description: Include your SyPlay version. Distinguish the test scene from gameplay and mention any manual display settings.
+    validations:
+      required: true

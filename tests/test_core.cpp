@@ -1,0 +1,191 @@
+#include <array>
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+
+#include "apps/nvidia_mode.h"
+#include "check.h"
+#include "core/frame_file.h"
+#include "core/layout.h"
+#include "core/profile.h"
+
+using namespace sj3d;
+namespace fs = std::filesystem;
+
+TEST(layout_frame_packing_720p) {
+    const SignalLayout& l = layout_of(Signal::Fp720);
+    CHECK(l.width == 1280 && l.height == 1470 && l.millihz == 50000);
+    CHECK((l.eye[0] == Rect{0, 0, 1280, 720}));
+    CHECK((l.eye[1] == Rect{0, 750, 1280, 720}));
+}
+
+TEST(layout_frame_packing_1080p) {
+    const SignalLayout& l = layout_of(Signal::Fp1080);
+    CHECK(l.width == 1920 && l.height == 2205 && l.millihz == 24000);
+    CHECK((l.eye[0] == Rect{0, 0, 1920, 1080}));
+    CHECK((l.eye[1] == Rect{0, 1125, 1920, 1080}));
+}
+
+TEST(layout_half_formats) {
+    CHECK((layout_of(Signal::Tab1080).eye[1] == Rect{0, 540, 1920, 540}));
+    CHECK((layout_of(Signal::Sbs1080).eye[1] == Rect{960, 0, 960, 1080}));
+    CHECK(layout_of(Signal::Tab1080).height == 1080);
+    CHECK(layout_of(Signal::Sbs1080).width == 1920);
+}
+
+TEST(layout_names) {
+    Signal s = Signal::Anaglyph;
+    CHECK(parse_signal("tab1080", s) && s == Signal::Tab1080);
+    CHECK(parse_signal("fp720", s) && s == Signal::Fp720);
+    CHECK(!parse_signal("fp", s) && s == Signal::Fp720);
+}
+
+TEST(layout_content_keeps_its_shape) {
+    const Rect eye{0, 540, 1920, 540};   // squeezed: still a 16:9 picture
+    CHECK(fit_content(eye, 16.0 / 9.0) == eye);
+    CHECK((fit_content(eye, 32.0 / 9.0) == Rect{0, 675, 1920, 270}));
+    CHECK((fit_content(eye, 4.0 / 3.0) == Rect{240, 540, 1440, 540}));
+    CHECK(fit_content(eye, 0.0) == eye);
+    CHECK(fit_content(eye, std::nan("")) == eye);
+}
+
+static FrameData small_frame() {
+    FrameData f;
+    f.width = 7;
+    f.height = 5;
+    f.depth_width = 4;
+    f.depth_height = 3;
+    f.layout = {true, 0.88f, 1.0f};
+    for (int i = 0; i < 7 * 5 * 4; ++i) f.rgba.push_back(uint8_t(i * 37));
+    for (int i = 0; i < 12; ++i) f.depth.push_back(1.0f / float(i + 1));
+    return f;
+}
+
+static fs::path temp_file(const char* name) {
+    return fs::temp_directory_path() / name;
+}
+
+TEST(frame_file_round_trip) {
+    const fs::path path = temp_file("sj3d_test_round.sj3d");
+    const FrameData f = small_frame();
+    std::string err;
+    CHECK_MSG(save_frame(path, f, err), "%s", err.c_str());
+    FrameData g;
+    CHECK_MSG(load_frame(path, g, err), "%s", err.c_str());
+    CHECK(g.width == 7 && g.height == 5 && g.depth_width == 4 && g.depth_height == 3);
+    CHECK(g.layout == f.layout && g.clean.empty() && g.rgba == f.rgba && g.depth == f.depth);
+    fs::remove(path);
+}
+
+TEST(frame_file_with_a_clean_picture) {
+    const fs::path path = temp_file("sj3d_test_clean.sj3d");
+    FrameData f = small_frame(), g;
+    f.clean = f.rgba;
+    f.clean[5] = 99;
+    std::string err;
+    CHECK(save_frame(path, f, err) && load_frame(path, g, err));
+    CHECK(g.clean == f.clean && g.rgba == f.rgba && g.depth == f.depth);
+    fs::resize_file(path, fs::file_size(path) - 1);
+    CHECK(!load_frame(path, g, err));
+    f.clean.pop_back();
+    CHECK(!save_frame(path, f, err));
+    fs::remove(path);
+}
+
+TEST(frame_file_of_the_first_version) {
+    // The pictures of Prey recorded on 12 December 2026 have no second part.
+    const fs::path path = temp_file("sj3d_test_v1.sj3d");
+    const uint32_t numbers[6] = {1, 1, 2, 1, 1, 1};     // version, 1x2, depth 1x1, reversed
+    const uint8_t px[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    const float z = 0.5f;
+    {
+        std::ofstream file(path, std::ios::binary);
+        file.write("SJ3DFRM\n", 8);
+        file.write(reinterpret_cast<const char*>(numbers), sizeof numbers);
+        file.write(reinterpret_cast<const char*>(px), sizeof px);
+        file.write(reinterpret_cast<const char*>(&z), 4);
+    }
+    FrameData g;
+    std::string err;
+    CHECK_MSG(load_frame(path, g, err), "%s", err.c_str());
+    CHECK(g.width == 1 && g.height == 2 && g.layout == DepthLayout(true) && g.clean.empty() &&
+          g.depth.size() == 1 && g.depth[0] == 0.5f && g.rgba[7] == 8);
+    fs::remove(path);
+}
+
+TEST(profile_of_a_game) {
+    Profile p;
+    std::string err;
+    CHECK(load_profile(profile_path("no such game.exe"), p, err) && !p.sight_y);
+    CHECK_MSG(load_profile(profile_path("C:\\Games\\Prey.exe"), p, err), "%s", err.c_str());
+    CHECK(p.sight_y && *p.sight_y == 0.575f && !p.sight_x && !p.relief);
+    CHECK(!p.objective_markers);
+
+    const fs::path path = temp_file("sj3d_test_profile.ini");
+    const auto with = [&](const char* text) {
+        std::ofstream(path, std::ios::binary) << text;
+        err.clear();
+        return load_profile(path, p, err);
+    };
+    CHECK(with("# mine\r\n\r\nrelief = 0.02   # strong\r\nconvergence=0.03\r\n"));
+    CHECK(p.relief && *p.relief == 0.02f && p.convergence && *p.convergence == 0.03f);
+    CHECK(with("objective_markers = 1") && p.objective_markers == 1.0f);
+    for (const char* wrong : {"objective_markers = 2", "relief", "relief = ", "relief = a lot", "relief = 0.5",
+                              "relef = 0.01", "sight_x = nan"}) {
+        CHECK_MSG(!with(wrong), "%s", wrong);
+        CHECK(err.find("line 1") != std::string::npos);
+    }
+    fs::remove(path);
+}
+
+TEST(frame_file_refuses_damage) {
+    const fs::path path = temp_file("sj3d_test_damage.sj3d");
+    std::string err;
+    CHECK(save_frame(path, small_frame(), err));
+    FrameData g;
+
+    fs::resize_file(path, fs::file_size(path) - 3);
+    err.clear();
+    CHECK(!load_frame(path, g, err) && !err.empty() && g.width == 0);
+
+    {   // a size that would ask for a terabyte
+        CHECK(save_frame(path, small_frame(), err));
+        std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
+        const uint32_t huge = 0xFFFFFFF0u;
+        file.seekp(12);
+        file.write(reinterpret_cast<const char*>(&huge), 4);
+    }
+    err.clear();
+    CHECK(!load_frame(path, g, err) && !err.empty() && g.width == 0);
+
+    {
+        std::ofstream file(path, std::ios::binary | std::ios::trunc);
+        file << "hello";
+    }
+    err.clear();
+    CHECK(!load_frame(path, g, err) && !err.empty());
+    fs::remove(path);
+    err.clear();
+    CHECK(!load_frame(path, g, err) && !err.empty());
+
+    FrameData wrong = small_frame();
+    wrong.depth.pop_back();
+    CHECK(!save_frame(path, wrong, err) && !fs::exists(path));
+}
+
+TEST(packed_timings_follow_the_standard) {
+    // HDMI 1.4a: all three run at 148.5 MHz.
+    for (const auto& [w, h, hz] : {std::array{1280, 1470, 50}, {1280, 1470, 60},
+                                   {1920, 2205, 24}}) {
+        const PackedTiming* t = packed_timing(w, h, hz);
+        CHECK(t != nullptr);
+        if (!t) continue;
+        CHECK_MSG(t->clock_10khz() == 14850, "%u", t->clock_10khz());
+        CHECK(t->h_front + t->h_sync + t->width < t->h_total);
+        CHECK(t->v_front + t->v_sync + t->height < t->v_total);
+        // Two pictures and twice their blanking in all.
+        const int eye = h == 1470 ? 720 : 1080, gap = h - 2 * eye;
+        CHECK(t->v_total == 2 * (eye + gap));
+    }
+    CHECK(!packed_timing(1920, 2205, 60) && !packed_timing(1280, 720, 50));
+}
