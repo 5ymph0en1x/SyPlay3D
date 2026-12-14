@@ -7,6 +7,7 @@
 #include <windows.h>
 
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -21,6 +22,14 @@ namespace fs = std::filesystem;
 namespace {
 
 constexpr wchar_t kBridge[] = L"test_addon";
+
+enum class Runtime { Standard, Compatibility, CaptureOnly };
+Runtime test_runtime() {
+    const auto* name = std::getenv("SYPLAY_TEST_RESHADE");
+    if (name && !std::strcmp(name, "capture-only")) return Runtime::CaptureOnly;
+    if (name && !std::strcmp(name, "6.9")) return Runtime::Compatibility;
+    return Runtime::Standard;
+}
 
 fs::path here() {
     wchar_t self[MAX_PATH];
@@ -39,7 +48,8 @@ std::string contents(const fs::path& path) {
 class GameRun {
 public:
     // A trick of the Direct3D 12 game begins with "12:".
-    GameRun(const std::string& trick, const std::string& more) : dir_(here() / "addon_test") {
+    GameRun(const std::string& trick, const std::string& more, Runtime mode = test_runtime())
+        : dir_(here() / "addon_test") {
         const bool twelve = trick.rfind("12:", 0) == 0;
         const std::string exe = twelve ? "sj3d_fakegame12.exe" : "sj3d_fakegame.exe";
         fs::create_directories(dir_);
@@ -49,10 +59,12 @@ public:
         };
         put(here() / exe, exe.c_str());
         put(here() / "sylc_jeux3d.addon64", "sylc_jeux3d.addon64");
-        put(SJ3D_RESHADE, "dxgi.dll");
+        put(mode == Runtime::Standard ? SJ3D_RESHADE : SJ3D_RESHADE69, "dxgi.dll");
         std::ofstream(dir_ / "ReShade.ini")
-            << "[ADDON]\nDisabledAddons=Generic Depth,Effect Runtime Sync\n"
-               "[OVERLAY]\nTutorialProgress=4\n[SJ3D]\nBridge=test_addon\n";
+            << "[ADDON]\nDisabledAddons=Generic Depth,Effect Runtime Sync\n\n"
+               "[GENERAL]\nNoReloadOnInit=1\n\n[OVERLAY]\nTutorialProgress=4\n\n[SJ3D]\nBridge=test_addon\n";
+        std::ofstream(dir_ / "SyPlay3D.install", std::ios::binary)
+            << (mode == Runtime::CaptureOnly ? "SyPlay3D v3 CaptureOnly\n" : "SyPlay3D v2\n");
 
         SECURITY_ATTRIBUTES inherit = {sizeof inherit, nullptr, TRUE};
         HANDLE out = CreateFileW((dir_ / "game.txt").c_str(), GENERIC_WRITE, FILE_SHARE_READ,
@@ -104,6 +116,7 @@ struct Seen {
     bool layer = false, same_layer = false;   // the interface alone
     float own_from = 0, own_to = 0;
     int pairs = 0, torn = 0;       // pictures whose colour and depth were compared
+    int late_flat = 0;
     std::string diary;
     CaptureStats stats;
     DWORD exit_code = 99;
@@ -120,10 +133,33 @@ bool same_but_corner(const std::vector<uint8_t>& a, const std::vector<uint8_t>& 
     return true;
 }
 
-Seen play(const std::string& trick, const std::string& more = "--frames 150") {
+bool marker_matches(Gpu& engine,const BridgeFrame& frame,const std::vector<uint8_t>& depths) {
+    if (frame.depth_width<=4 || frame.depth_height<=4) return false;
+    const auto colour=bytes_of(engine,frame.color.Get());
+    uint32_t pixel;
+    std::memcpy(&pixel,&colour[(4*frame.width+4)*4],4);
+    const int n=(frame.color_format==DXGI_FORMAT_R10G10B10A2_UNORM
+        ? int(std::lround((pixel&1023)*255.0/1023.0)) : int(pixel&255))-20;
+    float z;
+    std::memcpy(&z,&depths[(4*frame.depth_width+4)*4],4);
+    if (std::abs(z-(.1f+.003f*n))>.001f)
+        std::printf("    picture %llu: colour marker %d, depth %f (expected %f)\n",
+            static_cast<unsigned long long>(frame.info.frame_id),n,z,.1f+.003f*n);
+    return std::abs(z-(.1f+.003f*n))<=.001f;
+}
+
+Seen play(const std::string& trick, const std::string& more = "--frames 150",
+          Runtime mode = test_runtime()) {
+    const bool late_command=trick=="12:indirect_queue" || trick=="12:zero_count_queue" ||
+                            trick=="12:empty_queue";
+    const bool surveying=late_command || trick=="12:cleared" || trick=="12:decoy" || trick=="12:checkpoint" ||
+                         trick=="12:latewrite" || trick=="12:readonly" || trick=="12:indoor" ||
+                         trick=="12:planes" || trick=="12:orphan" ||
+                         trick=="12:other_queue" || trick=="12:worker_queue" ||
+                         trick=="12:alias_queue" || trick=="12:stamp_queue" || trick=="12:gap_queue";
     Seen seen;
     const int before = failures();
-    GameRun game(trick, more);
+    GameRun game(trick, more, mode);
     Gpu engine = new_gpu();
     BridgeConsumer bridge;
     BridgeFrame frame;
@@ -138,10 +174,20 @@ Seen play(const std::string& trick, const std::string& more = "--frames 150") {
             bridge.connect(engine.device.Get(), kBridge, err);
             continue;
         }
-        if (!asked) bridge.ask_diary();
-        asked = true;
+        if (!asked && !surveying) { bridge.ask_diary(); asked=true; }
         if (seen.diary.empty()) bridge.read_diary(seen.diary);
         if (!bridge.acquire(engine.ctx.Get(), frame, 100)) continue;
+        if (late_command && frame.info.flat && frame.info.frame_id>=90) ++seen.late_flat;
+        // While the two similar buffers compete, even the very first stereo
+        // frame has to carry the scene marker, never the decoy.
+        if (trick=="12:gap_queue" && seen.truth && frame.info.frame_id>=truth_at+60) {
+            CHECK(!frame.info.flat);
+            if (!asked) { bridge.ask_diary(); asked=true; }
+        }
+        if (surveying && !frame.info.flat && (!seen.truth || frame.info.frame_id<truth_at+75)) {
+            if (!asked && trick!="12:gap_queue") { bridge.ask_diary(); asked=true; }
+            CHECK(marker_matches(engine,frame,bytes_of(engine,frame.depth.Get())));
+        }
         if (!seen.truth) {
             if (!fs::exists(game.truth())) continue;
             seen.truth = load_frame(game.truth(), truth, err);
@@ -149,6 +195,8 @@ Seen play(const std::string& trick, const std::string& more = "--frames 150") {
         }
         // A later picture for sure: made after the truth, by a game that stands still.
         if (!seen.truth || frame.info.frame_id < truth_at + 3) continue;
+        if (surveying && frame.info.frame_id<truth_at+75) continue;
+        if (!asked) { bridge.ask_diary(); asked=true; }
         seen.picture = true;
         seen.flat = frame.info.flat;
         seen.reversed = frame.info.reversed_depth;
@@ -177,16 +225,8 @@ Seen play(const std::string& trick, const std::string& more = "--frames 150") {
             }
             seen.depth_error = worst;
             // The number in the colour, against the number in the depth.
-            const auto colour = bytes_of(engine, frame.color.Get());
-            uint32_t pixel;
-            std::memcpy(&pixel, &colour[(4 * frame.width + 4) * 4], 4);
-            const int n = (frame.color_format == DXGI_FORMAT_R10G10B10A2_UNORM
-                               ? int(std::lround((pixel & 1023) * 255.0 / 1023.0))
-                               : int(pixel & 255)) - 20;
-            float z;
-            std::memcpy(&z, &bytes[(4 * frame.depth_width + 4) * 4], 4);
             ++seen.pairs;
-            if (std::abs(z - (0.1f + 0.003f * n)) > 0.001f) ++seen.torn;
+            if (!marker_matches(engine,frame,bytes)) ++seen.torn;
         }
         if (!seen.diary.empty() && (seen.flat || seen.pairs >= 12)) break;
     }
@@ -200,15 +240,25 @@ Seen play(const std::string& trick, const std::string& more = "--frames 150") {
     // What ReShade found still held at the end. In Direct3D 12 it says so of the queue
     // and the swap chain by itself, without any add-on: only the device is looked at.
     const std::string log = contents(here() / "addon_test" / "ReShade.log");
+    if (mode != Runtime::Standard) {
+        CHECK(log.find("version '6.9.0.") != std::string::npos);
+        CHECK((log.find("capture only requested for this process") != std::string::npos) ==
+              (mode == Runtime::CaptureOnly));
+        CHECK((log.find("Recreated runtime environment") == std::string::npos) ==
+              (mode == Runtime::CaptureOnly));
+    }
     CHECK(log.find(trick.rfind("12:", 0) == 0 ? "Reference count for ID3D12Device"
                                               : "is inconsistent") == std::string::npos);
-    if (failures() != before) game.tell();
+    if (failures() != before) {
+        std::printf("%.1200s\n",seen.diary.c_str());
+        game.tell();
+    }
     return seen;
 }
 
 bool ready() {
     const bool there = fs::exists(SJ3D_RESHADE) && fs::exists(here() / "sylc_jeux3d.addon64");
-    if (!there && !use_warp()) std::printf("    NOT DONE: ReShade64.dll or add-on is missing\n");
+    if (!there) std::printf("    NOT DONE: third_party/reshade/ReShade64.dll is not there\n");
     if (use_warp()) std::printf("    NOT DONE: ReShade ignores the software card\n");
     return there && !use_warp();
 }
@@ -268,6 +318,21 @@ TEST(addon_scene_recorded_on_other_threads) {
     CHECK_MSG(seen.depth_error == 0.0, "worst %g", seen.depth_error);
     CHECK_MSG(said(seen, "scene: depth 640x360, 11 draws, 120003 vertices, reversed"), "%s",
               seen.diary.c_str());
+}
+
+TEST(addon_intermediate_hud) {
+    if (!ready()) return;
+    const Seen seen = play("intermediate");
+    CHECK(seen.same_color && !seen.flat && seen.depth_error == 0.0);
+    CHECK_MSG(seen.clean && seen.same_clean && said(seen, "interface: apart, intermediate"),
+              "%s", seen.diary.c_str());
+    CHECK(seen.stats.apart + 2 >= seen.stats.sent && seen.stats.sent > 20);
+}
+
+TEST(addon_intermediate_unrelated_target) {
+    if (!ready()) return;
+    const Seen seen = play("unrelated");
+    CHECK(seen.same_color && !seen.flat && !seen.clean && !seen.stats.apart);
 }
 
 TEST(addon_depth_smaller_than_the_picture) {
@@ -330,10 +395,12 @@ TEST(addon_menu_is_flat) {
     CHECK(said(seen, "scene: none"));
 }
 
-TEST(addon_depth_it_cannot_read_is_flat) {
+TEST(addon_msaa_depth_reaches_the_engine) {
     if (!ready()) return;
     const Seen seen = play("msaa");
-    CHECK(seen.same_color && seen.flat);
+    // The test game leaves its CPU reference at zero for MSAA. The depth
+    // must contain geometry and play() checks the per-frame depth marker.
+    CHECK(seen.same_color && !seen.flat && seen.pairs > 0 && seen.depth_error > 0.0);
 }
 
 TEST(addon_direct3d_finds_nothing_wrong) {
@@ -365,6 +432,87 @@ TEST(addon12_plain_game) {
     if (const char* dir = std::getenv("SJ3D_TEST_OUT"))
         if (ready()) std::ofstream(fs::path(dir) / "diary12.txt") << play("12:plain").diary;
 }
+TEST(addon12_depth_queue_stamp_from_a_separate_render_thread) {
+    if (!ready()) return;
+    const auto s=play("12:stamp_queue","--frames 320 --debug");
+    CHECK_MSG(!s.flat && s.same_color && s.depth_error==0 && s.pairs>=12 &&
+              s.stats.failed==0 && said(s,"selected across queues (saved)") &&
+              said(s,"validated") && said(s,"GPU stamp") && said(s,"mismatches 0") &&
+              said(s,"saved writer list 3") && said(s," -> BACK"),"%.1200s",s.diary.c_str());
+    std::printf("    stamp_queue: %d pairs checked, %d mismatches, max depth error %g\n",
+                s.pairs,s.torn,s.depth_error);
+}
+
+TEST(addon12_depth_queue_last_graphics_command_without_cpu_vertices) {
+    if (!ready()) return;
+    for (const std::string name:{"indirect_queue","empty_queue","zero_count_queue"}) {
+        const auto s=play("12:"+name,"--frames 220 --debug");
+        std::printf("    %s: %d pairs checked, %d late flats, %d mismatches, max depth error %g\n",
+                    name.c_str(),s.pairs,s.late_flat,s.torn,s.depth_error);
+        CHECK_MSG(!s.flat && !s.late_flat && s.same_color && s.depth_error==0 && s.pairs>=12 &&
+                  s.stats.failed==0 && said(s,"selected across queues (saved)") &&
+                  said(s,"validated") && said(s,"mismatches 0"),"%.1000s",s.diary.c_str());
+        CHECK(said(s,name=="empty_queue"?"empty direct draw ignored":"GPU vertex count"));
+    }
+}
+
+TEST(addon12_depth_queue_gaps_never_mix_old_depth_with_new_colour) {
+    if (!ready()) return;
+    const auto s=play("12:gap_queue","--frames 320 --debug");
+    CHECK_MSG(!s.flat && s.same_color && s.depth_error==0 && s.pairs>=12 &&
+              s.stats.failed==0 && said(s,"stereo continuity:") && !said(s,"stereo continuity: 0 missed") &&
+              !said(s,", 0 private rechecks") && said(s,"0 GPU mismatches"),"%.1200s",s.diary.c_str());
+    std::printf("    gap_queue: %d pairs checked, %d mismatches, max depth error %g\n",
+                s.pairs,s.torn,s.depth_error);
+}
+
+TEST(addon12_depth_queue_alias_after_last_write) {
+    if (!ready()) return;
+    const auto saved=play("12:alias_queue","--frames 300 --debug");
+    CHECK_MSG(!saved.flat && saved.same_color && saved.depth_error==0 && saved.pairs>=12 &&
+              saved.stats.failed==0 && said(saved,"selected across queues (saved)") &&
+              said(saved,"validated") && said(saved,"private GPU join") && said(saved," -> BACK"),
+              "%.1000s",saved.diary.c_str());
+    std::printf("    alias_queue: %d pairs checked, %d mismatches, max depth error %g\n",
+                saved.pairs,saved.torn,saved.depth_error);
+    const auto partial=play("12:partial_queue","--frames 150 --debug");
+    CHECK(partial.same_color && partial.flat && !partial.pairs && partial.stats.failed==0);
+    CHECK_MSG(said(partial,"partial clear") && !said(partial,"private GPU join"),
+              "%.800s",partial.diary.c_str());
+}
+
+TEST(addon12_depth_queue_and_texture_exclusions) {
+    if (!ready()) return;
+    for (const std::string name:{"one_queue","other_queue","worker_queue","mixed_queue","two_mips"}) {
+        const bool paired=name=="other_queue" || name=="worker_queue";
+        const auto seen=play("12:"+name,paired?"--frames 300 --debug":"--frames 110 --debug");
+        CHECK(seen.same_color && seen.stats.failed==0 && said(seen,"state 0xC0"));
+        const auto log=contents(here()/"addon_test"/"ReShade.log");
+        if (name=="one_queue" || paired) {
+            CHECK(!seen.flat && seen.depth_error==0 && seen.pairs>=12);
+            if (paired) {
+                CHECK_MSG(said(seen,"selected across queues") && said(seen,"validated") &&
+                          said(seen,"private GPU join"),"%.1200s",seen.diary.c_str());
+                CHECK(!said(seen,"provisional"));
+                if (name=="other_queue") CHECK(said(seen," -> BACK"));
+                CHECK(log.find("depth geometry validated at across queues")!=std::string::npos);
+                std::printf("    %s: %d pairs checked, %d mismatches, max depth error %g\n",
+                            name.c_str(),seen.pairs,seen.torn,seen.depth_error);
+            }
+            CHECK(log.find("depth skipped:")==std::string::npos);
+            continue;
+        }
+        const bool other=name=="mixed_queue";
+        if (other) CHECK(said(seen,"mixed depth submissions"));
+        const char* cause=other?"depth skipped: other-queue":"depth skipped: mips";
+        CHECK(seen.flat && said(seen,"0 candidates, 0 uncertain, 1 skipped, selected flat"));
+        CHECK_MSG(said(seen,cause),"%s",seen.diary.c_str());
+        CHECK(said(seen,other?"writer vs present different":"writer vs present same"));
+        CHECK(said(seen,other?"mips 1":"mips 2"));
+        const auto first=log.find(cause);
+        CHECK(first!=std::string::npos && log.find(cause,first+1)==std::string::npos);
+    }
+}
 TEST(addon12_scene_in_render_passes) {
     exact12("passes", "scene: depth 640x360, 11 draws, 120003 vertices, reversed");
 }
@@ -393,12 +541,32 @@ TEST(addon12_stencil_goes_its_own_way) {
     exact12("stencil", "depth and stencil move apart");
 }
 TEST(addon12_state_that_cannot_be_told_is_flat) {
-    // Both planes leave one after the other: nobody can say which is where. Better flat
-    // than a copy that damages the game's picture.
+    // Unknown final state and an intervening partial clear: no usable chain.
     if (!ready()) return;
-    const Seen seen = play("12:planes", "--frames 400 --debug");
-    CHECK(seen.same_color && seen.flat);
-    CHECK_MSG(said(seen, "depth and stencil move apart"), "%s", seen.diary.c_str());
+    const Seen seen = play("12:orphan", "--frames 220 --debug");
+    CHECK(seen.same_color && seen.flat && !seen.pairs);
+    CHECK_MSG(said(seen,"0 candidates, 1 uncertain") && said(seen,"invalidated"),
+              "%s",seen.diary.c_str());
+}
+
+TEST(addon12_order_indoor_across_three_lists) {
+    if (!ready()) return;
+    const Seen seen=play("12:indoor","--frames 220 --debug");
+    CHECK(seen.same_color && !seen.flat && seen.pairs>=10 && seen.depth_error==0);
+    CHECK_MSG(said(seen,"selected across lists") && said(seen,"validated") &&
+              said(seen,"origin 2, writer 3") && said(seen,"depth and stencil move apart"),
+              "%s",seen.diary.c_str());
+}
+
+TEST(addon12_order_last_writer_in_submission_order) {
+    // Formerly flat: the second half of the same scene now has the first
+    // list's clear and the first half's geometry when submitted.
+    if (!ready()) return;
+    const Seen seen=play("12:planes","--frames 220 --debug");
+    CHECK(seen.same_color && !seen.flat && seen.pairs>=10 && seen.depth_error==0);
+    CHECK_MSG(said(seen,"selected across lists") && said(seen,"validated") &&
+              said(seen,"origin 1, writer 3") && said(seen,"depth and stencil move apart"),
+              "%s",seen.diary.c_str());
 }
 TEST(addon12_counted_by_the_card_is_not_a_scene) { exact12("indirect"); }
 TEST(addon12_cleared_by_a_rectangle) { exact12("rect"); }
@@ -445,11 +613,44 @@ TEST(addon12_menu_is_flat) {
     CHECK(said(seen, "scene: none"));
 }
 
-TEST(addon12_depth_cleared_too_soon_is_flat) {
+TEST(addon12_survey_before_clear) {
     if (!ready()) return;
-    const Seen seen = play("12:cleared");
-    CHECK(seen.same_color && seen.flat);
-    CHECK_MSG(said(seen, "LOST"), "%s", seen.diary.c_str());
+    const Seen seen = play("12:cleared","--frames 220 --debug");
+    CHECK(seen.same_color && !seen.flat && seen.pairs>=10 && seen.depth_error==0);
+    CHECK_MSG(said(seen,"selected before clear") && said(seen,"validated"),"%s",seen.diary.c_str());
+}
+
+TEST(addon12_survey_prefers_actual_geometry) {
+    if (!ready()) return;
+    const Seen seen=play("12:decoy","--frames 220 --debug");
+    CHECK(seen.same_color && !seen.flat && seen.pairs>=10 && seen.depth_error==0);
+    CHECK_MSG(said(seen,"2 candidates") && said(seen,"validated"),"%s",seen.diary.c_str());
+}
+
+TEST(addon12_survey_before_ambiguous_planes) {
+    if (!ready()) return;
+    const Seen seen=play("12:checkpoint","--frames 220 --debug");
+    CHECK(seen.same_color && !seen.flat && seen.pairs>=10 && seen.depth_error==0);
+    CHECK_MSG(said(seen,"selected before change") && said(seen,"validated") &&
+              said(seen,"depth and stencil move apart"),"%s",seen.diary.c_str());
+}
+
+TEST(addon12_late_pass_after_write) {
+    if (!ready()) return;
+    const Seen seen=play("12:latewrite","--frames 220 --debug");
+    CHECK(seen.same_color && !seen.flat && seen.pairs>=10 && seen.depth_error==0);
+    CHECK_MSG(said(seen,"selected after write") && said(seen,"validated") &&
+              said(seen,"(DSV writable)") && said(seen,"edges, upright") &&
+              said(seen,"depth and stencil move apart"),"%s",seen.diary.c_str());
+}
+
+TEST(addon12_late_pass_read_only_depth_is_not_a_write) {
+    if (!ready()) return;
+    const Seen seen=play("12:readonly","--frames 220 --debug");
+    CHECK(seen.same_color && seen.flat && !seen.pairs);
+    CHECK_MSG(said(seen,"0 candidates, 1 uncertain") && said(seen,"(DSV unconfirmed)") &&
+              !said(seen,"after write"),
+              "%s",seen.diary.c_str());
 }
 
 TEST(addon12_hdr_is_told) {
@@ -457,6 +658,28 @@ TEST(addon12_hdr_is_told) {
     const Seen seen = play("12:hdr");
     CHECK(seen.same_color && seen.depth_error == 0.0);
     CHECK(seen.color_space == ColorSpace::Pq);
+}
+TEST(addon12_hdr_startup_after_flat_menu) {
+    if (!ready()) return;
+    const Seen seen = play("12:hdr_startup", "--frames 150 --debug");
+    CHECK(seen.same_color && !seen.flat && seen.depth_error == 0.0);
+    CHECK(seen.color_space == ColorSpace::Pq);
+    CHECK(seen.stats.flat > 0 && seen.stats.failed == 0);
+}
+TEST(addon12_compatibility_modes) {
+    if (!ready()) return;
+    if (!fs::exists(SJ3D_RESHADE69)) {
+        std::printf("    NOT DONE: ReShade 6.9.0 missing\n");
+        return;
+    }
+    // Neither Steam nor a parent environment should be required for capture only.
+    CHECK(!GetEnvironmentVariableW(L"RESHADE_DISABLE_EFFECT_RUNTIME", nullptr, 0));
+    for (Runtime mode : {Runtime::Compatibility, Runtime::CaptureOnly, Runtime::Standard}) {
+        const auto seen = play("12:hdr_startup", "--frames 150 --debug", mode);
+        CHECK(seen.same_color && seen.pairs > 0 && !seen.flat && seen.depth_error == 0.0);
+        CHECK(seen.color_space == ColorSpace::Pq && seen.stats.failed == 0);
+        CHECK(!GetEnvironmentVariableW(L"RESHADE_DISABLE_EFFECT_RUNTIME", nullptr, 0));
+    }
 }
 
 TEST(addon12_direct3d_finds_nothing_wrong) {

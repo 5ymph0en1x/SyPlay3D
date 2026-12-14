@@ -119,6 +119,20 @@ void FrameWatch::merge(const FrameWatch& list, const std::function<void(Id)>& sa
     clock_ += list.clock_;
 }
 
+std::vector<FrameWatch::Choice> FrameWatch::candidates() const {
+    std::vector<Choice> out;
+    for (const auto& c:contents_) {
+        if (!c.touched || !score_of(c)) continue;
+        Choice option{c.depth,false,c.work,c.shape,c.cleared_to,{}};
+        std::copy(std::begin(c.ranges),std::end(c.ranges),option.ranges);
+        out.push_back(option);
+    }
+    std::sort(out.begin(),out.end(),[](const Choice& a,const Choice& b){
+        return a.work.score()>b.work.score();
+    });
+    return out;
+}
+
 FrameWatch::Choice FrameWatch::choose() const {
     uint64_t best = score_of(saved_);
     for (const Content& c : contents_) best = (std::max)(best, score_of(c));

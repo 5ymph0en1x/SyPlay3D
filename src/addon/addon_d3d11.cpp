@@ -45,6 +45,8 @@ struct __declspec(uuid("7a0f5c0e-93a1-4c55-8a5f-0d6a1f5b7c21")) ListState {
     // Does the bound state write depth? Asked again only when it may have changed.
     bool writes = false, writes_known = false;
     bool on_shown = false;              // drawing on the picture that will be shown
+    uint64_t intermediate = 0;          // non-owning, only compared on this context
+    bool has_depth = false;
     // The watch knows depth buffers by their address: while it does, they live.
     std::vector<ComPtr<ID3D11Texture2D>> kept;
 
@@ -119,16 +121,51 @@ public:
         if (!wanted_ || !depth) return;
         std::string err;
         saved_ = snapshot_.take(device_, ctx, depth, err);
-        if (!saved_) say(reshade::log::level::warning, "SyPlay 3D: " + err);
+        if (!saved_) say(reshade::log::level::warning, "SyPlay3D: " + err);
     }
 
     bool is_shown(ID3D11Resource* resource) const {
         return resource && uint64_t(uintptr_t(resource)) == shown_;
     }
 
-    // A draw on the picture that will be shown.
-    void draw_on_shown(ID3D11DeviceContext* ctx, uint64_t vertices) {
-        if (!wanted_) return;
+    uint64_t intermediate_target(ID3D11Resource* resource) const {
+        if (!wanted_ || !resource || !shown_width_) return 0;
+        ComPtr<ID3D11Texture2D> texture;
+        if (FAILED(resource->QueryInterface(IID_PPV_ARGS(&texture)))) return 0;
+        D3D11_TEXTURE2D_DESC d{};
+        texture->GetDesc(&d);
+        if (d.Width != shown_width_ || d.Height != shown_height_ || d.ArraySize != 1 ||
+            d.MipLevels != 1 || d.SampleDesc.Count != 1 || !(d.BindFlags & D3D11_BIND_SHADER_RESOURCE) ||
+            (d.BindFlags & D3D11_BIND_UNORDERED_ACCESS) ||
+            BridgeProducer::shareable(d.Format) != shown_format_) return 0;
+        return uint64_t(uintptr_t(resource));
+    }
+
+    static bool over_scene(ID3D11DeviceContext* ctx, bool has_depth) {
+        if (!has_depth) return true;
+        ComPtr<ID3D11DepthStencilState> state;
+        UINT ref;
+        ctx->OMGetDepthStencilState(&state, &ref);
+        if (!state) return false;
+        D3D11_DEPTH_STENCIL_DESC d{};
+        state->GetDesc(&d);
+        return !d.DepthEnable || d.DepthFunc == D3D11_COMPARISON_ALWAYS;
+    }
+
+    void invalidate(uint64_t target) {
+        candidate_.discard(target);
+        if (target == shown_) {
+            interface_.next_frame();
+            clean_taken_ = via_intermediate_ = false;
+        }
+    }
+    void forget_intermediate() { candidate_ = {}; }
+
+    // At most one extra colour copy per candidate, never a readback. Verify
+    // the actual bound views before handing a clean picture to the bridge.
+    void draw_colour(ID3D11DeviceContext* ctx, const ListState& state, uint64_t vertices) {
+        const uint64_t id = state.intermediate;
+        if (!wanted_ || (id && !IntermediateWatch::quad(vertices) && !candidate_.tracks(id))) return;
         ComPtr<ID3D11BlendState> blend;
         float factor[4];
         UINT mask = 0, count = 1;
@@ -142,8 +179,43 @@ public:
         const bool whole = view.TopLeftX <= 0 && view.TopLeftY <= 0 &&
                            view.TopLeftX + view.Width >= float(shown_width_) &&
                            view.TopLeftY + view.Height >= float(shown_height_);
-        if (!interface_.draw(vertices, desc.RenderTarget[0].BlendEnable != FALSE, whole))
+        const bool blended = desc.RenderTarget[0].BlendEnable != FALSE;
+        if (id) {
+            if (!candidate_.draw(id, vertices, blended, whole, over_scene(ctx, state.has_depth))) return;
+            ComPtr<ID3D11RenderTargetView> bound;
+            ctx->OMGetRenderTargets(1, &bound, nullptr);
+            ComPtr<ID3D11Resource> resource;
+            ComPtr<ID3D11Texture2D> texture;
+            if (bound) bound->GetResource(&resource);
+            if (id != uint64_t(uintptr_t(resource.Get())) || intermediate_target(resource.Get()) != id ||
+                FAILED(resource.As(&texture)) || !before_blend_.take(device_, ctx, texture.Get()))
+                candidate_ = {};
             return;
+        }
+        if (!blended && whole && IntermediateWatch::quad(vertices) && candidate_.ready() &&
+            over_scene(ctx, state.has_depth)) {
+            ComPtr<ID3D11ShaderResourceView> source;
+            ComPtr<ID3D11RenderTargetView> target;
+            ctx->PSGetShaderResources(0, 1, &source);
+            ctx->OMGetRenderTargets(1, &target, nullptr);
+            ComPtr<ID3D11Resource> from, to;
+            if (source) source->GetResource(&from);
+            if (target) target->GetResource(&to);
+            if (is_shown(to.Get()) && candidate_.accepts(uint64_t(uintptr_t(from.Get())))) {
+                D3D11_SHADER_RESOURCE_VIEW_DESC s{};
+                D3D11_RENDER_TARGET_VIEW_DESC t{};
+                source->GetDesc(&s);
+                target->GetDesc(&t);
+                if (s.Format == t.Format && s.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D) {
+                    use_intermediate();
+                    return;
+                }
+            }
+        }
+        if (via_intermediate_ && !blended && whole && IntermediateWatch::quad(vertices))
+            invalidate(shown_);
+        if (!interface_.draw(vertices, blended, whole)) return;
+        via_intermediate_ = false;
         ComPtr<ID3D11RenderTargetView> target;
         ctx->OMGetRenderTargets(1, &target, nullptr);
         ComPtr<ID3D11Resource> resource;
@@ -152,7 +224,18 @@ public:
         clean_taken_ = resource && SUCCEEDED(resource.As(&picture)) &&
                        clean_.take(device_, ctx, picture.Get());
     }
-    void shown_replaced() { interface_.replaced(); }
+    void use_intermediate() {
+        std::swap(clean_, before_blend_);
+        candidate_ = {};
+        clean_taken_ = via_intermediate_ = true;
+        interface_.with_interface();
+    }
+    void copied_to(uint64_t from, uint64_t to, bool entire) {
+        invalidate(to);
+        if (to != shown_) return;
+        if (entire && candidate_.accepts(from)) use_intermediate();
+        else interface_.replaced();
+    }
 
     void present(ID3D11DeviceContext* ctx, ListState& state, uint64_t chain,
                  ID3D11Texture2D* back, ColorSpace space) {
@@ -167,7 +250,7 @@ public:
         if (choice.depth && choice.cleared_to >= 0.0f) reversed_ = choice.cleared_to < 0.5f;
         if (const auto& lost = state.watch.lost(); lost.depth && !choice.depth)
             say(reshade::log::level::warning,
-                "SyPlay 3D: this game draws and clears its scene inside one recorded "
+                "SyPlay3D: this game draws and clears its scene inside one recorded "
                 "command list: its depth cannot be saved");
 
         const bool wanted = opened_ && bridge_.wanted();
@@ -177,6 +260,7 @@ public:
         if (!wanted) {
             snapshot_.drop();
             clean_.drop();
+            before_blend_.drop();
         }
         wanted_ = wanted;
 
@@ -191,6 +275,9 @@ public:
         shown_ = uint64_t(uintptr_t(static_cast<ID3D11Resource*>(back)));
         shown_width_ = desc.Width;
         shown_height_ = desc.Height;
+        shown_format_ = BridgeProducer::shareable(desc.Format);
+        candidate_ = {};
+        via_intermediate_ = false;
         interface_.next_frame();
         clean_taken_ = false;
         state.writes_known = false;
@@ -218,8 +305,8 @@ private:
         retry_at_ = now + 5000.0;
         std::string err;
         opened_ = bridge_.open(device_, bridge_name(), err);
-        if (opened_) say(reshade::log::level::info, "SyPlay 3D: ready for the engine");
-        else say(reshade::log::level::error, "SyPlay 3D: " + err);
+        if (opened_) say(reshade::log::level::info, "SyPlay3D: ready for the engine");
+        else say(reshade::log::level::error, "SyPlay3D: " + err);
     }
 
     void publish(ID3D11DeviceContext* ctx, ListState& state,
@@ -238,19 +325,19 @@ private:
                              : snapshot_.take(device_, ctx, state.texture(choice.depth), err))
                 depth = snapshot_.view();
             else if (!err.empty())
-                say(reshade::log::level::warning, "SyPlay 3D: " + err);
+                say(reshade::log::level::warning, "SyPlay3D: " + err);
             if (DepthRange own; own_range(choice, reversed_, own)) {
                 info.own_from = own.from;
                 info.own_to = own.to;
             }
         }
         const double copied = now_ms();
-        const bool apart = depth && clean_taken_ && interface_.known();
+        const bool apart = depth && clean_taken_ && interface_.known() && is_shown(back);
         const Publish result =
             bridge_.publish(ctx, back, depth, info, apart ? clean_.texture() : nullptr);
         apart_ = apart;
         if (result == Publish::Failed)
-            say(reshade::log::level::error, "SyPlay 3D: " + bridge_.last_error());
+            say(reshade::log::level::error, "SyPlay3D: " + bridge_.last_error());
         bridge_.tell(ledger_.add(result, now_ms() - before, copied - before, !depth, apart));
     }
 
@@ -275,7 +362,8 @@ private:
             out += "scene: none\n";
         if (DepthRange own; choice.depth && own_range(choice, reversed_, own))
             add("weapon: in depths %g to %g\n", own.from, own.to);
-        add("interface: %s\n", apart_ ? "apart" : "left in the picture");
+        add("interface: %s\n", !apart_ ? "left in the picture" :
+            via_intermediate_ ? "apart, intermediate colour target" : "apart");
         out += ledger_.text();
         if (!bridge_.last_error().empty()) add("last error: %s\n", bridge_.last_error().c_str());
         out += "\ndepth buffers at the end of the picture:\n";
@@ -304,6 +392,10 @@ private:
     PictureCopy clean_;                 // the picture before its interface
     bool clean_taken_ = false, apart_ = false;
     InterfaceWatch interface_;
+    IntermediateWatch candidate_;
+    PictureCopy before_blend_;
+    bool via_intermediate_ = false;
+    DXGI_FORMAT shown_format_ = DXGI_FORMAT_UNKNOWN;
     uint64_t shown_ = 0;                // the picture being made, only compared
     uint32_t shown_width_ = 0, shown_height_ = 0;
     bool saved_ = false;                // the snapshot is of this picture
@@ -331,7 +423,7 @@ void on_init_device(api::device* device) {
                 reinterpret_cast<ID3D11Device*>(static_cast<uintptr_t>(device->get_native())));
         else if (device->get_api() != api::device_api::d3d12)
             say(reshade::log::level::warning,
-                "SyPlay 3D: only Direct3D 11 and 12 games are handled");
+                "SyPlay3D: only Direct3D 11 and 12 games are handled");
     });
 }
 
@@ -376,6 +468,8 @@ void on_reset_command_list(api::command_list* list) {
             state->kept.clear();
             state->log.clear();
             state->writes_known = false;
+            state->on_shown = false;
+            state->intermediate = 0;
         }
     });
 }
@@ -394,8 +488,12 @@ void on_bind_targets(api::command_list* list, uint32_t count, const api::resourc
                               : 0);
         if (!state->immediate) return;
         const auto* capture = device->get_private_data<Capture>();
-        state->on_shown = capture && count && targets[0].handle &&
-                          capture->is_shown(native(device->get_resource_from_view(targets[0])));
+        auto* target = count && targets[0].handle ?
+            native(device->get_resource_from_view(targets[0])) : nullptr;
+        state->on_shown = capture && capture->is_shown(target);
+        state->has_depth = depth.handle != 0;
+        state->intermediate = capture && !state->on_shown && count == 1 ?
+            capture->intermediate_target(target) : 0;
     });
 }
 
@@ -433,9 +531,9 @@ void drawn(api::command_list* list, uint64_t vertices, uint32_t indirect) {
             if (indirect) state->watch.draw_indirect(indirect);
             else state->watch.draw(vertices);
         }
-        if (state->on_shown)
+        if (state->on_shown || state->intermediate)
             if (auto* capture = device->get_private_data<Capture>())
-                capture->draw_on_shown(ctx, vertices);
+                capture->draw_colour(ctx, *state, vertices);
         if (diary_on) state->log.draw(ctx, vertices);
     });
 }
@@ -497,29 +595,34 @@ bool on_clear_target(api::command_list* list, api::resource_view view, const flo
                      uint32_t, const api::rect*) {
     guarded([&] {
         api::device* device = list->get_device();
-        if (!diary_on || !is_d3d11(device)) return;
+        if (!is_d3d11(device)) return;
+        ListState* state = state_of(list);
+        if (!state) return;
+        const Held held(*state);
+        auto* resource = native(device->get_resource_from_view(view));
+        if (state->immediate)
+            if (auto* capture = device->get_private_data<Capture>())
+                capture->invalidate(uint64_t(uintptr_t(resource)));
+        if (!diary_on) return;
         char text[96];
         std::snprintf(text, sizeof text, "clear target to %g %g %g %g:", color[0], color[1],
                       color[2], color[3]);
-        if (ListState* state = state_of(list)) {
-            const Held held(*state);
-            state->log.note(text, native(device->get_resource_from_view(view)));
-        }
+        state->log.note(text, resource);
     });
     return false;
 }
 
-void copied(api::command_list* list, const char* what, api::resource from, api::resource to) {
+void copied(api::command_list* list, const char* what, api::resource from, api::resource to,
+            bool entire = false) {
     guarded([&] {
         api::device* device = list->get_device();
         if (!is_d3d11(device)) return;
         ListState* state = state_of(list);
         if (!state) return;
         auto* capture = state->immediate ? device->get_private_data<Capture>() : nullptr;
-        const bool shown = capture && capture->is_shown(native(to));
-        if (!shown && !diary_on) return;
+        if (!capture && !diary_on) return;
         const Held held(*state);
-        if (shown) capture->shown_replaced();
+        if (capture) capture->copied_to(from.handle, to.handle, entire);
         ComPtr<ID3D11Texture2D> texture;
         if (diary_on && SUCCEEDED(native(to)->QueryInterface(IID_PPV_ARGS(&texture))))
             state->log.note(what, native(from), " ->", native(to));
@@ -527,7 +630,7 @@ void copied(api::command_list* list, const char* what, api::resource from, api::
 }
 
 bool on_copy(api::command_list* list, api::resource from, api::resource to) {
-    copied(list, "copy", from, to);
+    copied(list, "copy", from, to, true);
     return false;
 }
 
@@ -554,6 +657,9 @@ void on_execute_list(api::command_list* list, api::command_list* source) {
         ListState *ours = state_of(list), *theirs = state_of(source);
         if (!ours || !theirs || ours == theirs) return;
         const Held held(*ours), held_too(*theirs);
+        if (ours->immediate)
+            if (auto* capture = device->get_private_data<Capture>())
+                capture->forget_intermediate();
         ours->writes_known = false;
         for (const auto& texture : theirs->kept) ours->keep(texture.Get());
         ours->watch.merge(theirs->watch, [&](uint64_t id) {

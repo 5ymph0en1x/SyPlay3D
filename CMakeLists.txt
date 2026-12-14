@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(SyPlay3D LANGUAGES CXX)
+project(SyPlay3D VERSION 0.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -15,17 +15,19 @@ add_compile_definitions(UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECUR
 # folder, nothing that belongs to the engine.
 add_library(sj3d_bridge STATIC
     src/bridge/producer_base.cpp src/bridge/producer.cpp src/bridge/producer12.cpp
-    src/bridge/consumer.cpp)
+    src/bridge/consumer.cpp src/bridge/survey12.cpp src/core/layer_analysis.cpp)
 target_include_directories(sj3d_bridge PUBLIC src)
 target_link_libraries(sj3d_bridge PUBLIC d3d11 dxgi dxguid d3dcompiler)
 
 add_library(sj3d_core STATIC
     src/core/gpu.cpp src/core/layout.cpp src/core/frame_file.cpp src/core/capture.cpp
-    src/core/profile.cpp src/core/paths.cpp
+    src/core/profile.cpp src/core/paths.cpp src/core/autocalibrate.cpp
+    src/relief/layers.cpp src/relief/autocorrect.cpp
     src/relief/relief.cpp src/relief/interface.cpp src/relief/packer.cpp
-    src/relief/colour.cpp
+    src/relief/colour.cpp src/relief/framegen.cpp src/relief/nvidia_flow.cpp src/relief/embedded_hud.cpp
     src/scene/scene.cpp)
 target_include_directories(sj3d_core PUBLIC src)
+set_source_files_properties(src/relief/nvidia_flow.cpp PROPERTIES INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/third_party/nvof")
 target_link_libraries(sj3d_core PUBLIC
     sj3d_bridge d3d11 dxgi dxguid d3dcompiler windowscodecs ole32 shell32)
 
@@ -33,7 +35,7 @@ target_link_libraries(sj3d_core PUBLIC
 add_library(sj3d_watch STATIC src/addon/frame_watch.cpp)
 target_include_directories(sj3d_watch PUBLIC src)
 
-set(SYPLAY_RESHADE_DIR "${CMAKE_SOURCE_DIR}/third_party/reshade" CACHE PATH "ReShade SDK and optional runtime for hardware tests")
+set(SYPLAY_RESHADE_DIR "${CMAKE_SOURCE_DIR}/third_party/reshade" CACHE PATH "ReShade headers and optional runtimes for hardware tests")
 # The capture add-on itself, when ReShade's headers are there (see README.md).
 if(EXISTS "${SYPLAY_RESHADE_DIR}/include/reshade.hpp")
     add_library(sylc_jeux3d MODULE
@@ -44,21 +46,64 @@ if(EXISTS "${SYPLAY_RESHADE_DIR}/include/reshade.hpp")
     target_link_libraries(sylc_jeux3d PRIVATE sj3d_bridge sj3d_watch)
 endif()
 
-foreach(app source engine still record)
+foreach(app source engine still record autocalibrate framegen)
     add_executable(sj3d_${app} src/apps/${app}.cpp)
     target_link_libraries(sj3d_${app} PRIVATE sj3d_core)
 endforeach()
-target_sources(sj3d_engine PRIVATE src/apps/screen.cpp src/apps/nvidia_mode.cpp)
-target_link_libraries(sj3d_engine PRIVATE user32 winmm)
+target_sources(sj3d_engine PRIVATE src/apps/screen.cpp src/apps/nvidia_mode.cpp src/apps/leia.cpp
+                                   src/apps/live_calibration.cpp src/apps/calibration_display.cpp
+                                   src/apps/leia_output.cpp)
+target_link_libraries(sj3d_engine PRIVATE user32 gdi32 winmm advapi32)
 target_link_libraries(sj3d_source PRIVATE winmm)
 
+# The single release includes this adapter. Keeping the vendor imports in
+# a dynamically loaded DLL lets every other display work without SR Platform.
+set(LEIASR_SDK "" CACHE PATH "Root of the native Windows x64 LeiaSR SDK")
+set(sr_root "${LEIASR_SDK}")
+if(NOT sr_root)
+    file(GLOB sr_headers CONFIGURE_DEPENDS
+        "${CMAKE_SOURCE_DIR}/third_party/leiasr/include/sr/weaver/dx11weaver.h"
+        "${CMAKE_SOURCE_DIR}/third_party/leiasr/*/include/sr/weaver/dx11weaver.h")
+    list(LENGTH sr_headers sr_count)
+    if(sr_count GREATER 1)
+        message(FATAL_ERROR "Multiple LeiaSR SDKs. Select one with -DLEIASR_SDK=...")
+    elseif(sr_count EQUAL 1)
+        get_filename_component(sr_root "${sr_headers}/../../../.." ABSOLUTE)
+    endif()
+endif()
+if(sr_root)
+    if(NOT EXISTS "${sr_root}/include/sr/weaver/dx11weaver.h" OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+        message(FATAL_ERROR "Expected a native x64 LeiaSR SDK at ${sr_root}")
+    endif()
+    add_library(SyPlayLeiaSR MODULE src/apps/leia_sdk.cpp)
+    target_include_directories(SyPlayLeiaSR PRIVATE src)
+    target_include_directories(SyPlayLeiaSR SYSTEM PRIVATE
+        "${sr_root}/include" "${sr_root}/third_party/OpenCV/include")
+    foreach(lib SimulatedRealityCore SimulatedRealityDisplays SimulatedRealityDirectX)
+        if(NOT EXISTS "${sr_root}/lib/${lib}.lib")
+            message(FATAL_ERROR "Missing LeiaSR library: ${sr_root}/lib/${lib}.lib")
+        endif()
+        target_link_libraries(SyPlayLeiaSR PRIVATE "${sr_root}/lib/${lib}.lib")
+    endforeach()
+    # The SR headers instantiate cv::String even when only using the weaver.
+    # Import the same library as the SDK's simulatedrealityConfig.cmake.
+    target_link_libraries(SyPlayLeiaSR PRIVATE d3d11 user32
+        "${sr_root}/third_party/OpenCV/lib/x64/opencv_world343.lib")
+    configure_file("${sr_root}/License.txt" "${CMAKE_BINARY_DIR}/LeiaSR-License.txt" COPYONLY)
+    add_dependencies(sj3d_engine SyPlayLeiaSR)
+    message(STATUS "Building native LeiaSR adapter from ${sr_root}")
+else()
+    message(STATUS "No LeiaSR SDK. Development targets only. Packaging requires the Windows x64 SDK.")
+endif()
+
 add_executable(sj3d_tests src/apps/nvidia_mode.cpp tests/tests.cpp tests/test_core.cpp tests/test_bridge.cpp tests/test_relief.cpp
-    tests/test_bridge_hard.cpp tests/test_relief_hard.cpp
+    tests/test_bridge_hard.cpp tests/test_relief_hard.cpp tests/test_autocorrect.cpp src/addon/depth_snapshot.cpp
     tests/test_bridge_addon.cpp tests/test_frame_watch.cpp tests/test_addon.cpp
-    tests/test_interface.cpp tests/test_markers.cpp tests/test_pacer.cpp tests/test_bridge12.cpp
-    tests/test_colour.cpp tests/test_address_table.cpp
-    tests/test_plane_state.cpp)
-target_link_libraries(sj3d_tests PRIVATE d3d12 sj3d_core sj3d_watch)
+    tests/test_interface.cpp tests/test_embedded_hud.cpp tests/test_layers.cpp tests/test_markers.cpp tests/test_pacer.cpp tests/test_bridge12.cpp
+    tests/test_colour.cpp tests/test_address_table.cpp tests/test_autocalibrate.cpp tests/test_framegen.cpp
+    tests/test_plane_state.cpp tests/test_leia.cpp src/apps/leia_output.cpp src/apps/live_calibration.cpp
+    src/apps/calibration_display.cpp)
+target_link_libraries(sj3d_tests PRIVATE d3d12 sj3d_core sj3d_watch user32 gdi32)
 
 # The game the add-on is tried on, with a real ReShade when there is one.
 add_executable(sj3d_fakegame tests/fake_game.cpp)
@@ -66,6 +111,7 @@ target_link_libraries(sj3d_fakegame PRIVATE sj3d_core user32)
 add_executable(sj3d_fakegame12 tests/fake_game12.cpp)
 target_link_libraries(sj3d_fakegame12 PRIVATE sj3d_core d3d12 user32)
 target_compile_definitions(sj3d_tests PRIVATE
+    SJ3D_RESHADE69=L"${SYPLAY_RESHADE_DIR}/ReShade64-6.9.0.dll"
     SJ3D_RESHADE=L"${SYPLAY_RESHADE_DIR}/ReShade64.dll")
 add_dependencies(sj3d_tests sj3d_fakegame sj3d_fakegame12 sj3d_record)
 if(TARGET sylc_jeux3d)
@@ -73,21 +119,25 @@ if(TARGET sylc_jeux3d)
 endif()
 
 enable_testing()
-add_test(NAME sj3d_tests COMMAND sj3d_tests --warp)
+add_test(NAME sj3d_tests COMMAND sj3d_tests)
 
 find_program(SYPLAY_PWSH pwsh REQUIRED)
+if(TARGET sylc_jeux3d)
+    set(SYPLAY_ADDON_DEPENDENCY sylc_jeux3d)
+endif()
 add_custom_command(OUTPUT "${CMAKE_BINARY_DIR}/$<CONFIG>/SyPlay3D.exe"
                           "${CMAKE_BINARY_DIR}/$<CONFIG>/SyPlayTests.exe"
     COMMAND "${SYPLAY_PWSH}" -NoProfile -File "${CMAKE_SOURCE_DIR}/tools/build_launcher.ps1"
             -Destination "${CMAKE_BINARY_DIR}/$<CONFIG>"
-    DEPENDS tools/build_launcher.ps1 src/launcher/Runtime.cs src/launcher/Session.cs
+    DEPENDS tools/build_launcher.ps1 src/launcher/Runtime.cs src/launcher/Session.cs src/launcher/Games.cs
+            src/launcher/Addon.cs src/launcher/Profiles.cs profiles/official.txt ${SYPLAY_ADDON_DEPENDENCY}
             src/launcher/Launcher.cs src/launcher/Launcher.xaml src/launcher/Locale.cs
             src/launcher/locales/fr.json tests/LauncherChecks.cs
     VERBATIM)
 add_custom_target(syplay_launcher ALL DEPENDS "${CMAKE_BINARY_DIR}/$<CONFIG>/SyPlay3D.exe"
                                              "${CMAKE_BINARY_DIR}/$<CONFIG>/SyPlayTests.exe")
-add_dependencies(syplay_launcher sj3d_engine sj3d_source)
+add_dependencies(syplay_launcher sj3d_engine sj3d_source sj3d_autocalibrate)
 if(TARGET sylc_jeux3d)
     add_dependencies(syplay_launcher sylc_jeux3d)
+    add_test(NAME syplay_checks COMMAND "${CMAKE_BINARY_DIR}/$<CONFIG>/SyPlayTests.exe")
 endif()
-add_test(NAME syplay_checks COMMAND "${CMAKE_BINARY_DIR}/$<CONFIG>/SyPlayTests.exe")

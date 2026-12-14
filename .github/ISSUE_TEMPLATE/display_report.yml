@@ -25,6 +25,6 @@ body:
     id: result
     attributes:
       label: What worked?
-      description: Include your SyPlay version. Distinguish the test scene from gameplay and mention any manual display settings.
+      description: Include your SyPlay3D version. Distinguish the test scene from gameplay and mention any manual display settings.
     validations:
       required: true

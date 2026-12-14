@@ -1,8 +1,7 @@
 // The game's end of the bridge, Direct3D 12. Same promises as the Direct3D 11 one.
 //
-// Nothing is recorded in the game's own command lists: each picture is copied by a
-// list of ours, on the queue that presents it, once everything before it was
-// submitted.
+// Each source is copied on its own queue. When the queues differ only a
+// private queue waits for both copies and publishes the pair.
 #pragma once
 
 #include <d3d12.h>
@@ -11,8 +10,24 @@
 #include <vector>
 
 #include "bridge/producer_base.h"
+#include "bridge/survey12.h"
 
 namespace sj3d {
+
+// Written on the game's list after a private snapshot. The value identifies
+// a recording, so a replay must never use it as proof of a new submission.
+struct Stamp12 {
+    ID3D12Resource* buffer=nullptr;
+    uint64_t expected=0;
+};
+class StampWriter12 {
+public:
+    uint64_t record(ID3D12Device* device,ID3D12GraphicsCommandList* list,
+                    Microsoft::WRL::ComPtr<ID3D12Resource>& marker);
+private:
+    Microsoft::WRL::ComPtr<ID3D12Resource> digits_;
+    uint64_t serial_=0;
+};
 
 class BridgeProducer12 : public ProducerBase {
 public:
@@ -42,7 +57,14 @@ public:
     // state must let a shader do so. `empty_alpha` is its alpha where there is nothing.
     Publish publish(ID3D12CommandQueue* queue, const Picture& color, const Picture& depth,
                     const FrameInfo& info, Extra kind = Extra::None, const Picture& extra = {},
-                    float empty_alpha = 0);
+                    float empty_alpha = 0, const DepthProbe12& probe = {},
+                    ID3D12CommandQueue* depth_queue = nullptr,Stamp12 stamp = {},
+                    bool probe_only = false);
+    std::optional<DepthResult12> poll_probe();
+    bool probing() const { return survey_.pending(); }
+    uint64_t verified() const { return verified_; }
+    uint64_t mismatches() const { return mismatches_; }
+    uint32_t forced_flat() const { return forced_flat_; }
 
 private:
     template <class T> using ComPtr = Microsoft::WRL::ComPtr<T>;
@@ -59,29 +81,53 @@ private:
         std::vector<ComPtr<ID3D12Resource>> textures;
         uint64_t done = 0;
     };
+    struct Copy {
+        ComPtr<ID3D12CommandAllocator> allocator;
+        ComPtr<ID3D12GraphicsCommandList> list;
+        ComPtr<ID3D12Fence> ready;
+        uint64_t submitted=0;
+        HRESULT record(ID3D12Device* device,Picture source,ID3D12Resource* target,
+                       ID3D12Resource* marker=nullptr,ID3D12Resource* receipt=nullptr);
+        HRESULT submit(ID3D12CommandQueue* queue,uint64_t value);
+    };
+    struct Pair {
+        Copy colour,depth;
+        ComPtr<ID3D12Resource> snapshot;
+        uint64_t done=0;
+        ComPtr<ID3D12Resource> marker,receipt;
+        uint64_t expected=0,value=0;
+        int slot=-1;
+        FrameInfo info{};
+        bool flat=true, sampled=false, probe_only=false;
+    };
 
     bool rebuild(const Shape& shape);
-    bool make_snapshot(const D3D12_RESOURCE_DESC& depth);
+    bool make_snapshot(const D3D12_RESOURCE_DESC& depth,ComPtr<ID3D12Resource>& target,bool bounded);
     void drop_textures() override;
     void retire(ComPtr<ID3D12Resource>& texture);
     void tidy();
 
     ComPtr<ID3D12Device> device_;
     ComPtr<ID3D12RootSignature> signature_;
-    ComPtr<ID3D12PipelineState> copy_depth_, copy_layer_;
+    ComPtr<ID3D12PipelineState> copy_depth_, normal_ms_, reversed_ms_, copy_layer_;
     ComPtr<ID3D12GraphicsCommandList> list_;
     ComPtr<ID3D12DescriptorHeap> views_;        // for each turn, see kViews
     UINT view_size_ = 0;
     Turn turns_[kTurns];
     int turn_ = 0;
     ComPtr<ID3D12Fence> done_;                  // of our submissions, whatever the engine
+    Survey12 survey_;
     uint64_t done_value_ = 0;
     std::vector<Retired> retired_;
 
     Shape shape_;
     ComPtr<ID3D12Resource> color_[kSlots], depth_[kSlots], extra_[kSlots];
     ComPtr<ID3D12Resource> snapshot_;           // the game's depth, in a readable form
-    DXGI_FORMAT snapshot_view_ = DXGI_FORMAT_UNKNOWN;
+    ComPtr<ID3D12CommandQueue> join_;
+    Pair pairs_[2];
+    uint64_t verified_=0,mismatches_=0;
+    uint32_t forced_flat_=0;
+    bool joining_=false, sync_failed_=false;
     ComPtr<ID3D12Fence> written_fence_, read_fence_;
     Handles handles_;
 };

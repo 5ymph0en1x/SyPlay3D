@@ -129,6 +129,64 @@ TEST(relief_a_slit_in_a_near_surface_is_not_spread) {
     }
 }
 
+TEST(relief_fine_marks_do_not_stain_the_opening) {
+    // A three-pixel stroke with soft sides inside a transparent outline.
+    // The outline wrote depth too. The background moves by 8 px and the
+    // stroke by 12 px in the opposite direction in each eye.
+    const auto paint = [](int x) {
+        int r = std::abs(x - 320);
+        int c = r <= 1 ? 240 : r == 2 ? 132 : 72;
+        return Rgb{72, c, c};
+    };
+    const auto depth = [](float x) {
+        float r = std::abs(x - 320);
+        return q_for(r <= 1 || (r >= 7 && r <= 8) ? 24.0f : -16.0f);
+    };
+    const Rendered r = Strip(paint, depth).eyes(plain());
+    for (int sign : {1, -1}) {
+        const auto& eye = sign > 0 ? r.left : r.right;
+        CHECK(eye.at(320 + sign * 12, 4)[1] > 220);
+        int peak = 0;
+        for (int x = -8; x <= 8; ++x)
+            peak = std::max(peak, int(eye.at(320 - sign * 8 + x, 4)[1]));
+        CHECK_MSG(peak < 105, "eye %d, background peak %d", sign, peak);
+    }
+}
+
+TEST(relief_diagonal_background_continues_behind_a_wide_post) {
+    constexpr int w = Strip::kW, h = 128;
+    std::vector<uint8_t> px(w * h * 4, 255);
+    std::vector<float> z(w * h);
+    // A single oblique stripe with a soft transition every two columns.
+    const auto stripe = [](int x, int y) {
+        return std::clamp(210 - 25 * std::abs(2 * (y - 64) - (x - 320)), 32, 210);
+    };
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            const bool post = x >= 280 && x < 360;
+            const auto i = y * w + x;
+            z[i] = q_for(post ? 24.0f : -16.0f);
+            px[4 * i] = px[4 * i + 1] = px[4 * i + 2] =
+                post ? 140 : uint8_t(stripe(x, y));
+        }
+    const auto color = make_texture(gpu().device.Get(), w, h, DXGI_FORMAT_R8G8B8A8_UNORM,
+                                    D3D11_BIND_SHADER_RESOURCE, px.data(), w * 4);
+    const auto depth = make_texture(gpu().device.Get(), w, h, DXGI_FORMAT_R32_FLOAT,
+                                    D3D11_BIND_SHADER_RESOURCE, z.data(), w * 4);
+    const auto r = run(color.srv.Get(), depth.srv.Get(), true, plain());
+    for (int sign : {1, -1}) {
+        const auto& eye = sign > 0 ? r.left : r.right;
+        const int edge = sign > 0 ? 279 : 360;
+        const int y = 64 + (edge - 320) / 2;
+        // Just inside the opening the line must cross at the expected y.
+        const int x = edge + 6 * sign;
+        const int at = x - 8 * sign;
+        CHECK(eye.at(at, y + 3 * sign)[3] == 0);
+        CHECK(eye.at(at, y + 3 * sign)[0] >= 175);
+        CHECK(eye.at(at, y - 3 * sign)[0] < 65);
+    }
+}
+
 TEST(relief_an_opening_shows_the_surface_next_to_it) {
     // A post in front of two walls at two distances, its edge hiding theirs. The
     // left eye sees further behind it on the left: there the red wall goes on. The
@@ -171,19 +229,26 @@ TEST(relief_one_wall_behind_a_post_is_joined_smoothly) {
     CHECK_MSG(off <= 12, "%d codes from the hidden wall", off);
 }
 
-TEST(relief_the_pictures_sides_are_filled) {
-    // Everything 20 px behind the screen: the left eye's picture moves 10 px to
-    // the left and leaves as much on the right.
+TEST(relief_the_pictures_sides_keep_their_order) {
+    // Both signs of disparity, both sides and both eyes. A reflected strip
+    // would reverse the gradient, a repeated column would leave a plateau.
     const auto paint = [](int x) {
         const int from_side = (std::min)(x, 639 - x);
         return Rgb{(std::min)(from_side * 12, 255), 80, x < 320 ? 30 : 220};
     };
-    const Rendered r = Strip(paint, [](float) { return q_for(-20.0f); }).eyes(plain());
-    for (int k = 1; k <= 9; ++k) {     // k pixels out of the picture: its mirror
-        CHECK_MSG(is(r.left.at(629 + k, 3), paint(639 - k)) &&
-                      r.left.at(629 + k, 3)[3] == 0, "left, %d", 629 + k);
-        CHECK_MSG(is(r.right.at(10 - k, 3), paint(k)) && r.right.at(10 - k, 3)[3] == 0,
-                  "right, %d", 10 - k);
+    for (float d : {-20.f, 20.f, -5.f, 36.f}) {
+        const auto r = Strip(paint, [=](float) { return q_for(d); }).eyes(plain());
+        CHECK(std::abs(r.disparity[320] - d) < .001f);
+        for (const Image* eye : {&r.left, &r.right}) for (int step : {-1,1}) {
+            const int start = step < 0 ? 639 : 0;
+            CHECK(is(eye->at(start,3),paint(start)));
+            CHECK(r.disparity[start]==0);
+            for (int k = 0; k < 60; ++k) {
+                const int x = start + step*k;
+                CHECK(eye->at(x,3)[3]==255);
+                if (k < 9) CHECK(eye->at(x,3)[0] < eye->at(x+step,3)[0]);
+            }
+        }
     }
 }
 

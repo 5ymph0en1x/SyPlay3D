@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="fr">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SyPlay3D · Interpolation</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#0c121e;color:#eef6ff;font:16px/1.5 "Segoe UI",sans-serif}
+main{max-width:970px;margin:auto;padding:28px 5vw}header,nav,footer{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header{font-weight:600;letter-spacing:.02em}b,output{color:#65eed1}small{color:#a5bdd8}
+h1{line-height:1.15;font-size:clamp(25px,4vw,36px);margin:30px 0 18px;letter-spacing:-.03em}
+select{font:inherit;background:#18263c;color:#eef6ff;border:1px solid #354860;border-radius:8px;padding:8px 12px}
+figure{position:relative;margin:14px 0 0;aspect-ratio:16/9;overflow:hidden;border-radius:10px;background:#172335;--split:50%}
+img,figure input{position:absolute;inset:0;width:100%;height:100%;margin:0}figure input{cursor:ew-resize;opacity:0}
+figure:focus-within{outline:2px solid #65eed1}#front{clip-path:inset(0 calc(100% - var(--split)) 0 0)}
+i{position:absolute;left:var(--split);top:0;bottom:0;border-left:2px solid #fff;filter:drop-shadow(0 1px 2px #112)}
+i:before{content:"↔";position:absolute;top:50%;transform:translate(-50%,-50%);border-radius:50%;background:#fff;color:#0c121e;font:600 19px/36px "Segoe UI";width:36px;text-align:center}
+span{position:absolute;bottom:12px;left:12px;border-radius:6px;padding:5px 10px;background:#0c121ed9;font-size:14px}
+#right{left:auto;right:12px}p{color:#b6c8dd;font-size:15px;margin:12px 0 24px}
+footer{border-top:1px solid #354860;padding:16px 0}output{display:block;font-size:24px;font-weight:600;font-variant-numeric:tabular-nums}
+</style>
+<main>
+<header><div>SyPlay <b>3D</b></div><small>Banc d’essai &nbsp; / &nbsp; 640 × 360 · WARP</small></header>
+<h1>L’image entre deux instants</h1>
+<nav>
+<select id="scene" aria-label="Scène"><option value="object">Objet en mouvement</option><option value="pan">Caméra en déplacement</option></select>
+<select id="mode" aria-label="Comparaison">
+<option value="middle">SyPlay et référence</option><option value="blend">Fondu et SyPlay</option>
+<option value="ends">Les deux images sources</option><option value="stereo">Les deux yeux reconstruits</option>
+</select></nav>
+<figure id="compare">
+<img id="back" alt=""><img id="front" alt=""><i></i><span id="left"></span><span id="right"></span>
+<input type="range" min="0" max="100" value="50" aria-label="Position de la séparation">
+</figure>
+<p>Fais glisser la séparation. La référence est un rendu indépendant à mi-parcours. Seules les images de départ et d’arrivée et leurs profondeurs servent à créer la vue intermédiaire.</p>
+<footer>
+<div>Image de départ<output id="hold"></output></div><div>Fondu à 50 %<output id="blend"></output></div>
+<div>SyPlay<output id="gen"></output></div>
+</footer>
+<small id="note"></small>
+</main>
+<script>
+const sets=/*RENDERS*/{};
+const get=id=>document.getElementById(id);
+const canvas=document.createElement('canvas'), ctx=canvas.getContext('2d',{willReadFrequently:true});
+canvas.width=640;canvas.height=360;
+const views={
+ middle:['middle','reference','SyPlay','Référence'],
+ blend:['blend','middle','Fondu','SyPlay'],
+ ends:['a','b','Départ','Arrivée'],
+ stereo:['left','right','Œil gauche','Œil droit']
+};
+async function prepare(set) {
+ const [a,b,m,t]=await Promise.all(['a','b','middle','reference'].map(async name=>{
+   const img=new Image();img.src=set[name];await img.decode();
+   ctx.drawImage(img,0,0);return ctx.getImageData(0,0,640,360).data;
+ }));
+ const mix=ctx.createImageData(640,360);
+ let count=0,hold=0,blend=0,gen=0;
+ for(let i=0;i<a.length;i+=4){
+   const moving=Math.abs(a[i]-b[i])+Math.abs(a[i+1]-b[i+1])+Math.abs(a[i+2]-b[i+2])>12;
+   mix.data[i+3]=255;
+   for(let j=i;j<i+3;j++){
+     const v=(a[j]+b[j])/2;mix.data[j]=v;
+     if(moving){count++;hold+=Math.abs(a[j]-t[j]);blend+=Math.abs(v-t[j]);gen+=Math.abs(m[j]-t[j]);}
+   }
+ }
+ ctx.putImageData(mix,0,0);set.blend=canvas.toDataURL();
+ set.error={hold:hold/count,blend:blend/count,gen:gen/count};set.n=count/3;
+}
+function show(){
+ const s=sets[get('scene').value], pair=views[get('mode').value];
+ get('front').src=s[pair[0]];get('back').src=s[pair[1]];
+ get('left').textContent=pair[2];get('right').textContent=pair[3];
+ for(const [key,value] of Object.entries(s.error))
+    get(key).textContent=value.toLocaleString('fr-FR',{minimumFractionDigits:2,maximumFractionDigits:2});
+ get('note').textContent='Erreur absolue moyenne par canal RVB sur 255 pour les '+s.n.toLocaleString('fr-FR')+
+    ' pixels ayant changé. Plus la valeur est faible, plus la couleur est proche de la référence.';
+}
+document.querySelector('input').oninput=e=>get('compare').style.setProperty('--split',e.target.value+'%');
+Promise.all(Object.values(sets).map(prepare)).then(()=>{
+ get('scene').onchange=show;get('mode').onchange=show;show();
+});
+</script>
+</html>

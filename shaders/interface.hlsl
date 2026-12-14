@@ -18,6 +18,7 @@ cbuffer InterfaceCB : register(b0) {
     int first_markers;
     float2 curve;         // see layer_place()
     float settle_marker_near, settle_marker_far;
+    int linear_hud;
 };
 
 // ---- lifted off -----------------------------------------------------------------
@@ -25,15 +26,28 @@ Texture2D<float4> Whole : register(t0);    // the picture as the game shows it
 Texture2D<float4> Clean : register(t1);    // the same without its interface
 RWTexture2D<unorm float4> LayerOut : register(u0);   // rgb times alpha, alpha
 
+float3 decode_hud(float3 x) {
+    return x<=.04045 ? x/12.92 : pow(saturate((x+.055)/1.055),2.4);
+}
+float3 encode_hud(float3 x) {
+    return x<=.0031308 ? 12.92*x : 1.055*pow(saturate(x),1.0/2.4)-.055;
+}
+
 // whole = layer.rgb + clean * (1 - layer.a). Many layers satisfy it; the one taken
 // is the most transparent whose colour exists.
 [numthreads(8, 8, 1)]
 void CS_Lift(uint3 id : SV_DispatchThreadID) {
     int2 p = int2(id.xy);
     if (any(p >= size)) return;
-    float3 whole = Whole[p].rgb, clean = Clean[p].rgb, change = whole - clean;
+    float3 whole = Whole[p].rgb, clean = Clean[p].rgb;
+    if (all(whole==clean)) { LayerOut[p]=0; return; }
+    if (linear_hud) {
+        whole=decode_hud(whole);
+        clean=decode_hud(clean);
+    }
+    float3 change = whole - clean;
     float3 room = change > 0.0 ? 1.0 - clean : clean;
-    float3 needed = abs(change) < 0.5 / 255.0 ? 0.0 : abs(change) / max(room, 1e-4);
+    float3 needed = abs(change) < (linear_hud ? .0001 : 0.5 / 255.0) ? 0.0 : abs(change) / max(room, 1e-4);
     float a = saturate(max(needed.r, max(needed.g, needed.b)));
     LayerOut[p] = float4(saturate(whole - clean * (1.0 - a)), a);
 }
@@ -251,7 +265,10 @@ void lay_over(int2 p, float4 markers) {
     float4 s = layer_at(p.x - 0.5 * eye_sign * Chosen[0].y, p.y, 1.0);
     l += markers * (1.0 - l.a);
     l = s + l * (1.0 - s.a);
-    Out[p] = float4(l.rgb + eye.rgb * (1.0 - l.a), lerp(eye.a, 1.0, l.a));
+    float3 rgb=l.rgb + eye.rgb * (1.0 - l.a);
+    if (linear_hud && l.a>0)
+        rgb=encode_hud(l.rgb+decode_hud(eye.rgb)*(1.0-l.a));
+    Out[p] = float4(rgb, lerp(eye.a, 1.0, l.a));
 }
 
 [numthreads(8, 8, 1)]

@@ -250,12 +250,15 @@ std::string PassLog::text(const void* back_buffer, const void* scene_depth) cons
             surface(out, s.depth);
             print(out, " %s%s", s.test ? compare_name(s.compare) : "untested",
                   s.write ? " write" : "");
+            if (s.write && s.depth_view!=State::DepthView::Unspecified)
+                out += s.depth_view==State::DepthView::Writable ? " (DSV writable)" : " (DSV unconfirmed)";
         }
         if (!s.compute) {
-            print(out, " | view %g,%g %gx%g z %g..%g%s | %u draws %llu vertices", s.view[0],
+            print(out, " | view %g,%g %gx%g z %g..%g%s | %u draws", s.view[0],
                   s.view[1], s.view[2], s.view[3], s.view[4], s.view[5],
-                  s.masked ? " | no colour" : s.blend ? " | BLEND" : "", line.calls,
-                  static_cast<unsigned long long>(line.vertices));
+                  s.masked ? " | no colour" : s.blend ? " | BLEND" : "", line.calls);
+            if (s.gpu_counted) out+=" (GPU vertex count)";
+            else print(out," %llu vertices",static_cast<unsigned long long>(line.vertices));
         } else {
             print(out, " | %u calls", line.calls);
         }

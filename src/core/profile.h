@@ -16,6 +16,7 @@ struct Profile {
     std::optional<float> sight_x, sight_y;   // of the picture's width and height
     std::optional<float> curve_x, curve_y;   // see InterfaceSettings
     std::optional<float> objective_markers;
+    std::optional<float> depth_flip_y, hud_linear;
     std::optional<float> hdr_white, hdr_peak;   // cd/m2, as set in the game
 };
 

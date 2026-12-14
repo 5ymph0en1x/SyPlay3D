@@ -117,6 +117,26 @@ TEST(interface_layer_gives_the_picture_back) {
     CHECK_MSG(worst <= 1, "%d", worst);
 }
 
+TEST(layers_white_ink_in_linear_light) {
+    Stage s;
+    const uint8_t bg[]={33,105,173};
+    for (size_t i=0;i<s.clean.px.size();i+=4) for (int c=0;c<3;++c) {
+        const double v=std::pow((bg[c]/255.+.055)/1.055,2.4);
+        const double blended=1.055*std::pow(.5+.5*v,1/2.4)-.055;
+        s.clean.px[i+c]=bg[c];
+        s.whole.px[i+c]=uint8_t(std::lround(255*blended));
+    }
+    InterfaceSettings mode;
+    mode.follow=false;
+    CHECK(s.lay(mode).layer.at(440,28)[3]>150);
+    mode.linear_hud=true;
+    const auto laid=s.lay(mode);
+    CHECK(std::abs(laid.layer.at(440,28)[3]-128)<=2);
+    for (const Image* eye:{&laid.left,&laid.right})
+        for (int c=0;c<3;++c)
+            CHECK(std::abs(eye->at(440,28)[c]-s.whole.at(440,28)[c])<=1);
+}
+
 TEST(interface_none_changes_nothing) {
     Stage s;
     s.nearness(200, 100, 300, 250, 0.05f);
@@ -511,6 +531,26 @@ TEST(interface_layer_found_among_others) {
     CHECK(w.choose().id == 3 && w.choose().empty_alpha == 0);
     w.next_frame();
     CHECK(!w.choose().id);
+}
+
+TEST(interface_watch_intermediate_needs_a_complete_chain) {
+    IntermediateWatch w;
+    CHECK(!w.draw(96, 3, false, true, true));
+    CHECK(w.draw(96, 18, true, true, true));
+    CHECK(!w.ready());
+    for (int i=1;i<28;++i) CHECK(!w.draw(96, 42, true, true, true));
+    CHECK(w.accepts(96) && !w.accepts(95));
+    w.discard(95);
+    CHECK(w.accepts(96));
+    w.discard(96);
+    CHECK(!w.ready());
+    CHECK(!w.draw(96, 6, false, false, true));
+    CHECK(!w.draw(96, 12, true, true, true));
+    CHECK(!w.draw(96, 6, false, true, true));
+    CHECK(w.draw(96, 12, true, true, true));
+    CHECK(!w.draw(96, 12, true, true, false));
+    CHECK(!w.draw(96, 12, true, true, true));
+    CHECK(!w.ready());
 }
 
 TEST(interface_watch_finds_the_last_clean_moment) {

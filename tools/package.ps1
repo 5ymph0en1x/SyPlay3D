@@ -1,22 +1,52 @@
-# Only files in this list enter the beta. No client data or ReShade.
-param([switch]$SkipBuild)
+# Only the explicitly listed runtime and documentation enter the Windows release.
+[CmdletBinding()]
+param([switch]$SkipBuild, [string]$Destination)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
 $bin = Join-Path $root 'build\Release'
 if (-not $SkipBuild) {
     & (Join-Path $root 'build.ps1') -Config Release
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    # Validate that this build actually has the adapter target. A DLL left
+    # over from an older SDK-enabled build is not sufficient.
+    cmake --build "$root\build" --config Release --target SyPlayLeiaSR -- /nr:false /v:minimal /nologo
+    if ($LASTEXITCODE) { throw 'The SyPlay release requires the native Windows x64 LeiaSR SDK. See docs/BUILDING.md.' }
 }
 $files = [ordered]@{
     'SyPlay3D.exe' = "$bin\SyPlay3D.exe"
     'README.txt' = "$root\docs\beta\README.txt"
+    'LICENSE' = "$root\LICENSE"
     'NOTICES.txt' = "$root\docs\beta\NOTICES.txt"
+    'ReShade-LICENSE.txt' = "$root\docs\beta\ReShade-LICENSE.txt"
+    'ReShade-6.9.0-LICENSE.txt' = "$root\docs\beta\ReShade-6.9.0-LICENSE.txt"
+    'LeiaSR-License.txt' = "$root\build\LeiaSR-License.txt"
+    'runtime/SyPlayLeiaSR.dll' = "$bin\SyPlayLeiaSR.dll"
+    'runtime/ReShade64.dll' = "$root\third_party\reshade\ReShade64.dll"
+    'runtime/ReShade64-6.9.0.dll' = "$root\third_party\reshade\ReShade64-6.9.0.dll"
     'runtime/sj3d_engine.exe' = "$bin\sj3d_engine.exe"
+    'runtime/sj3d_autocalibrate.exe' = "$bin\sj3d_autocalibrate.exe"
     'runtime/sj3d_source.exe' = "$bin\sj3d_source.exe"
     'runtime/SyPlay3D.addon64' = "$bin\sylc_jeux3d.addon64"
-    'runtime/profiles/Cyberpunk2077.ini' = "$root\profiles\Cyberpunk2077.ini"
 }
-foreach ($shader in 'colour','interface','markers','pack','relief','scene') {
+if ((Get-FileHash -LiteralPath $files['runtime/ReShade64.dll']).Hash -ne
+        '0CEE63F9C9F13F3AC909C5B4903F4DBB4B719A7AB3B4F13B0DEAF83C814B94F7' -or
+    (Get-FileHash -LiteralPath $files['runtime/ReShade64-6.9.0.dll']).Hash -ne
+        '2057AD24F5AADFFA94D58DA9160B8058146E34FBFEAF08AB2C0143AF4EFC563C') {
+    throw 'Unexpected ReShade runtime. Check the x64 full add-on builds.'
+}
+# The launcher's embedded list is the only source of author-approved profiles.
+foreach ($line in Get-Content -LiteralPath "$root\profiles\official.txt") {
+    if (!$line -or $line.StartsWith('#')) { continue }
+    if ($line -notmatch '^[1-9]\d*\|([^\\/:*?"<>|]+)\.exe\|([A-F0-9]{64})$') {
+        throw "Invalid entry in profiles/official.txt"
+    }
+    $name = $Matches[1] + '.ini'
+    $hash = $Matches[2]
+    $file = Join-Path "$root\profiles" $name
+    if ((Get-FileHash -LiteralPath $file).Hash -ne $hash) { throw "Profile changed since approval: $name" }
+    $files["runtime/profiles/$name"] = $file
+}
+foreach ($shader in 'autocorrect','colour','embedded_hud','framegen','interface','layers','markers','pack','relief','scene') {
     $files["runtime/shaders/$shader.hlsl"] = "$root\shaders\$shader.hlsl"
 }
 foreach ($file in $files.Values) {
@@ -27,21 +57,31 @@ foreach ($file in $files.Values) {
         if ($text.Contains($root) -or $text.Contains($env:USERPROFILE)) { throw "Private path in $file" }
     }
 }
-$out = Join-Path $root 'out'
-[IO.Directory]::CreateDirectory($out) | Out-Null
-$version = 'SyPlay3D-0.1.0-beta.1-win64'
-$dir = Join-Path $root ("build\validation café " + [Guid]::NewGuid().ToString('N'))
+$release = (Get-Item -LiteralPath $files['SyPlay3D.exe']).VersionInfo.ProductVersion
+if ($release -ne '0.2.0') { throw "Expected SyPlay3D 0.2.0. Rebuild the launcher before packaging." }
+$version = "SyPlay3D-$release-win64"
+$out = if ($Destination) {
+    [IO.Path]::GetFullPath($Destination,$root)
+} else {
+    Join-Path (Split-Path -Parent $root) "SyPlay3D-Releases\$release"
+}
+# The version section doubles as the GitHub release body. Keep it self-contained.
+$changelog = Get-Content -Raw -Encoding utf8 -LiteralPath "$root\CHANGELOG.md"
+$heading = [regex]::Escape($release)
+$notes = [regex]::Match($changelog,"(?ms)^## $heading\r?\n(.*?)(?=^## |\z)").Groups[1].Value.Trim()
+if (!$notes) { throw "Missing release notes for $release in CHANGELOG.md" }
+$dir = Join-Path $root ("build\validation été " + [Guid]::NewGuid().ToString('N'))
 [IO.Directory]::CreateDirectory($dir) | Out-Null
 $zip = Join-Path $dir "$version.zip"
 $archive = [IO.Compression.ZipFile]::Open($zip,'Create')
 try {
     foreach ($item in $files.GetEnumerator()) {
         [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive,$item.Value,
-            ('SyPlay 3D/' + $item.Key),'Optimal') | Out-Null
+            ('SyPlay3D/' + $item.Key),'Optimal') | Out-Null
     }
 } finally { $archive.Dispose() }
 [IO.Compression.ZipFile]::ExtractToDirectory($zip,$dir)
-$unpacked = Join-Path $dir 'SyPlay 3D'
+$unpacked = Join-Path $dir 'SyPlay3D'
 foreach ($item in $files.GetEnumerator()) {
     if ((Get-FileHash -LiteralPath (Join-Path $unpacked $item.Key)).Hash -ne
         (Get-FileHash -LiteralPath $item.Value).Hash) { throw "Bad copy of $($item.Key)" }
@@ -50,9 +90,24 @@ foreach ($item in $files.GetEnumerator()) {
 Copy-Item -LiteralPath "$bin\SyPlayTests.exe" -Destination $unpacked
 & "$unpacked\SyPlayTests.exe" --integration --preview
 if ($LASTEXITCODE) { throw "Extracted package failed validation" }
-Copy-Item -LiteralPath "$unpacked\runtime\launcher-en.png" -Destination "$out\SyPlay3D-en.png"
+[IO.Directory]::CreateDirectory($out) | Out-Null
 Copy-Item -LiteralPath $zip -Destination $out
 $hash = (Get-FileHash -LiteralPath "$out\$version.zip" -Algorithm SHA256).Hash
 "$hash  $version.zip" | Set-Content -LiteralPath "$out\$version.zip.sha256" -Encoding ascii
+@"
+$notes
+
+### Verify your download
+
+Run this in PowerShell from the download folder and compare the result with the SHA-256 below or the accompanying checksum file.
+
+~~~powershell
+(Get-FileHash -LiteralPath .\$version.zip -Algorithm SHA256).Hash
+~~~
+
+~~~text
+$hash
+~~~
+"@ | Set-Content -LiteralPath "$out\SyPlay3D-$release.md" -Encoding utf8
 "Verified $($files.Count) files in $out\$version.zip"
 "SHA-256 $hash"

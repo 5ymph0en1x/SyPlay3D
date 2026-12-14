@@ -57,9 +57,17 @@ try {
 } finally { $writer.Dispose() }
 
 $options = @('/nologo','/platform:x64','/optimize+','/utf8output','/codepage:65001','/warnaserror+',
-    "/lib:$framework\WPF",'/reference:PresentationCore.dll,PresentationFramework.dll,WindowsBase.dll,System.Xaml.dll,System.Web.Extensions.dll,Microsoft.CSharp.dll',
+    "/lib:$framework\WPF",'/reference:PresentationCore.dll,PresentationFramework.dll,WindowsBase.dll,System.Xaml.dll,System.Web.Extensions.dll,System.Windows.Forms.dll,Microsoft.CSharp.dll',
+    "$source\Games.cs","$source\Addon.cs","$source\Profiles.cs",
+    "/resource:$root\profiles\official.txt,official.txt",
     "/resource:$source\Launcher.xaml,Launcher.xaml","/resource:$source\locales\fr.json,fr.json",
     "$source\Locale.cs","$source\Runtime.cs","$source\Session.cs","$source\Launcher.cs")
+$plugin = Join-Path $Destination 'sylc_jeux3d.addon64'
+if (Test-Path -LiteralPath $plugin -PathType Leaf) {
+    $stamp = Join-Path $Destination 'SyPlay3D.plugin.sha256'
+    [IO.File]::WriteAllText($stamp, (Get-FileHash -LiteralPath $plugin -Algorithm SHA256).Hash)
+    $options += "/resource:$stamp,SyPlay3D.plugin.sha256"
+}
 & "$framework\csc.exe" /target:winexe "/win32icon:$icon" "/out:$Destination\SyPlay3D.exe" @options
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 & "$framework\csc.exe" /target:exe /main:SyPlay.LauncherChecks "/out:$Destination\SyPlayTests.exe" @options "$root\tests\LauncherChecks.cs"

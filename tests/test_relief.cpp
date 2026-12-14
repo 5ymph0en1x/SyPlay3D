@@ -6,7 +6,10 @@
 #include <cstring>
 
 #include "check.h"
+#include "core/capture.h"
 #include "core/layout.h"
+#include "core/paths.h"
+#include "relief/embedded_hud.h"
 #include "relief/packer.h"
 #include "relief_for_tests.h"
 #include "scene/scene.h"
@@ -417,17 +420,69 @@ TEST(relief_of_a_picture_smoothed_over_time) {
 
 namespace {
 
-Image packed(Signal signal, const Texture& left, const Texture& right) {
+Image packed(Signal signal, ID3D11ShaderResourceView* left, ID3D11ShaderResourceView* right) {
     Gpu& g = gpu();
     static Packer packer(g.device.Get(), shaders());
     const SignalLayout& l = layout_of(signal);
     const Texture target =
         make_texture(g.device.Get(), l.width, l.height,
                      DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, D3D11_BIND_RENDER_TARGET);
-    packer.render(g.ctx.Get(), target.rtv.Get(), signal, left.srv.Get(),
-                  right.srv.Get());
+    packer.render(g.ctx.Get(), target.rtv.Get(), signal, left, right);
     return grab(target.tex.Get());
 }
+
+Image packed(Signal signal, const Texture& left, const Texture& right) {
+    return packed(signal, left.srv.Get(), right.srv.Get());
+}
+
+// Private captures, same path as sj3d_still. Measure the cyan stroke at
+// its foreground projection and at the unwanted background projection.
+void replay_star_foreground() {
+    const auto& g = gpu();
+    EmbeddedHud hud(g.device.Get(), shaders());
+    ReliefRenderer renderer(g.device.Get(), shaders());
+    ReliefSettings s;
+    s.follow = true;
+    s.convergence_q = 0.02226788f;
+    int number = 0;
+    for (const char* file : {"capture_20261214_011500_617.sj3d", "capture_20261214_011525_035.sj3d"}) {
+        FrameData f;
+        std::string err;
+        if (!load_frame(captures() / "StarRuptureGameSteam-Win64-Shipping" / file, f, err) ||
+            f.width != 2560 || f.height != 1440 || !f.layout.reversed ||
+            f.color_space != ColorSpace::Sdr || !f.clean.empty() || !f.layer.empty()) {
+            CHECK_MSG(false, "unexpected StarRupture capture %s: %s", file, err.c_str());
+            return;
+        }
+        const auto in = upload_frame(g.device.Get(), f);
+        auto* scene = hud.separate(g.ctx.Get(), in.color.srv.Get(), in.depth.srv.Get(), true, ++number);
+        renderer.restart();
+        renderer.render(g.ctx.Get(), scene, in.depth.srv.Get(), f.layout, s);
+        hud.restore(g.ctx.Get(), in.color.srv.Get(), renderer);
+        const auto image = packed(Signal::Fp1080, renderer.eye_linear(0), renderer.eye_linear(1));
+        for (int eye : {0, 1}) {
+            const auto count = [&](int cx) {
+                int n = 0;
+                const int cy = (number == 1 ? 635 : 650) + layout_of(Signal::Fp1080).eye[eye].y;
+                for (int j = cy - 7; j <= cy + 7; ++j)
+                    for (int i = cx - 11; i <= cx + 11; ++i) {
+                        const auto* p = image.at(i, j);
+                        n += (p[1] + p[2]) / 2 - p[0] > 12;
+                    }
+                return n;
+            };
+            const int ghost = count(eye ? 1156 : 1130);
+            const int mark = count(eye ? 1129 : 1160);
+            std::printf("    %s eye %d: residual %d, mark %d\n", file, eye, ghost, mark);
+            CHECK(ghost <= 7 && mark >= 37);
+        }
+    }
+}
+const auto star_replay = [] {
+    if (std::getenv("SJ3D_STAR_REPLAY"))
+        Register("relief_star_foreground_replay", replay_star_foreground);
+    return true;
+}();
 
 Texture painted(uint32_t w, uint32_t h, uint32_t even, uint32_t odd) {
     std::vector<uint32_t> px(size_t(w) * h);

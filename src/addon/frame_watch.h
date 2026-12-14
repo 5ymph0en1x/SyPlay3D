@@ -107,6 +107,10 @@ public:
     void reset();
 
     const std::vector<Content>& contents() const { return contents_; }
+    const Content* content(Id depth) const { return find(depth); }
+    // All plausible scenes, including less busy surfaces than choose()'s
+    // favourite. Hardware state and image agreement are checked separately.
+    std::vector<Choice> candidates() const;
     // The busiest content drawn AND cleared inside one recorded list: nobody could
     // save it. Its depth is 0 when there was none that mattered.
     const Content& lost() const { return lost_; }

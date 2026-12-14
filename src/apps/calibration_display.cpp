@@ -1,0 +1,125 @@
+#include "apps/calibration_display.h"
+
+#include <algorithm>
+
+namespace sj3d {
+namespace {
+
+std::wstring caption(const CalibrationProgress& p, bool fr) {
+    const auto count = [](int n) {
+        return std::to_wstring(n) + L" / " + std::to_wstring(CalibrationProgress::goal);
+    };
+    switch (p.phase) {
+        case CalibrationPhase::Scenes: return count(p.scenes) + (fr ? L" scènes" : L" scenes");
+        case CalibrationPhase::Hud: return L"HUD  " + count(p.hud);
+        case CalibrationPhase::NoDepth: return fr ? L"Sans profondeur" : L"No depth";
+        case CalibrationPhase::Applied: return fr ? L"Profil appliqué" : L"Profile applied";
+        case CalibrationPhase::Loaded: return fr ? L"Profil chargé" : L"Profile loaded";
+        case CalibrationPhase::Inconclusive: return fr ? L"Profil inchangé" : L"No change";
+        case CalibrationPhase::Error: return fr ? L"Analyse arrêtée" : L"Analysis stopped";
+        default: return fr ? L"En attente" : L"Waiting";
+    }
+}
+
+// Rasterize only when the counters change. No window, screen DC or font installation.
+ComPtr<ID3D11Texture2D> make_card(ID3D11Device* device, const CalibrationProgress& p,
+                                 bool fr, int w, int h) {
+    const auto label = caption(p,fr);
+    const bool warning = p.phase == CalibrationPhase::NoDepth || p.phase == CalibrationPhase::Error ||
+                         p.phase == CalibrationPhase::Inconclusive;
+    const COLORREF accent = warning ? RGB(255,194,119) : RGB(101,238,209);
+    const int edge = w/24, y = h*2/5;
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = w;
+    info.bmiHeader.biHeight = -h;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    std::vector<uint32_t> rgba(size_t(w)*h);
+    HDC dc = CreateCompatibleDC(nullptr);
+    if (!dc) return {};
+    void* bits = nullptr;
+    HBITMAP image = CreateDIBSection(dc,&info,DIB_RGB_COLORS,&bits,nullptr,0);
+    HFONT font = CreateFontW(-w/19,0,0,0,FW_SEMIBOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
+                             OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,ANTIALIASED_QUALITY,
+                             DEFAULT_PITCH,L"Segoe UI");
+    if (image && font) {
+        auto old_bitmap = SelectObject(dc,image);
+        auto old_font = SelectObject(dc,font);
+        const auto fill = [&](RECT r,COLORREF colour) {
+            SetDCBrushColor(dc,colour);
+            FillRect(dc,&r,static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+        };
+        fill({0,0,w,h},RGB(12,21,35));
+        SetBkMode(dc,TRANSPARENT);
+        RECT row{edge,0,w-edge,2*y};
+        constexpr UINT format = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
+        SetTextColor(dc,RGB(242,248,255));
+        DrawTextW(dc,L"AutoCalibrate",-1,&row,format);
+        SetTextColor(dc,accent);
+        DrawTextW(dc,label.c_str(),-1,&row,format | DT_RIGHT);
+        RECT bar{edge,2*y,w-edge,2*y+std::max(3,h/13)};
+        fill(bar,RGB(51,72,97));
+        int n = p.phase == CalibrationPhase::Hud ? p.hud : p.scenes;
+        if (p.done() && !warning) n = CalibrationProgress::goal;
+        bar.right = edge + (w-2*edge)*std::min(n,CalibrationProgress::goal)/CalibrationProgress::goal;
+        if (n > 0) fill(bar,accent);
+        GdiFlush();
+        const auto* pixels = static_cast<const uint32_t*>(bits);
+        for (size_t i=0; i<rgba.size(); ++i) {
+            const auto v = pixels[i];
+            rgba[i] = 0xff000000u | ((v & 255) << 16) | (v & 0xff00) | ((v >> 16) & 255);
+        }
+        SelectObject(dc,old_font);
+        SelectObject(dc,old_bitmap);
+    }
+    DeleteDC(dc);
+    if (font) DeleteObject(font);
+    if (image) DeleteObject(image);
+    if (!font || !image) return {};
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = w;
+    desc.Height = h;
+    desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    const D3D11_SUBRESOURCE_DATA data{rgba.data(),UINT(w)*4,0};
+    ComPtr<ID3D11Texture2D> result;
+    device->CreateTexture2D(&desc,&data,&result);
+    return result;
+}
+
+}  // namespace
+
+void CalibrationDisplay::set(const CalibrationProgress& state,bool french) {
+    if (state_ == state && french_ == french) return;
+    clear();
+    state_ = state;
+    french_ = french;
+}
+
+void CalibrationDisplay::clear() {
+    state_.reset();
+    card_.Reset();
+    first_ms_ = -1;
+    width_ = height_ = 0;
+}
+
+void CalibrationDisplay::draw(const Gpu& gpu,const Texture& left,const Texture& right,double now_ms) {
+    if (!state_) return;
+    if (first_ms_ < 0) first_ms_ = now_ms;
+    if (state_->done() && now_ms-first_ms_ >= 4000) { clear(); return; }
+    D3D11_TEXTURE2D_DESC d{};
+    left.tex->GetDesc(&d);
+    if (d.Width < 320 || d.Height < 160) return;
+    const UINT w = std::clamp(d.Width/5,300u,640u);
+    if (width_ != w) {
+        width_ = w;
+        height_ = w/6;
+        card_ = make_card(gpu.device.Get(),*state_,french_,width_,height_);
+    }
+    if (!card_) return;
+    for (auto* eye : {left.tex.Get(),right.tex.Get()})
+        gpu.ctx->CopySubresourceRegion(eye,0,(d.Width-width_)/2,d.Height/35,0,card_.Get(),0,nullptr);
+}
+
+}  // namespace sj3d

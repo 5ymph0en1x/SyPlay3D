@@ -3,14 +3,16 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <set>
 
 #include "bridge/protocol.h"
 
-extern "C" __declspec(dllexport) const char* NAME = "SyPlay 3D";
+extern "C" __declspec(dllexport) const char* NAME = "SyPlay3D";
 extern "C" __declspec(dllexport) const char* DESCRIPTION =
-    "Hands the game's pictures and the depth of their scene to the SyPlay 3D engine.";
+    "Hands the game's pictures and the depth of their scene to the SyPlay3D engine.";
 
 namespace sj3d {
 
@@ -94,11 +96,43 @@ ColorSpace color_space_of(reshade::api::swapchain* chain) {
     }
 }
 
+// ReShade may rewrite its INI. The launcher owns a separate, per-game receipt.
+// Read only its fixed header, never a path or a command from the file.
+static bool capture_only() {
+    std::wstring exe(32768, L'\0');
+    const DWORD n = GetModuleFileNameW(nullptr, exe.data(), DWORD(exe.size()));
+    if (!n || n >= exe.size()) return false;
+    exe.resize(n);
+    std::ifstream receipt(std::filesystem::path(exe).parent_path() / L"SyPlay3D.install",
+                          std::ios::binary);
+    // Keep the on-disk v3 signature used by older launchers.
+    constexpr char header[] = "SyPlay 3D v3 CaptureOnly\n";
+    char bytes[sizeof header - 1];
+    return receipt.read(bytes, sizeof bytes) && !std::memcmp(bytes, header, sizeof bytes);
+}
+
+// Steam may already be running. Configure ReShade in this game only, before
+// the first swap chain and outside DllMain. ReShade 6.9 reads this switch
+// again on each effect runtime creation (including a resize or HDR change).
+void configure_capture(reshade::api::device*) {
+    guarded([] {
+        static std::once_flag once;
+        std::call_once(once, [] {
+            if (!capture_only()) return;
+            if (SetEnvironmentVariableW(L"RESHADE_DISABLE_EFFECT_RUNTIME", L"1"))
+                say(reshade::log::level::info, "SyPlay3D: capture only requested for this process");
+            else
+                say(reshade::log::level::error, "SyPlay3D: failed to request capture only");
+        });
+    });
+}
+
 }  // namespace sj3d
 
 BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         if (!reshade::register_addon(module)) return FALSE;
+        reshade::register_event<reshade::addon_event::init_device>(sj3d::configure_capture);
         sj3d::register_d3d11();
         sj3d::register_d3d12();
     } else if (reason == DLL_PROCESS_DETACH) {

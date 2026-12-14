@@ -1,4 +1,5 @@
 #include "bridge/producer12.h"
+#include "bridge/depth_copy.h"
 
 #include <d3dcompiler.h>
 
@@ -7,13 +8,6 @@
 
 namespace sj3d {
 namespace {
-
-constexpr char kCopyDepth[] = R"(
-Texture2D<float> src : register(t0);
-RWTexture2D<float> dst : register(u0);
-[numthreads(8, 8, 1)]
-void main(uint3 id : SV_DispatchThreadID) { dst[id.xy] = src[id.xy]; }
-)";
 
 // A layer of the game's, as opacity whatever it counts its alpha from. It is read where
 // it is: to move it to another state, one would have to know where each of its smaller
@@ -34,29 +28,6 @@ constexpr UINT kViews = 4;
 constexpr DXGI_FORMAT kLayerFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
 
 constexpr D3D12_RESOURCE_STATES kRead = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-
-struct Family {
-    DXGI_FORMAT typeless, readable;             // readable = its depth alone
-};
-Family family_of(DXGI_FORMAT format) {
-    switch (format) {
-        case DXGI_FORMAT_R32_TYPELESS:
-        case DXGI_FORMAT_D32_FLOAT:
-        case DXGI_FORMAT_R32_FLOAT:
-            return {DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_FLOAT};
-        case DXGI_FORMAT_R32G8X24_TYPELESS:
-        case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
-            return {DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS};
-        case DXGI_FORMAT_R24G8_TYPELESS:
-        case DXGI_FORMAT_D24_UNORM_S8_UINT:
-            return {DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_R24_UNORM_X8_TYPELESS};
-        case DXGI_FORMAT_R16_TYPELESS:
-        case DXGI_FORMAT_D16_UNORM:
-            return {DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_R16_UNORM};
-        default:
-            return {DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN};
-    }
-}
 
 // A layer's bytes as they are, when its texture lets them be read so.
 DXGI_FORMAT plain_view(DXGI_FORMAT format) {
@@ -101,7 +72,63 @@ private:
     UINT count_ = 0;
 };
 
+constexpr UINT64 kStampBytes=4*sizeof(uint32_t);
+HRESULT make_buffer(ID3D12Device* device,D3D12_HEAP_TYPE type,UINT64 bytes,
+                    ID3D12Resource** out) {
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width=bytes;
+    desc.Height=desc.SampleDesc.Count=1;
+    desc.DepthOrArraySize=desc.MipLevels=1;
+    desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type=type;
+    const auto state=type==D3D12_HEAP_TYPE_UPLOAD ? D3D12_RESOURCE_STATE_GENERIC_READ :
+                     type==D3D12_HEAP_TYPE_READBACK ? D3D12_RESOURCE_STATE_COPY_DEST :
+                                                       D3D12_RESOURCE_STATE_COMMON;
+    return device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,state,nullptr,
+                                            IID_PPV_ARGS(out));
+}
+
+bool matches_stamp(ID3D12Resource* receipt,uint64_t expected) {
+    const D3D12_RANGE read{0,kStampBytes},none{};
+    void* data=nullptr;
+    if (FAILED(receipt->Map(0,&read,&data))) return false;
+    const auto* words=static_cast<const uint32_t*>(data);
+    bool match=true;
+    for (unsigned i=0;i<4;++i)
+        if (words[i]!=((expected>>(16*i))&0xffff)) match=false;
+    receipt->Unmap(0,&none);
+    return match;
+}
+
 }  // namespace
+
+uint64_t StampWriter12::record(ID3D12Device* device,ID3D12GraphicsCommandList* list,
+                               Microsoft::WRL::ComPtr<ID3D12Resource>& marker) {
+    if (serial_==UINT64_MAX) return 0;
+    // Four offsets in one immutable upload buffer encode a unique 64-bit
+    // number. Closed lists can remain in flight without any CPU rewrites.
+    if (!digits_) {
+        constexpr unsigned count=65536;
+        if (FAILED(make_buffer(device,D3D12_HEAP_TYPE_UPLOAD,count*sizeof(uint32_t),
+                               digits_.GetAddressOf()))) return 0;
+        const D3D12_RANGE none{};
+        void* data=nullptr;
+        if (FAILED(digits_->Map(0,&none,&data))) { digits_.Reset(); return 0; }
+        for (unsigned i=0;i<count;++i) static_cast<uint32_t*>(data)[i]=i;
+        digits_->Unmap(0,nullptr);
+    }
+    if (!marker && FAILED(make_buffer(device,D3D12_HEAP_TYPE_DEFAULT,kStampBytes,
+                                      marker.GetAddressOf()))) return 0;
+    const auto value=++serial_;
+    for (unsigned i=0;i<4;++i) {
+        const auto digit=(value>>(16*i))&0xffff;
+        list->CopyBufferRegion(marker.Get(),i*sizeof(uint32_t),digits_.Get(),
+                               digit*sizeof(uint32_t),sizeof(uint32_t));
+    }
+    return value;
+}
 
 BridgeProducer12::~BridgeProducer12() { close(); }
 
@@ -139,9 +166,10 @@ bool BridgeProducer12::open(ID3D12Device* device, const std::wstring& name, std:
         hr = device_->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
                                           IID_PPV_ARGS(&signature_));
     if (FAILED(hr)) return give_up("the root signature", hr);
-    const auto make = [&](const char* source, ComPtr<ID3D12PipelineState>& pipeline) {
+    const auto make = [&](const char* source, ComPtr<ID3D12PipelineState>& pipeline,
+                          const char* entry = "main") {
         ComPtr<ID3DBlob> code;
-        HRESULT made = D3DCompile(source, std::strlen(source), nullptr, nullptr, nullptr, "main",
+        HRESULT made = D3DCompile(source, std::strlen(source), nullptr, nullptr, nullptr, entry,
                                   "cs_5_0", 0, 0, &code, nullptr);
         if (FAILED(made)) return made;
         D3D12_COMPUTE_PIPELINE_STATE_DESC desc = {};
@@ -150,6 +178,9 @@ bool BridgeProducer12::open(ID3D12Device* device, const std::wstring& name, std:
         return device_->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pipeline));
     };
     if (FAILED(hr = make(kCopyDepth, copy_depth_))) return give_up("the depth's copy", hr);
+    if (FAILED(hr = make(kResolveDepth, normal_ms_, "normalZ")) ||
+        FAILED(hr = make(kResolveDepth, reversed_ms_, "reversedZ")))
+        return give_up("the MSAA depth shader", hr);
     if (FAILED(hr = make(kCopyLayer, copy_layer_))) return give_up("the layer's copy", hr);
 
     const D3D12_DESCRIPTOR_HEAP_DESC heap = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -180,11 +211,20 @@ bool BridgeProducer12::open(ID3D12Device* device, const std::wstring& name, std:
 }
 
 void BridgeProducer12::finish() {
-    if (done_ && done_->GetCompletedValue() < done_value_) {
+    const auto deadline=GetTickCount64()+1000;
+    const auto drain=[deadline](ID3D12Fence* fence,uint64_t value) {
+        if (!fence || fence->GetCompletedValue()>=value) return;
         const HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        if (event && SUCCEEDED(done_->SetEventOnCompletion(done_value_, event)))
-            WaitForSingleObject(event, 1000);
+        const auto now=GetTickCount64();
+        if (event && now<deadline && SUCCEEDED(fence->SetEventOnCompletion(value,event)))
+            WaitForSingleObject(event,DWORD(deadline-now));
         if (event) CloseHandle(event);
+    };
+    drain(done_.Get(),done_value_);
+    // A failed join can leave an individual copy outside the done timeline.
+    if (sync_failed_) for (auto& pair:pairs_) {
+        drain(pair.depth.ready.Get(),pair.depth.submitted);
+        drain(pair.colour.ready.Get(),pair.colour.submitted);
     }
     tidy();
 }
@@ -196,9 +236,17 @@ void BridgeProducer12::close() {
     close_memory();
     list_.Reset();
     for (Turn& t : turns_) t = {};
+    for (Pair& p : pairs_) p = {};
+    join_.Reset();
+    joining_=sync_failed_=false;
+    verified_=mismatches_=0;
+    forced_flat_=0;
     views_.Reset();
     copy_depth_.Reset();
+    normal_ms_.Reset();
+    reversed_ms_.Reset();
     copy_layer_.Reset();
+    survey_={};
     signature_.Reset();
     done_.Reset();
     done_value_ = 0;
@@ -217,6 +265,24 @@ void BridgeProducer12::retire(ComPtr<ID3D12Resource>& texture) {
 void BridgeProducer12::tidy() {
     if (!done_) return;
     const uint64_t done = done_->GetCompletedValue();
+    // Until the two copies and their private join are complete the slot is
+    // owned by the producer. A bad receipt can only deliver colour.
+    for (auto& p:pairs_) if (p.expected && p.done<=done) {
+        const bool current=p.slot>=0 && done!=UINT64_MAX;
+        const bool ok=current && matches_stamp(p.receipt.Get(),p.expected);
+        if (current) {
+            if (ok) ++verified_;
+            else ++mismatches_;
+            if (!ok && !p.flat) ++forced_flat_;
+            // Only after GPU completion may a probe release its overwritten
+            // slot. Value zero makes it empty, including for a new reader.
+            hand_over(p.slot,p.probe_only ? 0 : p.value,p.info,p.flat || !ok,Extra::None);
+        }
+        if (!ok && p.sampled) survey_.discard_completed(p.done);
+        p.marker.Reset();
+        p.expected=0;
+        p.slot=-1;
+    }
     std::erase_if(retired_, [&](const Retired& r) { return r.done <= done; });
     for (Turn& t : turns_)
         if (t.done <= done) {
@@ -225,7 +291,16 @@ void BridgeProducer12::tidy() {
         }
 }
 
+std::optional<DepthResult12> BridgeProducer12::poll_probe() {
+    tidy();
+    // The fence can advance between tidy and poll. A measurement is
+    // unusable until its matching receipt has actually been checked.
+    for (const auto& p:pairs_) if (p.expected && p.sampled) return {};
+    return survey_.poll(done_.Get());
+}
+
 void BridgeProducer12::drop_textures() {
+    for (auto& p:pairs_) p.slot=-1;
     handles_.close();
     for (int i = 0; i < kSlots; ++i) {
         retire(color_[i]);
@@ -287,29 +362,73 @@ bool BridgeProducer12::rebuild(const Shape& shape) {
     return true;
 }
 
-bool BridgeProducer12::make_snapshot(const D3D12_RESOURCE_DESC& depth) {
-    const Family family = family_of(depth.Format);
-    if (snapshot_) {
-        const D3D12_RESOURCE_DESC ours = snapshot_->GetDesc();
+bool BridgeProducer12::make_snapshot(const D3D12_RESOURCE_DESC& depth,
+                                     ComPtr<ID3D12Resource>& target,bool bounded) {
+    const auto family = family_of(depth.Format);
+    if (target) {
+        const D3D12_RESOURCE_DESC ours = target->GetDesc();
         if (ours.Width == depth.Width && ours.Height == depth.Height &&
-            ours.Format == family.typeless)
+            ours.Format == family.typeless && ours.SampleDesc.Count == depth.SampleDesc.Count &&
+            ours.SampleDesc.Quality == depth.SampleDesc.Quality)
             return true;
-        retire(snapshot_);
+        if (bounded) target.Reset(); // this pair is already complete
+        else retire(target);
     }
     const D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
                                         D3D12_MEMORY_POOL_UNKNOWN, 0, 0};
-    const auto desc = texture_desc(depth.Width, depth.Height, family.typeless,
-                                   D3D12_RESOURCE_FLAG_NONE);
+    auto desc = texture_desc(depth.Width, depth.Height, family.typeless,
+                             depth.SampleDesc.Count > 1 ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+                                                        : D3D12_RESOURCE_FLAG_NONE);
+    desc.SampleDesc = depth.SampleDesc;
+    if (bounded && device_->GetResourceAllocationInfo(0,1,&desc).SizeInBytes>96ull*1024*1024)
+        return fail("the cross-queue depth budget",E_OUTOFMEMORY);
     const HRESULT hr = device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
                                                         D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                                        IID_PPV_ARGS(&snapshot_));
-    snapshot_view_ = family.readable;
+                                                        IID_PPV_ARGS(&target));
     return SUCCEEDED(hr) || fail("the depth's copy", hr);
+}
+
+HRESULT BridgeProducer12::Copy::record(ID3D12Device* device,Picture source,ID3D12Resource* target,
+                                        ID3D12Resource* marker,ID3D12Resource* receipt) {
+    constexpr auto direct=D3D12_COMMAND_LIST_TYPE_DIRECT;
+    HRESULT hr=S_OK;
+    if (!ready) hr=device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&ready));
+    if (SUCCEEDED(hr) && !allocator)
+        hr=device->CreateCommandAllocator(direct,IID_PPV_ARGS(&allocator));
+    if (FAILED(hr)) return hr;
+    if (list) {
+        hr=allocator->Reset();
+        if (SUCCEEDED(hr)) hr=list->Reset(allocator.Get(),nullptr);
+    } else {
+        hr=device->CreateCommandList(0,direct,allocator.Get(),nullptr,IID_PPV_ARGS(&list));
+    }
+    if (FAILED(hr)) return hr;
+    Barriers barriers;
+    barriers.add(source.resource,source.state,D3D12_RESOURCE_STATE_COPY_SOURCE);
+    barriers.record(list.Get());
+    D3D12_TEXTURE_COPY_LOCATION src{},dst{};
+    src.Type=dst.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    src.pResource=source.resource;
+    dst.pResource=target;
+    list->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
+    if (marker) list->CopyBufferRegion(receipt,0,marker,0,kStampBytes);
+    barriers.add(source.resource,D3D12_RESOURCE_STATE_COPY_SOURCE,source.state);
+    barriers.record(list.Get());
+    return list->Close();
+}
+
+HRESULT BridgeProducer12::Copy::submit(ID3D12CommandQueue* queue,uint64_t value) {
+    ID3D12CommandList* const work[]={list.Get()};
+    queue->ExecuteCommandLists(1,work);
+    submitted=value;
+    return queue->Signal(ready.Get(),value);
 }
 
 Publish BridgeProducer12::publish(ID3D12CommandQueue* queue, const Picture& color,
                                   const Picture& depth, const FrameInfo& info, Extra kind,
-                                  const Picture& extra_picture, float empty_alpha) {
+                                  const Picture& extra_picture, float empty_alpha,
+                                  const DepthProbe12& probe,ID3D12CommandQueue* depth_queue,
+                                  Stamp12 stamp,bool probe_only) {
     tidy();
     if (!is_open() || !queue || !color.resource) {
         error_ = "publish: not open, or no picture";
@@ -317,10 +436,41 @@ Publish BridgeProducer12::publish(ID3D12CommandQueue* queue, const Picture& colo
     }
     if (!engine_present()) return Publish::Idle;
 
+    const bool across=depth_queue && depth_queue!=queue;
+    if ((stamp.expected!=0)!=(stamp.buffer!=nullptr) || (stamp.expected && !across) ||
+        (probe_only && (!stamp.expected || depth.resource || !probe.token))) {
+        error_="incomplete depth submission stamp";
+        return Publish::Failed;
+    }
+    const Picture source=depth.resource ? depth : Picture{probe.resource,probe.state};
+    Pair* pair=nullptr;
+    const auto completed=done_->GetCompletedValue();
+    if (sync_failed_ || completed==UINT64_MAX) return Publish::Failed;
+    // The shared timeline must never be signalled out of order when a menu,
+    // a probe or a scene change switches the publishing queue.
+    if (across!=joining_ && completed<done_value_) return Publish::Busy;
+    if (across) {
+        if (!source.resource || (probe.resource && probe.resource!=source.resource) ||
+            extra_picture.resource || depth_queue->GetDesc().Type!=D3D12_COMMAND_LIST_TYPE_DIRECT ||
+            queue->GetDesc().Type!=D3D12_COMMAND_LIST_TYPE_DIRECT) {
+            error_="incompatible cross-queue sources";
+            return Publish::Failed;
+        }
+        for (auto& p:pairs_) if (!p.expected && p.done<=completed) { pair=&p; break; }
+        if (!pair) return Publish::Busy;
+        if (!join_) {
+            const D3D12_COMMAND_QUEUE_DESC desc{};
+            const auto hr=device_->CreateCommandQueue(&desc,IID_PPV_ARGS(&join_));
+            if (FAILED(hr)) {
+                fail("the private capture queue",hr);
+                return Publish::Failed;
+            }
+        }
+    }
     const D3D12_RESOURCE_DESC color_desc = color.resource->GetDesc();
     D3D12_RESOURCE_DESC depth_desc = {};
-    if (depth.resource) {
-        depth_desc = depth.resource->GetDesc();
+    if (depth.resource || across) {
+        depth_desc = source.resource->GetDesc();
     } else {
         // Whatever the last scene had: a menu must not cost new textures.
         depth_desc.SampleDesc.Count = 1;
@@ -346,7 +496,7 @@ Publish BridgeProducer12::publish(ID3D12CommandQueue* queue, const Picture& colo
                       uint32_t(depth_desc.Width), depth_desc.Height,
                       shareable(color_desc.Format), extra_format};
     if (shape.format == DXGI_FORMAT_UNKNOWN || color_desc.SampleDesc.Count != 1 ||
-        depth_desc.SampleDesc.Count != 1 ||
+        !depth_samples(depth_desc.SampleDesc.Count) ||
         family_of(depth_desc.Format).typeless == DXGI_FORMAT_UNKNOWN) {
         char text[160];
         std::snprintf(text, sizeof text,
@@ -364,7 +514,9 @@ Publish BridgeProducer12::publish(ID3D12CommandQueue* queue, const Picture& colo
             return Publish::Failed;
         }
     }
-    if (depth.resource && !make_snapshot(depth_desc)) return Publish::Failed;
+    auto& snapshot=pair ? pair->snapshot : snapshot_;
+    if ((depth.resource || across) && !make_snapshot(depth_desc,snapshot,across))
+        return Publish::Failed;
 
     // The card may be several pictures late: then the oldest submission's memory is
     // not free yet either.
@@ -374,7 +526,16 @@ Publish BridgeProducer12::publish(ID3D12CommandQueue* queue, const Picture& colo
         take_slot(read_fence_->GetCompletedValue(), written_fence_->GetCompletedValue());
     if (index < 0) return Publish::Busy;
 
-    HRESULT hr = turn.allocator->Reset();
+    HRESULT hr=S_OK;
+    if (pair) {
+        if (stamp.expected && !pair->receipt)
+            hr=make_buffer(device_.Get(),D3D12_HEAP_TYPE_READBACK,kStampBytes,
+                           pair->receipt.GetAddressOf());
+        if (SUCCEEDED(hr)) hr=pair->colour.record(device_.Get(),color,color_[index].Get());
+        if (SUCCEEDED(hr)) hr=pair->depth.record(device_.Get(),source,snapshot.Get(),
+                                                  stamp.buffer,pair->receipt.Get());
+    }
+    if (SUCCEEDED(hr)) hr = turn.allocator->Reset();
     if (SUCCEEDED(hr)) hr = list_->Reset(turn.allocator.Get(), copy_depth_.Get());
     if (FAILED(hr)) {
         give_back(index);
@@ -389,18 +550,20 @@ Publish BridgeProducer12::publish(ID3D12CommandQueue* queue, const Picture& colo
         list_->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
     };
     Barriers barriers;
-    barriers.add(color.resource, color.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    barriers.add(depth.resource, depth.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    barriers.add(twin.resource, twin.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    barriers.record(list_.Get());
-    copy(color.resource, color_[index].Get());
-    if (twin.resource) copy(twin.resource, extra_[index].Get());
-    if (depth.resource) copy(depth.resource, snapshot_.Get());
-    barriers.add(color.resource, D3D12_RESOURCE_STATE_COPY_SOURCE, color.state);
-    barriers.add(depth.resource, D3D12_RESOURCE_STATE_COPY_SOURCE, depth.state);
-    barriers.add(twin.resource, D3D12_RESOURCE_STATE_COPY_SOURCE, twin.state);
-    if (depth.resource)
-        barriers.add(snapshot_.Get(), D3D12_RESOURCE_STATE_COPY_DEST, kRead);
+    if (!pair) {
+        barriers.add(color.resource, color.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        barriers.add(depth.resource, depth.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        barriers.add(twin.resource, twin.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        barriers.record(list_.Get());
+        copy(color.resource, color_[index].Get());
+        if (twin.resource) copy(twin.resource, extra_[index].Get());
+        if (depth.resource) copy(depth.resource, snapshot.Get());
+        barriers.add(color.resource, D3D12_RESOURCE_STATE_COPY_SOURCE, color.state);
+        barriers.add(depth.resource, D3D12_RESOURCE_STATE_COPY_SOURCE, depth.state);
+        barriers.add(twin.resource, D3D12_RESOURCE_STATE_COPY_SOURCE, twin.state);
+    }
+    if (depth.resource || pair)
+        barriers.add(snapshot.Get(), D3D12_RESOURCE_STATE_COPY_DEST, kRead);
     barriers.record(list_.Get());
     // One texture read into another by a shader; `pair` is which of the turn's views.
     const auto compute = [&](ID3D12PipelineState* shader, UINT pair, ID3D12Resource* from,
@@ -413,9 +576,13 @@ Publish BridgeProducer12::publish(ID3D12CommandQueue* queue, const Picture& colo
         gpu.ptr += UINT64(first) * view_size_;
         D3D12_SHADER_RESOURCE_VIEW_DESC view = {};
         view.Format = as;
-        view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        if (pair == 0 && depth_desc.SampleDesc.Count > 1) {
+            view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
+        } else {
+            view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            view.Texture2D.MipLevels = 1;
+        }
         view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        view.Texture2D.MipLevels = 1;
         device_->CreateShaderResourceView(from, &view, cpu);
         cpu.ptr += view_size_;
         device_->CreateUnorderedAccessView(to, nullptr, nullptr, cpu);
@@ -431,9 +598,16 @@ Publish BridgeProducer12::publish(ID3D12CommandQueue* queue, const Picture& colo
         compute(copy_layer_.Get(), 1, layer, plain_view(layer->GetDesc().Format),
                 extra_[index].Get(), empty_alpha > 0.5f, shape.width, shape.height);
     if (depth.resource) {
-        compute(copy_depth_.Get(), 0, snapshot_.Get(), snapshot_view_, depth_[index].Get(), 0,
+        auto* shader = depth_desc.SampleDesc.Count == 1 ? copy_depth_.Get()
+                       : info.reversed_depth ? reversed_ms_.Get() : normal_ms_.Get();
+        compute(shader, 0, snapshot.Get(), family_of(depth_desc.Format).readable, depth_[index].Get(), 0,
                 shape.depth_width, shape.depth_height);
-        barriers.add(snapshot_.Get(), kRead, D3D12_RESOURCE_STATE_COPY_DEST);
+    }
+    const bool sampled=survey_.record(device_.Get(),list_.Get(),probe,color_[index].Get(),
+        layer ? extra_[index].Get() : nullptr,
+        pair || (depth.resource && probe.resource==depth.resource) ? snapshot.Get() : nullptr,across);
+    if (depth.resource || pair) {
+        barriers.add(snapshot.Get(), kRead, D3D12_RESOURCE_STATE_COPY_DEST);
         barriers.record(list_.Get());
     }
     hr = list_->Close();
@@ -443,16 +617,50 @@ Publish BridgeProducer12::publish(ID3D12CommandQueue* queue, const Picture& colo
         return Publish::Failed;
     }
     ID3D12CommandList* const lists[] = {list_.Get()};
+    turn.depth=pair ? source.resource : depth.resource;
+    turn.layer=layer;
+    turn.done=done_value_+1;
+    // Both lists and the consumer are closed before submitting anything.
+    // The game's queues only signal. Neither can be blocked by SyPlay or
+    // acquire a circular dependency on a future Present.
+    if (pair) {
+        const auto ticket=turn.done;
+        pair->marker=stamp.buffer;
+        hr=pair->depth.submit(depth_queue,ticket);
+        if (SUCCEEDED(hr)) hr=pair->colour.submit(queue,ticket);
+        if (SUCCEEDED(hr)) hr=join_->Wait(pair->depth.ready.Get(),ticket);
+        if (SUCCEEDED(hr)) hr=join_->Wait(pair->colour.ready.Get(),ticket);
+        if (FAILED(hr)) {
+            sync_failed_=true;
+            fail("synchronizing the capture queues",hr);
+            return Publish::Failed;
+        }
+        queue=join_.Get();
+        pair->done=ticket;
+    }
     queue->ExecuteCommandLists(1, lists);
     const uint64_t value = next_value();
-    queue->Signal(written_fence_.Get(), value);
-    queue->Signal(done_.Get(), ++done_value_);
-    turn.done = done_value_;
-    turn.depth = depth.resource;
-    turn.layer = layer;
+    hr=queue->Signal(written_fence_.Get(), value);
+    const auto finished=queue->Signal(done_.Get(), ++done_value_);
+    if (FAILED(hr) || FAILED(finished)) {
+        sync_failed_=true;
+        fail("signalling completion of the capture",FAILED(hr) ? hr : finished);
+        return Publish::Failed;
+    }
+    joining_=across;
+    if (sampled) survey_.submitted(turn.done);
     turn_ = (turn_ + 1) % kTurns;
-    hand_over(index, value, info, depth.resource == nullptr,
-              extra.resource ? kind : Extra::None);
+    if (stamp.expected) {
+        pair->slot=index;
+        pair->value=value;
+        pair->expected=stamp.expected;
+        pair->info=info;
+        pair->flat=!depth.resource;
+        pair->probe_only=probe_only;
+        pair->sampled=sampled;
+    } else {
+        hand_over(index,value,info,!depth.resource,extra.resource ? kind : Extra::None);
+    }
     return Publish::Done;
 }
 

@@ -20,6 +20,7 @@ struct InterfaceSettings {
     // How a game bends an interface it draws apart: across, then up and down.
     float curve_x = 0.0f, curve_y = 0.0f;
     bool markers = false;           // Cyberpunk's yellow navigation markers
+    bool linear_hud = false;       // paired clean + final images blended in linear light
 };
 
 class InterfaceLayer {

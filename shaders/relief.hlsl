@@ -120,7 +120,11 @@ void CS_Aim(uint3 id : SV_DispatchThreadID) {
         // whole scene would never be still.
         float was = log2(PlaneOut[0]), way = log2(q0) - was;
         way = sign(way) * max(abs(way) - 0.1, 0.0);
-        q0 = exp2(was + way * (way > 0.0 ? settle_near : settle_far));
+        float delta = way * (way > 0.0 ? settle_near : settle_far);
+        // exp2(log2(q)) can round differently on hardware. Leave the
+        // previous convergence untouched inside the dead band.
+        if (delta == 0.0) return;
+        q0 = exp2(was + delta);
     }
     PlaneOut[0] = q0;
 }
@@ -173,6 +177,19 @@ float along_row(int2 p, float t) {
                    true_disparity(p + int2(1, 0)), true_disparity(p + int2(2, 0)), t);
 }
 
+// Keep both projections of every surface inside the picture. The falloff
+// depends on the local displacement, so surfaces on the screen stay put.
+// Linear at the frame, quadratic at the join: |d| never decreases as a
+// function of the input |d|, and a flat surface never folds back on itself.
+float framed_disparity(float d, int x) {
+    float edge = min(x, size.x - 1 - x);
+    float band = max(1.25 * abs(d), min(.06 * size.x, 2.4 * abs(d)));
+    if (edge >= band) return d;
+    float t = edge / max(band, 1e-4);
+    float u = max(0.0, t - .5);
+    return d * (4.0 / 3.0) * (t - u*u);
+}
+
 [numthreads(8, 8, 1)]
 void CS_Disparity(uint3 id : SV_DispatchThreadID) {
     int2 p = int2(id.xy);
@@ -194,7 +211,7 @@ void CS_Disparity(uint3 id : SV_DispatchThreadID) {
     if (d > soft_px)
         d = span > 1e-3 ? soft_px + (d - soft_px) / (1.0 + (d - soft_px) / span)
                         : soft_px;
-    DispOut[p] = d;
+    DispOut[p] = framed_disparity(d, p.x);
     int2 there = int2((p + 0.5) * float2(depth_size) / float2(size));
     HeldOut[p] = Closed[clamp(there, 0, depth_size - 1)].y;
 }
@@ -203,7 +220,7 @@ void CS_Disparity(uint3 id : SV_DispatchThreadID) {
 Texture2D<float> Disp : register(t0);
 Texture2D<float4> Colour : register(t1);
 RWTexture2D<unorm float4> NearOut : register(u0);   // near layer, its cover
-RWTexture2D<unorm float4> OwnOut : register(u1);    // the pixel's own layer, alone
+RWTexture2D<unorm float4> OwnOut : register(u1);    // the pixel's own layer, background slope code
 RWTexture2D<uint> InfoOut : register(u2);
 RWTexture2D<float> LentOut : register(u3);          // see kLent
 
@@ -262,6 +279,87 @@ float3 side_colour(int2 p, int2 way) {
     return count > 0.0 ? sum / max(count, 1.0) : last;
 }
 
+// A single stroke still has good references on its two sides. Reserve
+// the wider estimate for a cluster whose antialiased edges can overlap.
+int opening_width(int2 p, int2 way) {
+    float d = disp(p);
+    [loop] for (int i = 1; i <= 4 * matte_reach; ++i) {
+        if (disp(p - i * way) - d > 4 * matte_reach) return i;
+        if (abs(disp(p - i * way) - d) > step_px) break;
+    }
+    return 0;
+}
+
+// Between fine strokes there may be no clean reference on this row. Take
+// a trimmed mean around the opening, rejecting other surfaces and outliers.
+float3 background_colour(int2 p, float3 fallback) {
+    float d = disp(p);
+    float3 sum = 0.0, lo = 1.0, hi = 0.0;
+    float count = 0.0;
+    [unroll] for (int j = -1; j <= 1; ++j) {
+        [unroll] for (int i = -1; i <= 1; ++i) {
+            int2 t = p + int2(i, j) * matte_reach;
+            if ((i || j) && !outside(t) && abs(disp(t) - d) <= step_px) {
+                float3 c = Colour[clamp(t, 0, size - 1)].rgb;
+                sum += c;
+                lo = min(lo, c);
+                hi = max(hi, c);
+                count += 1.0;
+            }
+        }
+    }
+    return count > 2.0 ? (sum - lo - hi) / max(count - 2.0, 1.0) : fallback;
+}
+
+// Measure the direction of lines entering a broad occlusion. Match two
+// vertical strips of the background, once at the edge for both eyes. Ignore
+// other surfaces and require a clear improvement over a horizontal copy.
+float background_luma(int2 p, float d) {
+    if (outside(p) || abs(disp(p) - d) > step_px) return -1.0;
+    return dot(Colour[clamp(p, 0, size - 1)].rgb, float3(0.25, 0.5, 0.25));
+}
+
+float background_slope(int2 p, int dir) {
+    float d = disp(p);
+    int stride = clamp(int(round(size.x / 900.0)), 1, 4);
+    int2 first = p + int2(dir * (matte_reach + 1), 0);
+    int2 second = first + int2(6 * dir * stride, 0);
+    if (outside(second)) return 0.0;
+
+    // Nine candidate slopes (-4/6 .. 4/6). Slide the second strip by a
+    // single tap per row, so each of the 17 + 25 samples is read only once.
+    float2 cost[9];
+    float window[9];
+    [unroll] for (int i = 0; i < 9; ++i) {
+        cost[i] = 0.0;
+        window[i] = 0.0;
+    }
+    [loop] for (int row = -16; row <= 8; ++row) {
+        [unroll] for (int s = 0; s < 8; ++s) window[s] = window[s + 1];
+        window[8] = background_luma(second + int2(0, (row + 4) * stride), d);
+        if (row < -8) continue;
+        float a = background_luma(first + int2(0, row * stride), d);
+        [unroll] for (int j = 0; j < 9; ++j) {
+            if (a >= 0.0 && window[j] >= 0.0)
+                cost[j] += float2(min(0.25, abs(window[j] - a)), 1);
+        }
+    }
+    float best = 1.0, code = 0.0;
+    [unroll] for (int k = 0; k < 9; ++k) {
+        float error = cost[k].x / max(1.0, cost[k].y);
+        if (cost[k].y >= 8.0 && error < best) {
+            best = error;
+            code = (k + 1.0) / 255.0;
+        }
+    }
+    float straight = cost[4].x / max(1.0, cost[4].y);
+    if (cost[4].y < 8.0) return 0.0;
+    if (best + 0.004 < 0.6 * straight) return code;
+    // On a uniform patch, a reflection can pull in a line from beyond
+    // the measured region. Continue horizontally instead.
+    return straight < 0.025 ? 5.0 / 255.0 : 0.0;
+}
+
 // The pixels next to a contour mix both sides: picture = cover * near +
 // (1 - cover) * far. Both parts are told apart here, so that each can move with
 // its own layer (SyLC's two layers, with a true depth to say where).
@@ -305,6 +403,18 @@ void CS_Matte(uint3 id : SV_DispatchThreadID) {
         float3 other_ref = side_colour(other, way);
         float3 near_ref = is_near ? own_ref : other_ref;
         float3 far_ref = is_near ? other_ref : own_ref;
+        int opening = 0;
+        [branch] if (disp(other) - disp(own) > 4 * matte_reach)
+            opening = opening_width(own, way);
+        [branch] if (opening > 0) {
+            int2 mid = own - way * ((opening - 1) >> 1);
+            float3 centre = Colour[clamp(mid, 0, size - 1)].rgb;
+            float3 estimate = background_colour(p, centre);
+            // In a wider opening the middle also gives a direct, local
+            // observation away from the soft sides of both strokes.
+            float confidence = 1.0 - smoothstep(0.20, 0.35, length(centre - estimate));
+            far_ref = lerp(estimate, centre, confidence * smoothstep(2.0, 5.0, opening) / 3.0);
+        }
 
         float3 contrast = near_ref - far_ref;
         float energy = dot(contrast, contrast);
@@ -331,13 +441,19 @@ void CS_Matte(uint3 id : SV_DispatchThreadID) {
             near_layer = float4(own_layer, a);
             info |= kNearEdge;
         } else {
+            if (opening > 0) own_layer = far_ref;
             near_layer = float4(near_ref, a);
             info |= along_row ? kFarEdge : kLent;
             if (!along_row) lent = disp(other);
         }
     }
     NearOut[p] = near_layer;
-    OwnOut[p] = float4(own_layer, 1.0);
+    float slope = 0.0;
+    [branch] if ((info & kFarEdge) && k == 0 &&
+        disp(p + way) - disp(p) > 4 * matte_reach &&
+        disp(p + 3 * matte_reach * way) - disp(p) > 4 * matte_reach)
+        slope = background_slope(p, -way.x);
+    OwnOut[p] = float4(own_layer, slope);
     InfoOut[p] = info;
     LentOut[p] = lent;
 }
@@ -362,9 +478,24 @@ float cover_outwards(int n, int dir, int k, int y) {
     return (info & kFarEdge) ? a : 0.0;
 }
 
-// A surface continued past its last pixel `n`: its own picture, mirrored, back
-// and forth over what is seen of it on this row (`dir` leads into it).
-float3 beyond(int n, int dir, float along, int y) {
+// Follow a measured line into a large opening. Both vertical taps must
+// belong to the background, even where the foreground curves across it.
+float3 extend_background(int2 p, int dir, float along, float slope, float3 fallback) {
+    float d = disp(p);
+    [loop] for (int i = 3; i <= 4 * reach; i *= 2) {
+        float y = p.y + slope * (along + i);
+        int2 t = int2(p.x + dir * i, int(floor(y)));
+        if (outside(t) || outside(t + kColumn)) break;
+        if (abs(disp(t) - d) <= step_px && abs(disp(t + kColumn) - d) <= step_px &&
+            abs(disp(t - dir * matte_reach * kRow) - d) <= step_px)
+            return lerp(Own[t].rgb, Own[t + kColumn].rgb, frac(y));
+    }
+    return fallback;
+}
+
+// Continue a surface past its last pixel n (dir leads into it). Keep the
+// texture of the original reflection for short gaps.
+float3 reflected(int n, int dir, float along, int y) {
     int run = 0, wanted = min(int(ceil(along)), 2 * reach);
     bool whole = true;
     [loop] for (; run < wanted && whole; ++run) {
@@ -381,6 +512,18 @@ float3 beyond(int n, int dir, float along, int y) {
     int m = int(floor(at));
     return lerp(Own[int2(in_row(m), y)].rgb, Own[int2(in_row(m + 1), y)].rgb,
                 saturate(at - m));
+}
+
+float3 beyond(int n, int dir, float along, int y) {
+    float3 c = reflected(n, dir, along, y);
+    int2 p = int2(n, y);
+    float code = Own[p].a;
+    [branch] if (code > 0.0) {
+        float slope = (round(255.0 * code) - 5.0) / 6.0;
+        float3 extension = extend_background(p, dir, along, slope, c);
+        c = lerp(c, extension, smoothstep(0.5, 3.0, along));
+    }
+    return c;
 }
 
 [numthreads(8, 8, 1)]
@@ -404,10 +547,8 @@ void CS_Eye(uint3 id : SV_DispatchThreadID) {
     const int first = max(p.x - reach, 0), last = min(p.x + reach, size.x - 2);
     float d0 = Disp[int2(first, p.y)];
     uint i0 = Info[int2(first, p.y)];
-    if (first == 0) {                       // what lies beyond the picture's side
-        float out_by = half_eye * d0 - x;
-        if (out_by > 0.0) { gap.y = out_by; gap_px.y = 0; }
-    }
+    // The first and last column now project onto themselves. Only an
+    // occlusion *inside* the picture can request background reconstruction.
     [loop] for (int j = first; j <= last; ++j) {
         float d1 = Disp[int2(j + 1, p.y)];
         uint i1 = Info[int2(j + 1, p.y)];
@@ -475,11 +616,6 @@ void CS_Eye(uint3 id : SV_DispatchThreadID) {
         d0 = d1;
         i0 = i1;
     }
-    if (last == size.x - 2) {
-        float out_by = x - ((size.x - 1) + half_eye * d0);
-        if (out_by > 0.0 && out_by < gap.x) { gap.x = out_by; gap_px.x = size.x - 1; }
-    }
-
     float3 colour;
     float invented = 0.0;
     if (solid_d > kNone) {
@@ -513,6 +649,9 @@ void CS_Eye(uint3 id : SV_DispatchThreadID) {
         invented *= 1.0 - edge_a;
     }
     if (lent_d > solid_d && lent_d > edge_d) colour = lerp(colour, lent_c, lent_a);
+    // A soft edge from an adjacent row is real coverage too. In particular
+    // the repair pass must not overwrite it as an empty disocclusion.
+    if (lent_d > solid_d) invented *= 1.0 - lent_a;
     EyeOut[p] = float4(colour, 1.0 - invented);
 }
 

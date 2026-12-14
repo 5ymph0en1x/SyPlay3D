@@ -10,7 +10,9 @@ body:
     attributes:
       label: Where did the problem appear?
       options:
-        - Setup or add-on detection
+        - Steam discovery or game preparation
+        - AutoCalibrate or local profiles
+        - ReShade mode or add-on detection
         - Ten-second test
         - Game launch or connection
         - Stereo image or HUD
@@ -21,7 +23,7 @@ body:
   - type: input
     id: software
     attributes:
-      label: SyPlay version, game build, store and ReShade version
+      label: SyPlay3D version, game build, Steam AppID and ReShade mode
     validations:
       required: true
   - type: input

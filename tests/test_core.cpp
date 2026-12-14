@@ -4,6 +4,7 @@
 #include <fstream>
 
 #include "apps/nvidia_mode.h"
+#include "apps/stable_depth.h"
 #include "check.h"
 #include "core/frame_file.h"
 #include "core/layout.h"
@@ -11,6 +12,20 @@
 
 using namespace sj3d;
 namespace fs = std::filesystem;
+
+TEST(stable_depth_needs_continuous_real_frames) {
+    StableDepth track;
+    for (unsigned i=1;i<=344;++i) CHECK(!track.observe(i,i*20,false));
+    for (unsigned i=1;i<=300;++i) CHECK(!track.observe(345,7000+i*20,true));
+    for (unsigned i=1;i<=59;++i) CHECK(!track.observe(345+i,13000+i*100,true));
+    CHECK(!track.observe(405,19000,false));
+    for (unsigned i=1;i<=100;++i) CHECK(!track.observe(405+i,19000+i*40,true));
+    for (unsigned i=1;i<=60;++i) CHECK(!track.observe(505+i,25000+i*40,true));
+    CHECK(!track.observe(566,30040,true)); // long gap starts over
+    for (unsigned i=1;i<59;++i) CHECK(!track.observe(566+i,30040+i*100,true));
+    CHECK(track.observe(625,35940,true));
+    CHECK(!track.observe(626,36040,true));
+}
 
 TEST(layout_frame_packing_720p) {
     const SignalLayout& l = layout_of(Signal::Fp720);

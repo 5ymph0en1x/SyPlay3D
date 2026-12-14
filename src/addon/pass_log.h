@@ -20,9 +20,12 @@ public:
         bool operator==(const Surface&) const = default;
     };
     struct State {
+        enum class DepthView { Unspecified, Writable, Unconfirmed };
         Surface targets[4], depth;
+        DepthView depth_view = DepthView::Unspecified;
         int target_count = 0;
         bool blend = false, masked = false, test = false, write = false, compute = false;
+        bool gpu_counted = false;
         int compare = 0;                // D3D11_COMPARISON_FUNC, the same in Direct3D 12
         float view[6] = {};             // x y width height z0 z1
         bool operator==(const State&) const = default;

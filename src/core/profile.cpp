@@ -35,6 +35,8 @@ bool load_profile(const std::filesystem::path& path, Profile& out, std::string& 
                         {"interface_curve_y", &out.curve_y, -0.3f, 0.3f},
                         {"interface_depth", &out.interface_depth, -0.02f, 0.02f},
                         {"objective_markers", &out.objective_markers, 0.0f, 1.0f},
+                        {"depth_flip_y", &out.depth_flip_y, 0.0f, 1.0f},
+                        {"hud_linear", &out.hud_linear, 0.0f, 1.0f},
                         {"sight_x", &out.sight_x, 0.0f, 1.0f},
                         {"sight_y", &out.sight_y, 0.0f, 1.0f},
                         {"hdr_white", &out.hdr_white, 50.0f, 4000.0f},
@@ -52,7 +54,7 @@ bool load_profile(const std::filesystem::path& path, Profile& out, std::string& 
         for (const Key& k : keys)
             if (name == k.name) key = &k;
         if (!key || text.empty() || *end || !std::isfinite(value) || value < key->low ||
-            value > key->high) {
+            value > key->high || ((name=="depth_flip_y" || name=="hud_linear") && value!=0 && value!=1)) {
             err = path.string() + ", line " + std::to_string(number) + ": \"" + line + "\"";
             return false;
         }

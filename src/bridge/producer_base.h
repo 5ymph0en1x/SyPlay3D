@@ -42,6 +42,8 @@ public:
     void tell(const CaptureStats& stats);
 
     const std::string& last_error() const { return error_; }
+    // The member of a format's family that can be shared and sampled.
+    static DXGI_FORMAT shareable(DXGI_FORMAT format);
 
 protected:
     struct Shape {
@@ -84,8 +86,6 @@ protected:
     virtual void drop_textures() = 0;
 
     bool fail(const char* what, HRESULT hr);
-    // The member of a format's family that can be shared and sampled.
-    static DXGI_FORMAT shareable(DXGI_FORMAT format);
 
     std::string error_;
 

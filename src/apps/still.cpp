@@ -3,10 +3,13 @@
 #include <cstdio>
 
 #include "apps/args.h"
+#include "core/autocalibrate.h"
 #include "core/capture.h"
 #include "core/profile.h"
 #include "relief/colour.h"
+#include "relief/embedded_hud.h"
 #include "relief/interface.h"
+#include "relief/layers.h"
 #include "relief/packer.h"
 #include "relief/relief.h"
 
@@ -16,13 +19,26 @@ int main(int argc, char** argv) try {
     Args args(argc, argv);
     ReliefSettings s;
     InterfaceSettings hud;
+    LayerChoice layers;
     HdrSettings hdr;
-    if (const char* game = args.value("--game")) {
+    const char* game = args.value("--game");
+    const char* automatic = args.value("--autocalibrate");
+    if (game && automatic) return 2;
+    if (game || automatic) {
         Profile profile;
         std::string why;
-        if (!load_profile(profile_path(game), profile, why)) {
+        if (!load_profile(profile_path(automatic ? automatic : game), profile, why)) {
             std::fprintf(stderr, "%s\n", why.c_str());
             return 2;
+        }
+        if (automatic) {
+            Profile measured;
+            const auto path = calibration_path(automatic);
+            if (!std::filesystem::exists(path) || !load_profile(path, measured, why)) {
+                std::fprintf(stderr, "No valid AutoCalibrate profile for %s %s\n", automatic, why.c_str());
+                return 2;
+            }
+            overlay_calibration(profile, measured);
         }
         s.relief = profile.relief.value_or(s.relief);
         s.convergence_q = profile.convergence.value_or(s.convergence_q);
@@ -32,6 +48,7 @@ int main(int argc, char** argv) try {
         hud.curve_x = profile.curve_x.value_or(hud.curve_x);
         hud.curve_y = profile.curve_y.value_or(hud.curve_y);
         hud.markers = profile.objective_markers.value_or(0.0f) > 0.5f;
+        layers={profile.depth_flip_y.value_or(0)>.5f,profile.hud_linear.value_or(0)>.5f};
         s.follow = profile.follow.value_or(0.0f) > 0.5f;
         hdr.white = profile.hdr_white.value_or(hdr.white);
         hdr.peak = profile.hdr_peak.value_or(hdr.peak);
@@ -50,6 +67,8 @@ int main(int argc, char** argv) try {
     const bool warp = args.flag("--warp");
     hud.depth = float(args.number("--hud-depth", hud.depth));
     const bool hud_in_relief = args.flag("--hud-in-relief");
+    const bool raw_layers = args.flag("--raw-layers");
+    const char* mask = args.value("--hud-mask");
     if (args.flag("--no-markers")) hud.markers = false;
     const double own_from = args.number("--own-from", -1), own_to = args.number("--own-to", 1);
     const auto files = args.rest();
@@ -58,7 +77,7 @@ int main(int argc, char** argv) try {
                      "sj3d_still <capture.sj3d> <picture.png> [--signal fp720|fp1080|"
                      "tab1080|sbs1080|anaglyph]\n           [--relief 0.015] "
                      "[--convergence 0.025] [--follow] [--fixed-plane] [--hard-cut] [--fixed-point] [--warp]\n"
-                     "           [--game Prey] [--hud-depth 0] [--hud-in-relief] [--no-markers] [--own-from 0.88 "
+                     "           [--game Prey | --autocalibrate Prey] [--hud-depth 0] [--hud-in-relief] [--hud-mask file.png] [--raw-layers] [--no-markers] [--own-from 0.88 "
                      "--own-to 1]\n");
         return 2;
     }
@@ -73,6 +92,17 @@ int main(int argc, char** argv) try {
     const Gpu gpu = make_gpu(warp);
     const ShaderLibrary shaders;
     const FrameTextures in = upload_frame(gpu.device.Get(), frame);
+    const auto analysis=analyse_layers(frame);
+    if (raw_layers) layers={};
+    else {
+        layers.flip_y=analysis.flip_y.value_or(layers.flip_y);
+        layers.linear=analysis.linear.value_or(layers.linear);
+    }
+    hud.linear_hud=layers.linear && in.clean.srv && frame.color_space==ColorSpace::Sdr;
+    std::printf("%s\nApplied: depth %s, HUD %s\n",analysis.report().c_str(),
+                layers.flip_y?"flip Y":"upright",hud.linear_hud?"linear":"encoded");
+    LayerProbe probe(gpu.device.Get(),shaders);
+    auto* depth=probe.orient(gpu.ctx.Get(),in.depth.srv.Get(),layers.flip_y);
     ReliefRenderer relief(gpu.device.Get(), shaders);
     Packer packer(gpu.device.Get(), shaders);
     InterfaceLayer interface_layer(gpu.device.Get(), shaders);
@@ -85,11 +115,29 @@ int main(int argc, char** argv) try {
         : in.clean.srv
             ? colour.to_sdr(gpu.ctx.Get(), in.clean.srv.Get(), frame.color_space, hdr, 1)
             : interface_layer.under(gpu.ctx.Get(), whole, in.layer.srv.Get(), hud);
-    relief.render(gpu.ctx.Get(), apart ? clean : whole,
-                  in.depth.srv.Get(), frame.layout, s);
+    auto* scene = apart ? clean : whole;
+    std::optional<EmbeddedHud> embedded;
+    if (!apart && !hud_in_relief && s.relief>0) {
+        embedded.emplace(gpu.device.Get(),shaders);
+        scene=embedded->separate(gpu.ctx.Get(),whole,depth,frame.layout.reversed,1);
+    }
+    relief.render(gpu.ctx.Get(), scene,
+                  depth, frame.layout, s);
+    if (embedded) embedded->restore(gpu.ctx.Get(),whole,relief);
     if (apart)
         interface_layer.render(gpu.ctx.Get(), whole, clean, relief,
                                hud, 0.0f);
+    if (mask) {
+        if (!embedded && !apart) {
+            std::fprintf(stderr,"HUD disabled. No mask available.\n");
+            return 2;
+        }
+        const auto& layer=embedded ? embedded->scene() : interface_layer.layer();
+        auto pixels=read_back(gpu.device.Get(),gpu.ctx.Get(),layer.tex.Get());
+        for (size_t i=0;i<pixels.size();i+=4)
+            pixels[i]=pixels[i+1]=pixels[i+2]=pixels[i+3];
+        save_png(mask,frame.width,frame.height,pixels.data());
+    }
     const SignalLayout& l = layout_of(signal);
     const Texture out = make_texture(gpu.device.Get(), l.width, l.height,
                                      DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
@@ -99,6 +147,10 @@ int main(int argc, char** argv) try {
                   apart ? interface_layer.eye_linear(1) : relief.eye_linear(1));
     save_png(files[1], l.width, l.height,
              read_back(gpu.device.Get(), gpu.ctx.Get(), out.tex.Get()).data());
+    if (embedded) {
+        if (auto n=embedded->sample(gpu.ctx.Get()))
+            std::printf("Embedded HUD: %u protected pixels\n",*n);
+    }
     return 0;
 } catch (const std::exception& e) {
     std::fprintf(stderr, "%s\n", e.what());

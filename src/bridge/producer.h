@@ -33,7 +33,7 @@ private:
     void drop_textures() override;
 
     ComPtr<ID3D11Device5> device_;
-    ComPtr<ID3D11ComputeShader> copy_depth_;
+    ComPtr<ID3D11ComputeShader> copy_depth_, normal_ms_, reversed_ms_;
     ComPtr<ID3DDeviceContextState> own_state_;
 
     Shape shape_;

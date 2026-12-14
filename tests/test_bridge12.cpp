@@ -4,6 +4,132 @@
 using namespace sj3d;
 using namespace sj3d::test;
 
+TEST(bridge12_two_queues_stamp_rejects_an_unsubmitted_writer_and_its_probe) {
+    Pair12 b(L"writer_stamp");
+    const auto p=picture12(b.game,64,36,23);
+    ComPtr<ID3D12CommandQueue> render;
+    ComPtr<ID3D12Resource> marker;
+    const D3D12_COMMAND_QUEUE_DESC desc{};
+    check(b.game.device->CreateCommandQueue(&desc,IID_PPV_ARGS(&render)),"render queue");
+    StampWriter12 stamps;
+    b.game.begin();
+    const auto old=stamps.record(b.game.device.Get(),b.game.list.Get(),marker);
+    b.game.run();
+    b.game.begin();
+    const auto fresh=stamps.record(b.game.device.Get(),b.game.list.Get(),marker);
+    CHECK(old && fresh && old!=fresh);
+    const auto send=[&](uint64_t id) {
+        return b.producer.publish(b.game.queue.Get(),p.c(),p.d(),{id,int64_t(id)*10,true},
+            Extra::None,{},0,{id,p.depth.Get(),p.depth_state,true},render.Get(),{marker.Get(),fresh});
+    };
+    // The writer is still being recorded. Previous bytes must not pass.
+    BridgeFrame f;
+    CHECK(send(1)==Publish::Done);
+    CHECK(!b.consumer.acquire(b.engine.ctx.Get(),f,5));
+    b.producer.finish();
+    CHECK(!b.producer.poll_probe() && !b.producer.probing());
+    CHECK(b.consumer.acquire(b.engine.ctx.Get(),f,kWait) && f.info.flat && f.info.frame_id==1);
+    CHECK(b.producer.mismatches()==1 && b.producer.forced_flat()==1 && !b.producer.verified());
+    b.game.run();
+    b.game.finish();
+    CHECK(send(2)==Publish::Done);
+    b.producer.finish();
+    CHECK(b.shows(p,2,f) && !f.info.flat && f.info.qpc==20);
+    const auto result=b.producer.poll_probe();
+    CHECK(result && result->token==2 && b.producer.verified()==1);
+    // A private recheck must not expose a flat picture, or the previous
+    // metadata for the slot whose colour was just overwritten. Cycle
+    // through more probes than there are slots before publishing again.
+    for (uint64_t id=3;id<11;++id) {
+        CHECK(b.producer.publish(b.game.queue.Get(),p.c(),{},{id,int64_t(id)*10,true},
+            Extra::None,{},0,{id,p.depth.Get(),p.depth_state,true},render.Get(),
+            {marker.Get(),fresh},true)==Publish::Done);
+        b.producer.finish();
+        const auto probe=b.producer.poll_probe();
+        CHECK(probe && probe->token==id);
+        CHECK(!b.consumer.acquire(b.engine.ctx.Get(),f,0));
+    }
+    CHECK(send(11)==Publish::Done);
+    b.producer.finish();
+    CHECK(b.shows(p,11,f) && !f.info.flat);
+    CHECK(b.game.complaints()==0);
+}
+
+TEST(bridge12_two_queues_wait_for_both_copies_and_never_recycle_a_pending_pair) {
+    Pair12 b(L"two_queues");
+    const auto a=picture12(b.game,64,36,13);
+    const auto d=picture12(b.game,64,36,57);
+    ComPtr<ID3D12CommandQueue> render;
+    ComPtr<ID3D12Fence> gate;
+    const D3D12_COMMAND_QUEUE_DESC desc{};
+    check(b.game.device->CreateCommandQueue(&desc,IID_PPV_ARGS(&render)),"render queue");
+    check(b.game.device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&gate)),"gate");
+    const auto send=[&](const Picture12& p,uint64_t id) {
+        return b.producer.publish(b.game.queue.Get(),p.c(),p.d(),{id,int64_t(id)*10,true},
+                                  Extra::None,{},0,{},render.Get());
+    };
+    BridgeFrame f;
+    for (uint64_t i=1;i<=2;++i) {
+        auto* slow=i==1 ? render.Get() : b.game.queue.Get();
+        check(slow->Wait(gate.Get(),i),"delay one copy");
+        const auto first=send(a,10*i);
+        const auto second=send(d,10*i+1);
+        const auto third=send(a,10*i+2);
+        const auto switching=b.send(a,10*i+3);
+        const bool early=b.consumer.acquire(b.engine.ctx.Get(),f,5);
+        check(gate->Signal(i),"release the delayed copy");
+        CHECK(first==Publish::Done && second==Publish::Done);
+        CHECK(third==Publish::Busy && switching==Publish::Busy && !early);
+        b.producer.finish();
+        CHECK(b.shows(d,10*i+1,f) && f.info.qpc==int64_t(10*i+1)*10);
+        CHECK(b.send(a,10*i+4)==Publish::Done && b.shows(a,10*i+4,f));
+        b.producer.finish();
+    }
+    CHECK(b.game.complaints()==0);
+}
+
+TEST(bridge12_survey_candidates_without_showing_trials) {
+    Pair12 b(L"survey12");
+    constexpr UINT w=320,h=180;
+    std::vector<uint32_t> rgb(w*h);
+    std::vector<float> z(w*h),other(w*h);
+    for (UINT y=0;y<h;++y) for (UINT x=0;x<w;++x) {
+        const bool post=y>=110 && x%32<13;
+        z[y*w+x]=post?.08f:.002f;
+        other[y*w+x]=y>=110 && (x+7)%32<13?.08f:.002f;
+        rgb[y*w+x]=post?0xffcd9b5c:0xff14509b;
+    }
+    constexpr auto state=D3D12_RESOURCE_STATE_DEPTH_WRITE;
+    const auto colour=b.game.texture(w,h,DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,rgb.data(),4,D3D12_RESOURCE_STATE_PRESENT);
+    const auto tex=[&](const auto& data) {
+        return b.game.texture(w,h,DXGI_FORMAT_D32_FLOAT,D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                              data.data(),4,state);
+    };
+    const auto a=tex(z),d=tex(other);
+    for (uint64_t id=1;id<=4;++id) {
+        auto* candidate=id==2?d.Get():a.Get();
+        const auto sent=b.producer.publish(b.game.queue.Get(),{colour.Get(),D3D12_RESOURCE_STATE_PRESENT},
+            {id==1?nullptr:a.Get(),state},{id,1,true},Extra::None,{},0,{id,candidate,state,true});
+        CHECK(sent==Publish::Done && b.producer.probing());
+        BridgeFrame frame;
+        CHECK(b.consumer.acquire(b.engine.ctx.Get(),frame,kWait) && frame.info.flat==(id==1));
+        if (id!=1) {
+            const auto bytes=bytes_of(b.engine,frame.depth.Get());
+            CHECK(bytes.size()==z.size()*4 && std::memcmp(bytes.data(),z.data(),bytes.size())==0);
+        }
+        b.game.finish();
+        const auto result=b.producer.poll_probe();
+        CHECK(result && result->token==id && result->geometry.edges>=100);
+        if (result) {
+            if (id==2) CHECK(!result->geometry.flip_y);
+            else CHECK(result->geometry.flip_y==false);
+        }
+        CHECK(!b.producer.poll_probe());
+    }
+    CHECK(b.game.complaints()==0);
+}
+
 TEST(bridge12_picture_arrives_exact) {
     Pair12 b(L"test12_exact");
     BridgeFrame f;
@@ -202,7 +328,7 @@ TEST(bridge12_layer_is_only_read) {
             const Picture12 p = picture12(b.game, 64, 36, uint8_t(++id));
             CHECK_MSG(b.producer.publish(b.game.queue.Get(), p.c(), p.d(),
                                          {id, int64_t(id) * 10, true}, Extra::Layer,
-                                         {layer.Get(), kReads}, empty) == Publish::Done,
+                                         {layer.Get(), kReads}, empty,{id,p.depth.Get(),p.depth_state,true}) == Publish::Done,
                       "%s", b.producer.last_error().c_str());
             CHECK(b.shows(p, id, f));
             CHECK(f.layer && !f.clean);
@@ -216,6 +342,9 @@ TEST(bridge12_layer_is_only_read) {
                          got[i + 3] != (empty > 0 ? 255 - bytes[i + 3] : bytes[i + 3]);
             }
             CHECK_MSG(wrong == 0, "format %d, empty %g: %d", int(format), empty, wrong);
+            b.game.finish();
+            const auto checked=b.producer.poll_probe();
+            CHECK(checked && checked->token==id && checked->geometry.coverage>0);
         }
     // And a picture without any, right after.
     const Picture12 p = picture12(b.game, 64, 36, uint8_t(++id));
@@ -224,16 +353,48 @@ TEST(bridge12_layer_is_only_read) {
     CHECK(b.game.complaints() == 0);
 }
 
-TEST(bridge12_refuses_what_it_cannot_send) {
-    Pair12 b(L"test12_refuse");
+TEST(bridge12_msaa_roundtrip_and_resize) {
+    Pair12 b(L"test12_msaa");
     const Picture12 p = picture12(b.game, 64, 36, 1);
-    const auto soft = b.game.texture(64, 36, DXGI_FORMAT_D32_FLOAT,
-                                     D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, nullptr, 0,
-                                     D3D12_RESOURCE_STATE_DEPTH_WRITE, 4);
-    CHECK(b.producer.publish(b.game.queue.Get(), p.c(),
-                             {soft.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE}, {1, 0, true}) ==
-          Publish::Failed);
-    CHECK(b.producer.last_error().find("4 samples") != std::string::npos);
-    CHECK(b.send(p, 2) == Publish::Done);       // and goes on afterwards
+    const D3D12_DESCRIPTOR_HEAP_DESC heap{D3D12_DESCRIPTOR_HEAP_TYPE_DSV,1};
+    ComPtr<ID3D12DescriptorHeap> views;
+    check(b.game.device->CreateDescriptorHeap(&heap,IID_PPV_ARGS(&views)), "DSV heap");
+    auto handle = views->GetCPUDescriptorHandleForHeapStart();
+    uint64_t id = 0;
+    for (UINT n : {2u, 4u, 8u}) {
+        D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS q{DXGI_FORMAT_D32_FLOAT_S8X24_UINT,n};
+        check(b.game.device->CheckFeatureSupport(D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS,&q,sizeof q),
+              "MSAA support");
+        if (!q.NumQualityLevels) { std::printf("    D3D12: %ux unavailable\n",n); continue; }
+        std::printf("    D3D12: %ux\n",n);
+        D3D12_CLEAR_VALUE clear{};
+        clear.Format = q.Format;
+        clear.DepthStencil.Depth = .375f;
+        const auto depth = b.game.texture(64,36,q.Format,D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                                          nullptr,0,D3D12_RESOURCE_STATE_DEPTH_WRITE,n,&clear);
+        b.game.device->CreateDepthStencilView(depth.Get(),nullptr,handle);
+        b.game.begin();
+        b.game.list->ClearDepthStencilView(handle,D3D12_CLEAR_FLAG_DEPTH,.375f,0,0,nullptr);
+        b.game.run();
+        CHECK_MSG(b.producer.publish(b.game.queue.Get(),p.c(),{depth.Get(),D3D12_RESOURCE_STATE_DEPTH_WRITE},
+                                     {++id,0,n==4},Extra::None,{},0,
+                                     {n,depth.Get(),D3D12_RESOURCE_STATE_DEPTH_WRITE,n==4})==Publish::Done,
+                  "%s",b.producer.last_error().c_str());
+        BridgeFrame frame;
+        CHECK(b.consumer.acquire(b.engine.ctx.Get(), frame, kWait));
+        if (!frame.depth) return;
+        CHECK(!frame.info.flat && frame.info.frame_id==id);
+        const auto bytes = bytes_of(b.engine,frame.depth.Get());
+        std::vector<float> wanted(64*36,.375f);
+        CHECK(bytes.size()==wanted.size()*4 && !std::memcmp(bytes.data(),wanted.data(),bytes.size()));
+        b.game.finish();
+        const auto result=b.producer.poll_probe();
+        CHECK(result && result->token==n && result->geometry.edges==0);
+    }
+    CHECK(id>0);
+    CHECK(b.send(p,++id) == Publish::Done);
+    BridgeFrame f;
+    CHECK(b.shows(p,id,f));
     b.game.finish();
+    CHECK(b.game.complaints()==0);
 }

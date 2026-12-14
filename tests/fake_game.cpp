@@ -141,7 +141,11 @@ public:
         ComPtr<ID3D11Texture2D> back;
         must(chain_->GetBuffer(0, IID_PPV_ARGS(&back)), "GetBuffer");
         ComPtr<ID3D11RenderTargetView> back_view;
-        must(device_->CreateRenderTargetView(back.Get(), nullptr, &back_view), "target");
+        const bool intermediate = trick_ == "intermediate" || trick_ == "unrelated";
+        D3D11_RENDER_TARGET_VIEW_DESC srgb{};
+        srgb.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+        srgb.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+        must(device_->CreateRenderTargetView(back.Get(), intermediate ? &srgb : nullptr, &back_view), "target");
 
         shadows();
         const float black[4] = {0, 0, 0, 1};
@@ -210,15 +214,29 @@ public:
             // The depth buffer is thrown away before the picture is shown.
             scene_ = {};
         }
+        ID3D11RenderTargetView* ui = intermediate ? composite_view_.Get() : back_view.Get();
         if (lesser_) {
             ctx_->ClearState();
-            full_screen(back_view.Get(), upscale_ps_.Get(), nullptr, lesser_srv_.Get());
+            if (trick_ == "msaa")
+                ctx_->ResolveSubresource(back.Get(),0,lesser_.Get(),0,DXGI_FORMAT_R8G8B8A8_UNORM);
+            else
+                full_screen(ui, upscale_ps_.Get(), nullptr, lesser_srv_.Get());
         }
-        if (index == kTruth && lesser_) truth_.clean = read(back.Get(), 4);
-        full_screen(back_view.Get(), hud_ps_.Get(), hud_blend_.Get(), nullptr);
+        if (index == kTruth && lesser_) truth_.clean = read(intermediate ? composite_.Get() : back.Get(), 4);
+        if (intermediate) ctx_->ClearDepthStencilView(overlay_.view.Get(), all, far_value, 0);
+        full_screen(ui, hud_ps_.Get(), hud_blend_.Get(), nullptr);
         // Interfaces draw masks, which leave no colour, and go on.
-        full_screen(back_view.Get(), hud_ps_.Get(), no_colour_.Get(), nullptr);
-        full_screen(back_view.Get(), hud_ps_.Get(), hud_blend_.Get(), nullptr);
+        full_screen(ui, hud_ps_.Get(), no_colour_.Get(), nullptr);
+        full_screen(ui, hud_ps_.Get(), hud_blend_.Get(), nullptr);
+        if (intermediate) {
+            // Same sequence as the 18:46 diary: clear Z, 28 blends on
+            // an sRGB target, then a six-vertex pass to the swap chain.
+            for (int i=2;i<28;++i) ctx_->Draw(3,0);
+            full_screen(back_view.Get(), upscale_ps_.Get(), nullptr,
+                        trick_ == "unrelated" ? lesser_srv_.Get() : composite_srv_.Get(), 6);
+            ctx_->PSSetShader(hud_ps_.Get(), nullptr, 0);
+            ctx_->OMSetBlendState(hud_blend_.Get(), nullptr, 0xFFFFFFFF);
+        }
         if (index == kTruth) keep_picture(back.Get());
 
         // What a game leaves bound must still be there afterwards.
@@ -359,20 +377,34 @@ private:
                                   DXGI_FORMAT_D32_FLOAT_S8X24_UINT, samples);
         overlay_ = make_depth(width, height, DXGI_FORMAT_R32G8X24_TYPELESS,
                               DXGI_FORMAT_D32_FLOAT_S8X24_UINT);
-        if (lesser || samples > 1) {
+        const bool intermediate = trick_ == "intermediate" || trick_ == "unrelated";
+        if (lesser || samples > 1 || intermediate) {
             D3D11_TEXTURE2D_DESC desc = {};
             desc.Width = w;
             desc.Height = h;
             desc.MipLevels = desc.ArraySize = 1;
-            desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            desc.Format = intermediate ? DXGI_FORMAT_R8G8B8A8_TYPELESS : DXGI_FORMAT_R8G8B8A8_UNORM;
             desc.SampleDesc.Count = samples;
             desc.BindFlags = D3D11_BIND_RENDER_TARGET |
                              (samples == 1 ? D3D11_BIND_SHADER_RESOURCE : 0);
             must(device_->CreateTexture2D(&desc, nullptr, &lesser_), "the lesser target");
-            must(device_->CreateRenderTargetView(lesser_.Get(), nullptr, &lesser_view_), "view");
+            D3D11_RENDER_TARGET_VIEW_DESC rtv{};
+            rtv.ViewDimension=D3D11_RTV_DIMENSION_TEXTURE2D;
+            rtv.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
+            D3D11_SHADER_RESOURCE_VIEW_DESC srv{};
+            srv.ViewDimension=D3D11_SRV_DIMENSION_TEXTURE2D;
+            srv.Format=DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+            srv.Texture2D.MipLevels=1;
+            must(device_->CreateRenderTargetView(lesser_.Get(), intermediate ? &rtv : nullptr, &lesser_view_), "view");
             if (samples == 1)
-                must(device_->CreateShaderResourceView(lesser_.Get(), nullptr, &lesser_srv_),
+                must(device_->CreateShaderResourceView(lesser_.Get(), intermediate ? &srv : nullptr, &lesser_srv_),
                      "view");
+            if (intermediate) {
+                rtv.Format=srv.Format;
+                must(device_->CreateTexture2D(&desc, nullptr, &composite_), "composite target");
+                must(device_->CreateRenderTargetView(composite_.Get(), &rtv, &composite_view_), "ui target");
+                must(device_->CreateShaderResourceView(composite_.Get(), &srv, &composite_srv_), "ui view");
+            }
         }
     }
 
@@ -430,19 +462,20 @@ private:
     }
 
     void full_screen(ID3D11RenderTargetView* target, ID3D11PixelShader* shader,
-                     ID3D11BlendState* blend, ID3D11ShaderResourceView* read) {
-        ctx_->OMSetRenderTargets(1, &target, nullptr);
+                     ID3D11BlendState* blend, ID3D11ShaderResourceView* read, UINT vertices = 3) {
+        const bool overlay = target == composite_view_.Get();
+        ctx_->OMSetRenderTargets(1, &target, overlay ? overlay_.view.Get() : nullptr);
         const D3D11_VIEWPORT view = {0, 0, float(width_), float(height_), 0, 1};
         ctx_->RSSetViewports(1, &view);
         ctx_->RSSetState(raster_.Get());
         ctx_->OMSetBlendState(blend, nullptr, 0xFFFFFFFF);
-        ctx_->OMSetDepthStencilState(nullptr, 0);
+        ctx_->OMSetDepthStencilState(overlay ? always_.Get() : nullptr, 0);
         ctx_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         ctx_->VSSetShader(full_vs_.Get(), nullptr, 0);
         ctx_->PSSetShader(shader, nullptr, 0);
         ctx_->PSSetShaderResources(0, 1, &read);
         ctx_->PSSetSamplers(0, 1, sampler_.GetAddressOf());
-        ctx_->Draw(3, 0);
+        ctx_->Draw(vertices, 0);
         ID3D11ShaderResourceView* none = nullptr;
         ctx_->PSSetShaderResources(0, 1, &none);
     }
@@ -557,6 +590,9 @@ private:
     ComPtr<ID3D11Texture2D> lesser_;
     ComPtr<ID3D11RenderTargetView> lesser_view_;
     ComPtr<ID3D11ShaderResourceView> lesser_srv_;
+    ComPtr<ID3D11Texture2D> composite_;
+    ComPtr<ID3D11RenderTargetView> composite_view_;
+    ComPtr<ID3D11ShaderResourceView> composite_srv_;
     Depth scene_, overlay_, shadow_;
     UINT width_ = 0, height_ = 0;
     FrameData truth_;

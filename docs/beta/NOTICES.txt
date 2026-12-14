@@ -1,16 +1,27 @@
-SyPlay 3D   |   Third-party notices
+SyPlay3D   |   Third-party notices
+
+LeiaSR native adapter, built with the Simulated Reality SDK
+See LeiaSR-License.txt for the SDK and third-party notices.
 
 ReShade add-on API headers, version 6.8.0, used under MIT
 https://github.com/crosire/reshade/tree/v6.8.0/include
 Copyright (C) 2021 Patrick Mours
 Copyright (C) 2014-2026 Omar Cornut
-ReShade itself is not included. https://reshade.me/
+ReShade 6.8.0 and 6.9.0 x64 with full add-on support, unmodified
+Copyright 2014 Patrick Mours. All rights reserved.
+See ReShade-LICENSE.txt (6.8.0) and ReShade-6.9.0-LICENSE.txt (6.9.0)
+for the BSD 3-clause terms and bundled component notices.
+https://reshade.me/
 
 NVAPI interface definitions
 https://github.com/NVIDIA/nvapi/blob/main/License.txt
 Copyright (c) 2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-The following MIT terms apply to the above third-party material.
+NVIDIA Optical Flow SDK 5.0 Direct3D 11 API headers
+https://developer.nvidia.com/optical-flow-sdk
+Copyright (c) 2018-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+The following MIT terms apply to the API headers and NVAPI definitions.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
 

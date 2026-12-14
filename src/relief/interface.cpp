@@ -15,8 +15,9 @@ struct InterfaceCB {   // mirrors shaders/interface.hlsl
     float settle_sight;
     int32_t first_markers;
     float curve[2], settle_marker_near, settle_marker_far;
+    int32_t linear_hud, pad[3];
 };
-static_assert(sizeof(InterfaceCB) == 64);
+static_assert(sizeof(InterfaceCB) == 80);
 
 constexpr int kCounts = 2 * 64 + 1;
 constexpr UINT kMarkers = 4;
@@ -177,6 +178,7 @@ void InterfaceLayer::render(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* 
     cb.settle_marker_near = share(105.0f);
     cb.settle_marker_far = share(280.0f);
     cb.first_markers = first_ || !tracking_;
+    cb.linear_hud = settings.linear_hud && !solid_known_;
     tracking_ = settings.follow && settings.markers && alone_ && height_ >= 540 &&
                 width_ <= 8192 && height_ <= 8192;
     cb.sight[0] = int32_t(std::lround(2.0f * settings.sight_x * w)) - 1;

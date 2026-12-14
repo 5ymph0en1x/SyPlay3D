@@ -57,7 +57,8 @@ struct Game12 {
     // A texture with these bytes in its first plane, left in `state`.
     ComPtr<ID3D12Resource> texture(UINT w, UINT h, DXGI_FORMAT format, D3D12_RESOURCE_FLAGS flags,
                                    const void* pixels, UINT pixel_bytes,
-                                   D3D12_RESOURCE_STATES state, UINT samples = 1) {
+                                   D3D12_RESOURCE_STATES state, UINT samples = 1,
+                                   const D3D12_CLEAR_VALUE* clear = nullptr) {
         D3D12_RESOURCE_DESC d = {};
         d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
         d.Width = w;
@@ -72,7 +73,7 @@ struct Game12 {
         ComPtr<ID3D12Resource> t, upload;
         check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d,
                                               pixels ? D3D12_RESOURCE_STATE_COPY_DEST : state,
-                                              nullptr, IID_PPV_ARGS(&t)), "a texture");
+                                              clear, IID_PPV_ARGS(&t)), "a texture");
         if (!pixels) return t;
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT place;
         UINT rows;

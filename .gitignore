@@ -22,7 +22,13 @@
 *.VC.db
 
 # External SDKs and local dependencies
-/third_party/
+/third_party/*
+!/third_party/nvof/
+/third_party/nvof/*
+!/third_party/nvof/.gitattributes
+!/third_party/nvof/README.md
+!/third_party/nvof/nvOpticalFlowCommon.h
+!/third_party/nvof/nvOpticalFlowD3D11.h
 /.venv/
 __pycache__/
 *.pyc
@@ -31,6 +37,7 @@ __pycache__/
 /captures/
 *.sj3d
 *.log
+**/Library.json
 **/Cyberpunk2077.json
 **/borrowed_mode.txt
 **/SyPlay3D.install

@@ -13,7 +13,7 @@ namespace {
 fs::path program_folder() {
     std::vector<wchar_t> text(32768);
     const auto n = GetModuleFileNameW(nullptr, text.data(), DWORD(text.size()));
-    if (!n || n >= text.size()) throw std::runtime_error("Cannot locate SyPlay 3D");
+    if (!n || n >= text.size()) throw std::runtime_error("Cannot locate SyPlay3D");
     return fs::path(text.data()).parent_path();
 }
 }  // namespace
@@ -39,7 +39,11 @@ const fs::path& captures() {
             throw std::runtime_error("LocalAppData unavailable");
         fs::path path(local);
         CoTaskMemFree(local);
-        return path / L"SyPlay 3D" / L"captures";
+        // Match AppFiles.DataFolder. Existing settings and recovery notes stay together.
+        auto current = path / L"SyPlay3D";
+        const auto earlier = path / L"SyPlay 3D";
+        if (!fs::is_directory(current) && fs::is_directory(earlier)) current = earlier;
+        return current / L"captures";
     }();
     return folder;
 }

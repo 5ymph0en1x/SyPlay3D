@@ -6,6 +6,7 @@
 
 #include "apps/args.h"
 #include "bridge/producer.h"
+#include "core/capture.h"
 #include "scene/scene.h"
 
 #include <timeapi.h>
@@ -35,9 +36,11 @@ int main(int argc, char** argv) try {
     const double fps = args.number("--fps", 60.0);
     SceneView view;
     view.reversed = args.flag("--reversed");
-    view.hud = args.flag("--hud");
+    const bool baked_hud = args.flag("--baked-hud");
+    view.hud = args.flag("--hud") || baked_hud;
     view.weapon = args.flag("--weapon");
     const bool warp = args.flag("--warp");
+    const char* replay = args.value("--replay");
     const int resize_every = int(args.number("--resize-every", 0));
     const uint32_t burn = uint32_t((std::max)(args.number("--burn", 0), 0.0));
     unsigned width = 2560, height = 1440;
@@ -51,11 +54,33 @@ int main(int argc, char** argv) try {
         !(seconds >= 0.0 && std::isfinite(seconds))) {
         std::fprintf(stderr,
                      "sj3d_source [--size 2560x1440] [--fps 60] [--frames N] [--seconds N] "
-                     "[--reversed] [--hud] [--weapon]\n            "
-                     "[--resize-every N] [--burn rounds] [--warp]\n");
+                     "[--reversed] [--hud | --baked-hud] [--weapon]\n            "
+                     "[--resize-every N] [--burn rounds] [--warp] [--replay capture.sj3d]\n");
         return 2;
     }
     const Gpu gpu = make_gpu(warp);
+    // Let a local capture exercise the actual live path (including the
+    // asynchronous probes). Identical views never train a distinct scene.
+    FrameTextures recorded;
+    FrameInfo info{};
+    info.reversed_depth=view.reversed;
+    if (replay) {
+        FrameData f;
+        std::string why;
+        if (!load_frame(replay,f,why)) {
+            std::fprintf(stderr,"replay: %s\n",why.c_str());
+            return 1;
+        }
+        if (!f.layer.empty() || view.hud || view.weapon || view.reversed || resize_every) {
+            std::fprintf(stderr,"replay expects a Direct3D 11 capture without scene overrides\n");
+            return 2;
+        }
+        recorded=upload_frame(gpu.device.Get(),f);
+        info.reversed_depth=f.layout.reversed;
+        info.own_from=f.layout.own_from;
+        info.own_to=f.layout.own_to;
+        info.color_space=f.color_space;
+    }
     Scene scene(gpu.device.Get(), ShaderLibrary());
     // The same picture before its interface, as the capture finds it in a game.
     Scene clean(gpu.device.Get(), ShaderLibrary());
@@ -99,9 +124,10 @@ int main(int argc, char** argv) try {
         last = t;
         view.time = float((t - start) / 1000.0);
         const bool half = resize_every > 0 && (i / resize_every) % 2;
-        scene.render(gpu.ctx.Get(), half ? width / 2 : width, half ? height / 2 : height,
-                     view);
-        if (view.hud) {
+        if (!replay)
+            scene.render(gpu.ctx.Get(), half ? width / 2 : width, half ? height / 2 : height,
+                         view);
+        if (view.hud && !baked_hud) {
             SceneView bare = view;
             bare.hud = false;
             clean.render(gpu.ctx.Get(), half ? width / 2 : width, half ? height / 2 : height,
@@ -117,11 +143,12 @@ int main(int argc, char** argv) try {
         LARGE_INTEGER qpc;
         QueryPerformanceCounter(&qpc);
         const double before = now_ms();
-        const Publish result =
-            bridge.publish(gpu.ctx.Get(), scene.color().tex.Get(),
-                           scene.depth().srv.Get(),
-                           {uint64_t(i) + 1, qpc.QuadPart, view.reversed},
-                           view.hud ? clean.color().tex.Get() : nullptr);
+        info.frame_id=uint64_t(i)+1;
+        info.qpc=qpc.QuadPart;
+        const Publish result = bridge.publish(gpu.ctx.Get(),
+            replay ? recorded.color.tex.Get() : scene.color().tex.Get(),
+            replay ? recorded.depth.srv.Get() : scene.depth().srv.Get(),info,
+            replay ? recorded.clean.tex.Get() : view.hud && !baked_hud ? clean.color().tex.Get() : nullptr);
         // The first pictures after a connection create the textures.
         if (result == Publish::Done && count[int(Publish::Done)] > 2)
             worst_publish = (std::max)(worst_publish, now_ms() - before);

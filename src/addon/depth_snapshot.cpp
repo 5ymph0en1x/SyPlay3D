@@ -1,4 +1,5 @@
 #include "addon/depth_snapshot.h"
+#include "bridge/depth_copy.h"
 
 #include <cstdio>
 
@@ -37,7 +38,7 @@ bool DepthSnapshot::take(ID3D11Device* device, ID3D11DeviceContext* ctx,
     D3D11_TEXTURE2D_DESC theirs;
     depth->GetDesc(&theirs);
     const Family family = family_of(theirs.Format);
-    if (family.typeless == DXGI_FORMAT_UNKNOWN || theirs.SampleDesc.Count != 1) {
+    if (family.typeless == DXGI_FORMAT_UNKNOWN || !depth_samples(theirs.SampleDesc.Count)) {
         std::snprintf(text, sizeof text,
                       "the scene's depth cannot be read: format %d, %u samples per pixel",
                       int(theirs.Format), theirs.SampleDesc.Count);
@@ -49,7 +50,9 @@ bool DepthSnapshot::take(ID3D11Device* device, ID3D11DeviceContext* ctx,
         if (!c.texture) return false;
         c.texture->GetDesc(&ours);
         return ours.Width == theirs.Width && ours.Height == theirs.Height &&
-               ours.Format == family.typeless;
+               ours.Format == family.typeless &&
+               ours.SampleDesc.Count == theirs.SampleDesc.Count &&
+               ours.SampleDesc.Quality == theirs.SampleDesc.Quality;
     };
     if (!fits(copies_[last_])) last_ = 1 - last_;
     Copy& copy = copies_[last_];
@@ -59,14 +62,18 @@ bool DepthSnapshot::take(ID3D11Device* device, ID3D11DeviceContext* ctx,
         ours.Width = theirs.Width;
         ours.Height = theirs.Height;
         ours.MipLevels = ours.ArraySize = 1;
-        ours.SampleDesc.Count = 1;
+        ours.SampleDesc = theirs.SampleDesc;
         ours.Format = family.typeless;
         ours.Usage = D3D11_USAGE_DEFAULT;
         ours.BindFlags = D3D11_BIND_SHADER_RESOURCE;
         D3D11_SHADER_RESOURCE_VIEW_DESC view = {};
         view.Format = family.readable;
-        view.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-        view.Texture2D.MipLevels = 1;
+        if (ours.SampleDesc.Count > 1) {
+            view.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
+        } else {
+            view.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            view.Texture2D.MipLevels = 1;
+        }
         HRESULT hr = device->CreateTexture2D(&ours, nullptr, &copy.texture);
         if (SUCCEEDED(hr))
             hr = device->CreateShaderResourceView(copy.texture.Get(), &view, &copy.view);

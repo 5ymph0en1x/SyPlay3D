@@ -103,6 +103,10 @@ constexpr UINT kAll = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
 class Game {
 public:
     static constexpr int kTruth = 45;   // after the resize
+    bool late_command() const {
+        return trick_=="indirect_queue" || trick_=="empty_queue" || trick_=="zero_count_queue";
+    }
+    bool stamped() const { return trick_=="stamp_queue" || trick_=="gap_queue" || late_command(); }
 
     Game(HWND window, std::string trick, bool debug) : trick_(std::move(trick)), debug_(debug) {
         if (debug) {
@@ -116,17 +120,28 @@ public:
              "D3D12CreateDevice");
         const D3D12_COMMAND_QUEUE_DESC queue = {};
         must(device_->CreateCommandQueue(&queue, IID_PPV_ARGS(&queue_)), "the queue");
+        if (trick_=="other_queue" || trick_=="mixed_queue" || trick_=="worker_queue" ||
+            trick_=="alias_queue" || trick_=="partial_queue" || stamped())
+            must(device_->CreateCommandQueue(&queue,IID_PPV_ARGS(&render_)),"scene queue");
         must(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_)), "a fence");
         wake_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 
         DXGI_SWAP_CHAIN_DESC1 desc = {};
-        desc.Width = 640;
-        desc.Height = 360;
+        desc.Width = trick_ == "hdr_startup" ? 480 : 640;
+        desc.Height = trick_ == "hdr_startup" ? 270 : 360;
         desc.Format = kShown;
         desc.SampleDesc.Count = 1;
         desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
         desc.BufferCount = 3;
         desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        if (trick_ == "hdr_startup") {
+            desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT |
+                         DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
+            BOOL tearing = FALSE;
+            if (SUCCEEDED(factory->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                                                       &tearing, sizeof(tearing))) && tearing)
+                desc.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+        }
         ComPtr<IDXGISwapChain1> chain;
         must(factory->CreateSwapChainForHwnd(queue_.Get(), window, &desc, nullptr, nullptr,
                                              &chain), "the swap chain");
@@ -146,22 +161,36 @@ public:
                                             nullptr, IID_PPV_ARGS(&list)), "a list");
             must(list->Close(), "a list");
         }
-        targets_ = heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 6, false);
+        targets_ = heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 7, false);
         depths_ = heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 4, false);
         reads_ = heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2, true);
         make_pipelines();
         shadow_ = texture(1024, 1024, DXGI_FORMAT_D32_FLOAT,
                           D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, kWrite, far_value());
         device_->CreateDepthStencilView(shadow_.Get(), nullptr, at(depths_, 0));
-        resize(640, 360, false);
+        resize(desc.Width, desc.Height, false);
     }
 
     void frame(int index) {
         if (trick_ == "resize" && index == 30) resize(512, 288, true);
+        // Requiem's startup sequence at quarter resolution, in a hidden window.
+        // The last reset keeps the dimensions and follows a live SDR -> PQ switch.
+        if (trick_ == "hdr_startup") {
+            if (index == 0) {
+                resize(480, 270, true);
+                resize(640, 360, true);
+            }
+            if (index == 25) {
+                wait_for(value_);
+                must(chain_->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020),
+                     "SetColorSpace1 at startup");
+                resize(640, 360, true);
+            }
+        }
         Pending& now = pictures_[count_ % kPictures];
         wait_for(now.fence);
         const UINT shown = chain_->GetCurrentBackBufferIndex();
-        const bool menu = trick_ == "menu";
+        const bool menu = trick_ == "menu" || (trick_ == "hdr_startup" && index < 38);
         for (UINT i = 0; i < kLists; ++i) {
             must(now.allocators[i]->Reset(), "an allocator");
             must(lists_[i]->Reset(now.allocators[i].Get(), nullptr), "a list");
@@ -178,19 +207,64 @@ public:
         last.join();
         ID3D12CommandList* submitted[kLists];
         for (UINT i = 0; i < kLists; ++i) {
-            must(lists_[i]->Close(), "Close");
+            // Deliberately close the last writer before the list that clears
+            // the scene. The execute order below is the only one that counts.
+            const UINT pos=separate_lists() || trick_=="planes" ? kLists-1-i : i;
+            must(lists_[pos]->Close(), "Close");
             submitted[i] = lists_[i].Get();
         }
+        // The last drawing list closes before the depth transitions. Keep
+        // the transitions on the rendering queue, as in the two reports.
+        if (late_command()) {
+            if (!post_)
+                must(device_->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    now.allocators[2].Get(),nullptr,IID_PPV_ARGS(&post_)),"post list");
+            else must(post_->Reset(now.allocators[2].Get(),nullptr),"post reset");
+            barrier(post_.Get(),scene_.Get(),kWrite,between());
+            D3D12_RESOURCE_BARRIER reuse{};
+            reuse.Type=D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+            post_->ResourceBarrier(1,&reuse);
+            if (index==kTruth) copy_out(post_.Get(),scene_.Get(),between(),depth_truth_);
+            must(post_->Close(),"post close");
+        }
         const auto submit = [&] {
-            queue_->ExecuteCommandLists(3, submitted);
-            queue_->ExecuteCommandLists(1, submitted + 3);
+            if (render_) {
+                if (trick_=="mixed_queue") {
+                    queue_->ExecuteCommandLists(2,submitted);
+                    must(queue_->Signal(fence_.Get(),++value_),"first half ready");
+                    must(render_->Wait(fence_.Get(),value_),"second half ready");
+                    render_->ExecuteCommandLists(1,submitted+2);
+                } else if (trick_=="gap_queue" && index>=90 && index%31==0) {
+                    // Same queues, but the writer moves to another thread.
+                    // This invalidates the entire route for one picture.
+                    render_->ExecuteCommandLists(2,submitted);
+                    std::thread([&]{render_->ExecuteCommandLists(1,submitted+2);}).join();
+                } else if (stamped()) {
+                    std::thread([&]{
+                        render_->ExecuteCommandLists(3,submitted);
+                        if (post_) {
+                            ID3D12CommandList* post_list=post_.Get();
+                            render_->ExecuteCommandLists(1,&post_list);
+                        }
+                    }).join();
+                } else render_->ExecuteCommandLists(3,submitted);
+                must(render_->Signal(fence_.Get(),++value_),"scene done");
+                must(queue_->Wait(fence_.Get(),value_),"colour ready");
+                queue_->ExecuteCommandLists(1,submitted+3);
+            } else if (separate_lists() && (index&1)) {
+                for (auto& command:submitted) queue_->ExecuteCommandLists(1,&command);
+            } else {
+                queue_->ExecuteCommandLists(3, submitted);
+                queue_->ExecuteCommandLists(1, submitted + 3);
+            }
         };
         // Some games have a thread that only submits.
-        if (trick_ == "worker") std::thread(submit).join();
+        if (trick_ == "worker" || trick_=="worker_queue" || separate_lists()) std::thread(submit).join();
         else submit();
         must(chain_->Present(0, 0), "Present");
         if (trick_ == "generated") must(chain_->Present(0, 0), "Present");    // made of nothing
         queue_->Signal(fence_.Get(), ++value_);
+        if (render_) must(render_->Wait(fence_.Get(),value_),"presentation done");
         now.fence = value_;
         ++count_;
         if (index == kTruth) keep_truth();
@@ -253,6 +327,7 @@ private:
         d.Height = h;
         d.DepthOrArraySize = d.MipLevels = 1;
         d.Format = format;
+        if (trick_=="two_mips" && format==DXGI_FORMAT_R32G8X24_TYPELESS) d.MipLevels=2;
         d.SampleDesc.Count = 1;
         d.Flags = flags;
         const D3D12_HEAP_PROPERTIES p = {D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
@@ -296,7 +371,7 @@ private:
             must(hr, entry);
             return c;
         };
-        enum class Test { Off, Scene, Always };
+        enum class Test { Off, Scene, Always, Read };
         const auto scene_format =
             reversed() ? DXGI_FORMAT_D32_FLOAT_S8X24_UINT : DXGI_FORMAT_D24_UNORM_S8_UINT;
         const auto make = [&](const ComPtr<ID3DBlob>& vs, const ComPtr<ID3DBlob>& ps,
@@ -320,7 +395,8 @@ private:
             d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
             d.RasterizerState.DepthClipEnable = TRUE;
             d.DepthStencilState.DepthEnable = test != Test::Off;
-            d.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+            d.DepthStencilState.DepthWriteMask = test==Test::Read ? D3D12_DEPTH_WRITE_MASK_ZERO :
+                                                                  D3D12_DEPTH_WRITE_MASK_ALL;
             d.DepthStencilState.DepthFunc = test == Test::Always ? D3D12_COMPARISON_FUNC_ALWAYS
                                             : reversed() ? D3D12_COMPARISON_FUNC_GREATER_EQUAL
                                                          : D3D12_COMPARISON_FUNC_LESS_EQUAL;
@@ -338,6 +414,8 @@ private:
         shadow_pso_ = make(scene_vs, nullptr, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_D32_FLOAT,
                            Test::Scene, false);
         scene_pso_ = make(scene_vs, scene_ps, kShown, scene_format, Test::Scene, false);
+        if (stamped())
+            read_pso_=make(full_vs,nullptr,DXGI_FORMAT_UNKNOWN,scene_format,Test::Read,false);
         over_pso_ = make(scene_vs, scene_ps, kShown, scene_format, Test::Off, false);
         square_pso_ = make(full_vs, code("SquarePS", "ps_5_0"), kShown, scene_format,
                            Test::Always, false);
@@ -361,6 +439,12 @@ private:
                                                         &argument, 0};
         must(device_->CreateCommandSignature(&signature, nullptr, IID_PPV_ARGS(&dispatch_)),
              "a command signature");
+        if (late_command()) {
+            argument.Type=D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
+            const D3D12_COMMAND_SIGNATURE_DESC draw={sizeof(D3D12_DRAW_ARGUMENTS),1,&argument,0};
+            must(device_->CreateCommandSignature(&draw,nullptr,IID_PPV_ARGS(&indirect_draw_)),
+                 "indirect graphics signature");
+        }
         const D3D12_HEAP_PROPERTIES up = {D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
                                           D3D12_MEMORY_POOL_UNKNOWN, 0, 0};
         D3D12_RESOURCE_DESC b = {};
@@ -375,6 +459,7 @@ private:
         uint32_t* three = nullptr;
         must(arguments_->Map(0, nullptr, reinterpret_cast<void**>(&three)), "Map");
         three[0] = three[1] = three[2] = 1;
+        three[4]=3; three[5]=1; three[6]=three[7]=three[8]=0;
         arguments_->Unmap(0, nullptr);
     }
 
@@ -385,7 +470,9 @@ private:
             // As a game does: its own work is done, then the buffers are let go.
             wait_for(value_);
             for (auto& b : backs_) b.Reset();
-            must(chain_->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0),
+            DXGI_SWAP_CHAIN_DESC1 desc = {}; // keep existing count and format by default
+            if (trick_ == "hdr_startup") must(chain_->GetDesc1(&desc), "GetDesc1");
+            must(chain_->ResizeBuffers(desc.BufferCount, width, height, desc.Format, desc.Flags),
                  "ResizeBuffers");
         }
         for (UINT i = 0; i < 3; ++i) {
@@ -395,6 +482,11 @@ private:
         picture_ = texture(width, height, kShown, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         device_->CreateRenderTargetView(picture_.Get(), nullptr, at(targets_, 3));
+        if (trick_=="other_queue" || trick_=="alias_queue" || trick_=="partial_queue" ||
+            stamped()) {
+            composed_=texture(width,height,kShown,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,kTarget);
+            device_->CreateRenderTargetView(composed_.Get(),nullptr,at(targets_,6));
+        }
         device_->CreateShaderResourceView(picture_.Get(), nullptr, at(reads_, 0));
         const DXGI_FORMAT format =
             reversed() ? DXGI_FORMAT_R32G8X24_TYPELESS : DXGI_FORMAT_R24G8_TYPELESS;
@@ -409,6 +501,7 @@ private:
                          D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, kWrite, far_value());
         device_->CreateDepthStencilView(other_.Get(), nullptr, at(depths_, 2));
         view.Flags = D3D12_DSV_FLAG_READ_ONLY_DEPTH | D3D12_DSV_FLAG_READ_ONLY_STENCIL;
+        if (trick_=="readonly") view.Flags=D3D12_DSV_FLAG_READ_ONLY_DEPTH;
         device_->CreateDepthStencilView(scene_.Get(), &view, at(depths_, 3));
 
         // The interface's layer, and a smaller copy of it.
@@ -443,7 +536,11 @@ private:
     }
 
     // Where the scene's depth is left from one picture to the next.
+    bool queue_case() const {
+        return trick_=="one_queue" || render_ || trick_=="two_mips";
+    }
     D3D12_RESOURCE_STATES between() const {
+        if (queue_case()) return kLayerRead;
         return trick_ == "stays" ? kWrite
                                  : D3D12_RESOURCE_STATE_DEPTH_READ |
                                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
@@ -451,9 +548,11 @@ private:
     }
 
     bool like_cyberpunk() const { return trick_ == "cyber" || trick_ == "film"; }
+    bool late_pass() const { return trick_=="latewrite" || trick_=="readonly"; }
+    bool separate_lists() const { return trick_=="indoor" || trick_=="orphan"; }
 
     // The depth and its stencil are not always in the same state.
-    bool apart() const { return trick_ == "planes" || trick_ == "stencil"; }
+    bool apart() const { return trick_ == "planes" || trick_ == "stencil" || trick_=="checkpoint"; }
     static constexpr auto kStencilRead = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     static constexpr auto kLayerRead = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
                                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -499,6 +598,9 @@ private:
             barrier(list, scene_.Get(), stencil_, kWrite, 1);
             barrier(list, scene_.Get(), between(), kWrite, 0);
             stencil_ = kStencilRead;
+        } else if (late_pass() || separate_lists()) {
+            barrier(list,scene_.Get(),between(),kWrite,0);
+            barrier(list,scene_.Get(),between(),kWrite,1);
         } else {
             barrier(list, scene_.Get(), between(), kWrite);
         }
@@ -506,18 +608,47 @@ private:
         const auto target = at(targets_, 3), scene = at(depths_, 1);
         const float black[4] = {0, 0, 0, 1};
         list->ClearRenderTargetView(target, black, 0, nullptr);
+        if (separate_lists()) return;
         const auto both = D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL;
         const LONG w = LONG(width_), h = LONG(height_);
         const D3D12_RECT all = {0, 0, w, h}, halves[2] = {{0, 0, w / 2, h}, {w / 2, 0, w, h}};
         if (trick_ == "rect") list->ClearDepthStencilView(scene, both, far_value(), 0, 1, &all);
         else if (trick_ == "halves")
             list->ClearDepthStencilView(scene, both, far_value(), 0, 2, halves);
-        else if (trick_ != "passes" && trick_ != "dropped")
+        else if (trick_ != "passes" && trick_ != "dropped" && trick_!="checkpoint")
             list->ClearDepthStencilView(scene, both, far_value(), 0, 0, nullptr);
     }
 
     void half(ID3D12GraphicsCommandList4* list, UINT which, int index, bool menu) {
         const auto target = at(targets_, 3), depth = at(depths_, 1);
+        // Indoor report, passes 53 and 59: full clear and all geometry live
+        // on separate lists. A partial overwrite breaks continuity.
+        if (separate_lists()) {
+            if (!which) {
+                list->ClearDepthStencilView(depth,D3D12_CLEAR_FLAG_DEPTH,far_value(),0,0,nullptr);
+                if (trick_=="orphan") {
+                    const D3D12_RECT rect={0,0,16,16};
+                    list->ClearDepthStencilView(depth,D3D12_CLEAR_FLAG_DEPTH,far_value(),0,1,&rect);
+                }
+                return;
+            }
+            list->OMSetRenderTargets(1,&target,FALSE,&depth);
+            place(list,float(width_),float(height_));
+            list->SetPipelineState(scene_pso_.Get());
+            rows(list,0,100,0,1);
+            square(list,index);
+            return;
+        }
+        if (trick_=="checkpoint") {
+            if (which) return;
+            list->OMSetRenderTargets(1,&target,FALSE,&depth);
+            list->ClearDepthStencilView(depth,D3D12_CLEAR_FLAG_DEPTH,far_value(),0,0,nullptr);
+            place(list,float(width_),float(height_));
+            list->SetPipelineState(scene_pso_.Get());
+            rows(list,0,100,0,1);
+            square(list,index);
+            return;
+        }
         // Read by the game's shaders while the depth is still being drawn.
         if (which && trick_ == "stencil") barrier(list, scene_.Get(), kWrite, kStencilRead, 1);
         const bool passes = trick_ == "passes" || trick_ == "dropped";
@@ -550,13 +681,61 @@ private:
             rows(list, which * 50, 50, 0, 1);
         } else {
             list->SetPipelineState(scene_pso_.Get());
-            rows(list, which * 50, 50, 0, 1);
+            if (trick_=="alias_queue" || stamped()) {
+                // Concentrate the scene in the early list. Only a tiny late
+                // writer puts the matching frame marker into both textures.
+                if (!which) rows(list,0,100,0,1);
+            } else rows(list, which * 50, 50, 0, 1);
         }
         if (which && trick_ == "weapon") {
             place(list, float(width_), float(height_), 0.88f, 1.0f);
             rows(list, 0, 8, 0, 0.3f);
         }
+        if (late_command()) {
+            // Only the GPU knows the size of the final draw. Contrast this
+            // with a direct draw of zero instances and an empty GPU count.
+            if (!which && trick_!="indirect_queue") square(list,index);
+            if (which) square(list,index,true);
+            return;
+        }
         if (which && !menu) square(list, index);
+        if (which && stamped()) {
+            // StarRupture 00:12:28, list 60. One triangle writes, the next
+            // only tests the same DSV. A barrier immediately ends the pass.
+            if (trick_!="gap_queue" || index<90 || index%11) {
+                list->OMSetRenderTargets(0,nullptr,FALSE,&depth);
+                list->SetPipelineState(read_pso_.Get());
+                list->DrawInstanced(3,1,0,0);
+            }
+            const auto read=kLayerRead | D3D12_RESOURCE_STATE_DEPTH_READ |
+                            D3D12_RESOURCE_STATE_COPY_SOURCE;
+            barrier(list,scene_.Get(),kWrite,read);
+            D3D12_RESOURCE_BARRIER reuse{};
+            reuse.Type=D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+            list->ResourceBarrier(1,&reuse);
+            barrier(list,scene_.Get(),read,between());
+            if (index==kTruth) copy_out(list,scene_.Get(),between(),depth_truth_);
+            return;
+        }
+        // Only colour crosses to the presentation list. The depth ends in
+        // shader read state on the original queue, including the truth frame.
+        if (which && queue_case()) {
+            if (trick_=="alias_queue" || trick_=="partial_queue") {
+                // Rebind after the last writer. A global memory barrier need
+                // not affect the scene. A partial overwrite definitely does.
+                list->OMSetRenderTargets(0,nullptr,FALSE,nullptr);
+                D3D12_RESOURCE_BARRIER reuse{};
+                reuse.Type=D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+                list->ResourceBarrier(1,&reuse);
+                if (trick_=="partial_queue") {
+                    D3D12_RECT rect{0,0,16,16};
+                    list->ClearDepthStencilView(depth,D3D12_CLEAR_FLAG_DEPTH,far_value(),0,1,&rect);
+                }
+            }
+            if (index==kTruth) copy_out(list,scene_.Get(),kWrite,depth_truth_);
+            barrier(list,scene_.Get(),kWrite,between());
+        }
+        if (which && late_pass()) barrier(list,scene_.Get(),kWrite,between(),0);
         if (passes) list->EndRenderPass();
         if (which && like_cyberpunk()) {
             // Drawn again with the depth only open to reading: what would be written is
@@ -581,14 +760,20 @@ private:
     }
 
     // The picture's number: colour 20 + n of 255, depth 0.1 + 0.003 n, n from 0 to 199.
-    void square(ID3D12GraphicsCommandList4* list, int index) {
+    void square(ID3D12GraphicsCommandList4* list, int index,bool late=false) {
         const int n = index % 200;
         const float z = 0.1f + 0.003f * n;
         place(list, 16, 16, z, z);
         list->SetPipelineState(square_pso_.Get());
         const float values[8] = {0, 0, 0, 0, 0, 0, 0, float(20 + n) / 255.0f};
         list->SetGraphicsRoot32BitConstants(0, 8, values, 0);
-        list->DrawInstanced(3, 1, 0, 0);
+        if (!late) list->DrawInstanced(3,1,0,0);
+        else {
+            if (trick_=="empty_queue") list->DrawInstanced(3,0,0,0);
+            else list->ExecuteIndirect(indirect_draw_.Get(),1,arguments_.Get(),16,
+                    trick_=="zero_count_queue"?arguments_.Get():nullptr,trick_=="zero_count_queue"?32:0);
+            if (index>=97 && index<110) list->DrawInstanced(3,1,0,0);
+        }
     }
 
     // The interface drawn apart, then its smaller copy from it.
@@ -616,24 +801,67 @@ private:
     }
 
     // The last list: the finished picture, its interface, and the truth once.
+    // Same sequence as the three 21:02 gameplay reports. No clear in this
+    // list. A final geometry pass precedes compute, then the planes separate.
+    void late_geometry(ID3D12GraphicsCommandList4* list,int index) {
+        const bool writes=trick_=="latewrite";
+        const auto target=at(targets_,3),depth=at(depths_,writes?1:3);
+        auto* z=scene_.Get();
+        barrier(list,z,kWrite,between(),1);
+        barrier(list,z,between(),kWrite,1);
+        if (writes) barrier(list,z,between(),kWrite,0);
+        list->OMSetRenderTargets(1,&target,FALSE,&depth);
+        place(list,float(width_),float(height_));
+        list->SetPipelineState(scene_pso_.Get());
+        rows(list,50,5,0,1);
+        if (writes) square(list,index);
+        list->SetComputeRootSignature(signature_.Get());
+        list->SetPipelineState(idle_pso_.Get());
+        list->Dispatch(1,1,1);
+        if (writes) barrier(list,z,kWrite,between(),0);
+        barrier(list,z,kWrite,between(),1);
+        barrier(list,z,between(),kWrite,1);
+        barrier(list,z,kWrite,between(),1);
+    }
+
     void finish(ID3D12GraphicsCommandList4* list, UINT shown, int index) {
         ID3D12Resource* const back = backs_[shown].Get();
         const bool truth = index == kTruth;
-        if (truth) copy_out(list, scene_.Get(), kWrite, depth_truth_, apart() ? 0 : kAll);
+        if (late_pass()) late_geometry(list,index);
+        if (truth && !queue_case()) copy_out(list, scene_.Get(), late_pass()?between():kWrite, depth_truth_,
+                            apart() || late_pass() ? 0 : kAll);
         if (trick_ == "cleared")
             list->ClearDepthStencilView(at(depths_, 1), D3D12_CLEAR_FLAG_DEPTH, far_value(), 0, 0,
                                         nullptr);
-        if (apart()) {
-            if (trick_ == "planes") barrier(list, scene_.Get(), kWrite, kStencilRead, 1);
+        if (trick_=="decoy") {
+            // Same dimensions, drawn later, much busier, looking elsewhere.
+            const auto other=at(depths_,2);
+            list->OMSetRenderTargets(0,nullptr,FALSE,&other);
+            place(list,float(width_),float(height_));
+            list->ClearDepthStencilView(other,D3D12_CLEAR_FLAG_DEPTH,far_value(),0,0,nullptr);
+            list->SetPipelineState(shadow_pso_.Get());
+            for (int i=0;i<3;++i) rows(list,0,100,6.f,.25f);
+        }
+        if (separate_lists()) {
+            // Same plane transitions as the 21:25:57 trace, after the last
+            // writing list. At present either plane could still be writable.
+            barrier(list,scene_.Get(),kWrite,between(),0);
+            barrier(list,scene_.Get(),kWrite,between(),1);
+            for (int pass=0;pass<2;++pass) {
+                barrier(list,scene_.Get(),between(),kWrite,1);
+                barrier(list,scene_.Get(),kWrite,between(),1);
+            }
+        } else if (apart()) {
+            if (trick_=="planes" || trick_=="checkpoint") barrier(list,scene_.Get(),kWrite,kStencilRead,1);
             barrier(list, scene_.Get(), kWrite, between(), 0);
-        } else {
+        } else if (!late_pass() && !queue_case()) {
             barrier(list, scene_.Get(), kWrite, between());
         }
         barrier(list, picture_.Get(), kTarget, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         const bool apart_from_it = like_cyberpunk();
         if (apart_from_it) draw_layer(list, truth);
-        barrier(list, back, D3D12_RESOURCE_STATE_PRESENT, kTarget);
-        const auto target = at(targets_, shown);
+        if (!composed_) barrier(list, back, D3D12_RESOURCE_STATE_PRESENT, kTarget);
+        const auto target = at(targets_, composed_ ? 6 : shown);
         list->OMSetRenderTargets(1, &target, FALSE, nullptr);
         place(list, float(width_), float(height_));
         ID3D12DescriptorHeap* const heaps[] = {reads_.Get()};
@@ -644,6 +872,16 @@ private:
         if (!apart_from_it) {
             list->SetPipelineState(hud_pso_.Get());
             list->DrawInstanced(3, 1, 0, 0);
+        }
+        if (composed_) {
+            // The final operation in the StarRupture report is a copy into BACK.
+            if (truth) copy_out(list,composed_.Get(),kTarget,color_truth_);
+            barrier(list,composed_.Get(),kTarget,D3D12_RESOURCE_STATE_COPY_SOURCE);
+            barrier(list,back,D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_COPY_DEST);
+            list->CopyResource(back,composed_.Get());
+            barrier(list,back,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_PRESENT);
+            barrier(list,composed_.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,kTarget);
+            return;
         }
         if (truth) copy_out(list, back, kTarget, color_truth_);
         barrier(list, back, kTarget, D3D12_RESOURCE_STATE_PRESENT);
@@ -722,6 +960,9 @@ private:
             auto* message = reinterpret_cast<D3D12_MESSAGE*>(room.data());
             if (FAILED(queue->GetMessage(i, message, &size))) continue;
             if (message->Severity > D3D12_MESSAGE_SEVERITY_WARNING) continue;
+            // The deliberate zero-instance control produces this one warning.
+            if (trick_=="empty_queue" && message->Severity==D3D12_MESSAGE_SEVERITY_WARNING &&
+                message->ID==D3D12_MESSAGE_ID_COMMAND_LIST_DRAW_INSTANCE_COUNT_ZERO) continue;
             if (++errors <= 10) std::printf("Direct3D 12: %s\n", message->pDescription);
         }
         if (errors) throw Failure{"Direct3D 12 complains"};
@@ -730,20 +971,20 @@ private:
     std::string trick_;
     bool debug_ = false;
     ComPtr<ID3D12Device> device_;
-    ComPtr<ID3D12CommandQueue> queue_;
+    ComPtr<ID3D12CommandQueue> queue_,render_;
     ComPtr<ID3D12Fence> fence_;
     HANDLE wake_ = nullptr;
     UINT64 value_ = 0, count_ = 0;
     ComPtr<IDXGISwapChain3> chain_;
     Pending pictures_[kPictures];
-    ComPtr<ID3D12GraphicsCommandList4> lists_[kLists];
+    ComPtr<ID3D12GraphicsCommandList4> lists_[kLists],post_;
     ComPtr<ID3D12DescriptorHeap> targets_, depths_, reads_;
     ComPtr<ID3D12RootSignature> signature_;
     ComPtr<ID3D12PipelineState> shadow_pso_, scene_pso_, over_pso_, square_pso_, finish_pso_,
-        hud_pso_, idle_pso_, layer_pso_, half_pso_, lay_pso_;
-    ComPtr<ID3D12CommandSignature> dispatch_;
+        hud_pso_, idle_pso_, layer_pso_, half_pso_, lay_pso_, read_pso_;
+    ComPtr<ID3D12CommandSignature> dispatch_,indirect_draw_;
     ComPtr<ID3D12Resource> backs_[3], picture_, scene_, shadow_, other_, arguments_,
-        layer_;
+        layer_,composed_;
     D3D12_RESOURCE_STATES stencil_ = D3D12_RESOURCE_STATE_COMMON;
     UINT width_ = 0, height_ = 0;
     ReadBack color_truth_, depth_truth_, layer_truth_;

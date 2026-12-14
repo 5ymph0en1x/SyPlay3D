@@ -1,0 +1,2 @@
+# Keep the bytes of approved profiles stable on Windows checkouts.
+*.ini text eol=lf

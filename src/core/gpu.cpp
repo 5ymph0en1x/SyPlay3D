@@ -150,6 +150,7 @@ uint32_t bytes_per_pixel(DXGI_FORMAT format) {
         case DXGI_FORMAT_B8G8R8A8_UNORM:
         case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
         case DXGI_FORMAT_R10G10B10A2_UNORM:
+        case DXGI_FORMAT_R16G16_SINT:
         case DXGI_FORMAT_R32_FLOAT:
             return 4;
         default:

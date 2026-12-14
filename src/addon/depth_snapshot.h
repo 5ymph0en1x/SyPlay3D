@@ -13,7 +13,8 @@ namespace sj3d {
 class DepthSnapshot {
 public:
     // Costs one copy on the card; the context's state is not touched. False with a
-    // reason for a depth buffer this cannot read (several samples per pixel).
+    // reason for a depth buffer this cannot read. MSAA is resolved at publication,
+    // when the direction of the scene's depth is known.
     bool take(ID3D11Device* device, ID3D11DeviceContext* ctx, ID3D11Texture2D* depth,
               std::string& err);
 

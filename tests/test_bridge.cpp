@@ -1,11 +1,90 @@
 #include <chrono>
 #include <cstring>
+#include <d3dcompiler.h>
 
+#include "addon/depth_snapshot.h"
+#include "bridge/depth_copy.h"
 #include "check.h"
 #include "bridge_for_tests.h"
 
 using namespace sj3d;
 using namespace sj3d::test;
+
+TEST(bridge_msaa_reads_foreground_in_both_depth_directions) {
+    Pair b(L"test_msaa11");
+    auto* device = b.game.device.Get();
+    auto* ctx = b.game.ctx.Get();
+    // Same typeless depth/stencil format as Planet Crafter. Give each
+    // sample its own depth, then compare every pixel after the bridge.
+    constexpr char source[] = R"(
+    float4 vs(uint id : SV_VertexID) : SV_Position {
+        return float4(id == 1 ? 3 : -1, id == 2 ? -3 : 1, 0, 1);
+    }
+    float ps(uint i : SV_SampleIndex) : SV_Depth { return (i + 1) / 16.0; }
+    )";
+    ComPtr<ID3DBlob> vs, ps;
+    check(D3DCompile(source, sizeof source - 1, nullptr, nullptr, nullptr, "vs", "vs_5_0",
+                     0, 0, &vs, nullptr), "test VS");
+    check(D3DCompile(source, sizeof source - 1, nullptr, nullptr, nullptr, "ps", "ps_5_0",
+                     0, 0, &ps, nullptr), "test PS");
+    ComPtr<ID3D11VertexShader> vertex;
+    ComPtr<ID3D11PixelShader> pixel;
+    check(device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &vertex), "VS");
+    check(device->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &pixel), "PS");
+    constexpr UINT w = 67, h = 37;
+    const auto p = picture(b.game, w, h, 5);
+    DepthSnapshot snapshot;
+    uint64_t id = 0;
+    int tested = 0;
+    CHECK(!depth_samples(0) && !depth_samples(3) && !depth_samples(16));
+    for (UINT n : {2u, 4u, 8u, 1u, 4u}) {
+        UINT levels = 0;
+        check(device->CheckMultisampleQualityLevels(DXGI_FORMAT_D32_FLOAT_S8X24_UINT, n, &levels),
+              "MSAA support");
+        if (!levels) { std::printf("    D3D11: %ux unavailable\n", n); continue; }
+        std::printf("    D3D11: %ux\n", n);
+        if (n > 1) ++tested;
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = w;
+        desc.Height = h;
+        desc.ArraySize = desc.MipLevels = 1;
+        desc.Format = DXGI_FORMAT_R32G8X24_TYPELESS;
+        desc.SampleDesc.Count = n;
+        desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+        ComPtr<ID3D11Texture2D> depth;
+        check(device->CreateTexture2D(&desc, nullptr, &depth), "MSAA depth");
+        D3D11_DEPTH_STENCIL_VIEW_DESC vd{};
+        vd.Format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+        vd.ViewDimension = n > 1 ? D3D11_DSV_DIMENSION_TEXTURE2DMS : D3D11_DSV_DIMENSION_TEXTURE2D;
+        ComPtr<ID3D11DepthStencilView> dsv;
+        check(device->CreateDepthStencilView(depth.Get(), &vd, &dsv), "MSAA DSV");
+        ctx->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, 1, 0);
+        const D3D11_VIEWPORT vp{0,0,float(w),float(h),0,1};
+        ctx->RSSetViewports(1,&vp);
+        ctx->OMSetRenderTargets(0,nullptr,dsv.Get());
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx->VSSetShader(vertex.Get(),nullptr,0);
+        ctx->PSSetShader(pixel.Get(),nullptr,0);
+        ctx->Draw(3,0);
+        ctx->ClearState();
+        CHECK_MSG(snapshot.take(device,ctx,depth.Get(),b.err), "%s", b.err.c_str());
+        if (!snapshot.view()) return;
+        ctx->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, 0, 0);
+        for (bool reversed : {false,true}) {
+            CHECK_MSG(b.producer.publish(ctx,p.color.tex.Get(),snapshot.view(),{++id,0,reversed}) ==
+                      Publish::Done, "%s", b.producer.last_error().c_str());
+            BridgeFrame frame;
+            CHECK(b.consumer.acquire(b.engine.ctx.Get(), frame, kWait));
+            if (!frame.depth) return;
+            CHECK(!frame.info.flat && frame.info.reversed_depth == reversed && frame.info.frame_id == id);
+            const auto bytes = bytes_of(b.engine,frame.depth.Get());
+            std::vector<float> wanted(w*h, (reversed ? float(n) : 1.f)/16.f);
+            CHECK_MSG(bytes.size()==wanted.size()*4 && !std::memcmp(bytes.data(),wanted.data(),bytes.size()),
+                      "%ux, reversed=%d", n, int(reversed));
+        }
+    }
+    CHECK(tested>0);
+}
 
 TEST(bridge_picture_arrives_exact) {
     Pair b(L"test_exact");

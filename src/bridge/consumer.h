@@ -38,6 +38,7 @@ public:
     bool connect(ID3D11Device5* device, const std::wstring& name, std::string& err);
     void disconnect();
     bool connected() const { return shared_ != nullptr; }
+    DWORD producer_pid() const { return shared_ ? shared_->producer_pid : 0; }
     bool producer_alive() const;
     // False once another engine has connected: the pictures are its own now.
     bool in_charge() const;

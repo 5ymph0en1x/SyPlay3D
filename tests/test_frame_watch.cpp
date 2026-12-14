@@ -1,6 +1,7 @@
 #include <algorithm>
 
 #include "addon/frame_watch.h"
+#include "addon/depth_survey.h"
 #include "check.h"
 
 using namespace sj3d;
@@ -37,6 +38,155 @@ TEST(watch_shapes) {
     CHECK(!scene_shaped({320, 180}, 2560, 1440));
     CHECK(!scene_shaped({2560, 1440}, 0, 0));
     CHECK(!scene_shaped({0, 0}, 2560, 1440));
+}
+
+TEST(depth_survey_explores_secondary_views_without_shadow_maps) {
+    auto f=game();
+    draw(f,kShadow,800000);
+    draw(f,kScene,100000);
+    draw(f,kHalf,18000);
+    draw(f,kOverlay,1200);
+    const auto choices=f.candidates();
+    CHECK(choices.size()==2 && choices[0].depth==kScene && choices[1].depth==kHalf);
+    f.next_frame();
+    CHECK(f.candidates().empty());
+}
+
+TEST(depth_survey_two_queues_never_publish_a_provisional_or_stale_pair) {
+    DepthSurvey survey;
+    FrameWatch::Choice scene{};
+    scene.depth=kScene;
+    std::vector<DepthSurvey::Candidate> choices={{scene,DepthSite::AcrossQueues,true,true}};
+    LayerAnalysis good{};
+    good.edges=300;
+    good.flip_y=false;
+    good.upright=.92f;
+    for (int i=0;i<3;++i) {
+        const auto pick=survey.choose(choices,i*100.,true);
+        CHECK(pick.show<0 && pick.probe==0);
+        survey.observe(choices.front().token,good);
+    }
+    CHECK(survey.choose(choices,300,false).show==0);
+    const auto token=choices.front().token;
+    choices.front().site=DepthSite::AcrossQueuesSaved;
+    CHECK(survey.choose(choices,320,false).show<0);
+    const auto saved=choices.front().token;
+    CHECK(saved!=token);
+    choices.front().site=DepthSite::AcrossQueues;
+    LayerAnalysis conflict{};
+    conflict.edges=300;
+    survey.observe(token,conflict);
+    CHECK(survey.choose(choices,400,false).show<0);
+    survey.forget_queues();
+    CHECK(survey.observe(token,good)==nullptr);
+    CHECK(survey.observe(saved,good)==nullptr);
+    CHECK(survey.choose(choices,500,true).show<0 && choices.front().token!=token);
+}
+
+TEST(depth_survey_short_gaps_preserve_only_the_same_validated_route) {
+    DepthSurvey survey;
+    FrameWatch::Choice scene{};
+    scene.depth=kScene;
+    std::vector<DepthSurvey::Candidate> choices={{scene,DepthSite::AcrossQueuesSaved,true,true}};
+    LayerAnalysis good{};
+    good.edges=300; good.flip_y=false; good.upright=.92f;
+    for (int i=0;i<3;++i) {
+        CHECK(survey.choose(choices,i*100.,true).show<0);
+        survey.observe(choices.front().token,good);
+    }
+    CHECK(survey.choose(choices,300,false).show==0);
+    survey.delivered(300);
+    CHECK(!survey.skip_missing_copy(kHalf,true,310));
+    CHECK(!survey.skip_missing_copy(kScene,false,310));
+    CHECK(survey.skip_missing_copy(kScene,true,310));
+    CHECK(survey.skip_missing_copy(kScene,true,320));
+    CHECK(!survey.skip_missing_copy(kScene,true,330));
+    CHECK(survey.expired_gap(395) && !survey.wait_for_route(395));
+    const auto old=choices.front().token;
+    survey.forget_queues();
+    CHECK(!survey.observe(old,good));
+    CHECK(!survey.skip_missing_copy(kScene,true,400));
+    survey.delivered(450);
+    for (int i=0;i<3;++i) {
+        const auto pick=survey.choose(choices,460+i*10.,true,true);
+        CHECK(pick.show<0 && pick.probe==0 && choices.front().token!=old);
+        survey.submitted(choices.front().token,460+i*10.);
+        survey.observe(choices.front().token,good);
+    }
+    CHECK(survey.choose(choices,490,false).show==0);
+    survey.reset();
+    CHECK(!survey.recent(500));
+}
+
+TEST(depth_survey_first_winner_is_not_a_race) {
+    DepthSurvey survey;
+    FrameWatch::Choice a{},b{};
+    a.depth=kHalf;
+    b.depth=kScene;
+    std::vector<DepthSurvey::Candidate> choices={
+        {a,DepthSite::Present,true,true},{b,DepthSite::Present,true,false}};
+    LayerAnalysis weak{},strong{};
+    weak.flip_y=strong.flip_y=false;
+    weak.edges=strong.edges=300;
+    weak.upright=.291f;
+    strong.upright=.940f;
+    CHECK(survey.choose(choices,0,true).show<0);
+    for (int i=0;i<2;++i) {
+        survey.observe(choices[0].token,weak);
+        survey.observe(choices[1].token,strong);
+    }
+    survey.observe(choices[0].token,weak);
+    CHECK(survey.choose(choices,300,true).show<0);
+    survey.observe(choices[1].token,strong);
+    CHECK(survey.choose(choices,360,true).show==1);
+    survey.forget(b.depth);
+    CHECK(survey.choose(choices,420,true).show==0);
+    survey.observe(choices[1].token,strong);
+    CHECK(survey.choose(choices,480,true).show==0);
+}
+
+TEST(depth_survey_consensus_lifetime_and_recovery) {
+    DepthSurvey survey;
+    FrameWatch::Choice a{},b{};
+    a.depth=kScene;
+    b.depth=kHalf;
+    std::vector<DepthSurvey::Candidate> choices={
+        {a,DepthSite::Present,true,true},{b,DepthSite::BeforeClear,true,false}};
+    LayerAnalysis good{},bad{},uncertain{};
+    good.edges=bad.edges=300;
+    good.flip_y=false;
+    good.upright=.73f;
+    good.flipped=.11f;
+    bad.upright=bad.flipped=.03f;
+    const auto first=survey.choose(choices,0,true);
+    CHECK(first.show<0 && first.probe==0);
+    const auto primary=choices[0].token,alternate=choices[1].token;
+    survey.submitted(primary,0);
+    CHECK(survey.choose(choices,15,true).probe<0);
+    CHECK(survey.choose(choices,80,true).probe==1);
+    for (int i=0;i<3;++i) survey.observe(primary,bad);
+    CHECK(survey.choose(choices,160,false).show<0);
+    survey.observe(alternate,good);
+    survey.observe(alternate,good);
+    survey.observe(alternate,uncertain);
+    survey.observe(alternate,good);
+    CHECK(survey.choose(choices,200,false).show<0);
+    survey.observe(alternate,good);
+    survey.observe(alternate,good);
+    CHECK(survey.choose(choices,280,false).show==1);
+    survey.observe(alternate,uncertain);
+    CHECK(survey.choose(choices,340,false).show==1);
+    survey.forget(b.depth);
+    CHECK(!survey.observe(alternate,good));
+    CHECK(survey.choose(choices,420,false).show<0 && choices[1].token!=alternate);
+    for (int i=0;i<3;++i) survey.observe(primary,good);
+    CHECK(survey.choose(choices,580,false).show==0);
+    survey.reset();
+    CHECK(!survey.observe(primary,good));
+    choices.resize(1);
+    CHECK(survey.choose(choices,890,true).show==0);
+    choices[0].primary=false;
+    CHECK(survey.choose(choices,900,true).show<0);
 }
 
 TEST(watch_shadows_are_not_the_scene) {

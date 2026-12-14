@@ -1,4 +1,5 @@
 #include "bridge/producer.h"
+#include "bridge/depth_copy.h"
 
 #include <d3dcompiler.h>
 #include <dxgi1_2.h>
@@ -8,17 +9,6 @@
 #include <cstring>
 
 namespace sj3d {
-namespace {
-
-// Embedded: the add-on that links this has no shader folder.
-constexpr char kCopyDepth[] = R"(
-Texture2D<float> src : register(t0);
-RWTexture2D<float> dst : register(u0);
-[numthreads(8, 8, 1)]
-void main(uint3 id : SV_DispatchThreadID) { dst[id.xy] = src[id.xy]; }
-)";
-
-}  // namespace
 
 BridgeProducer::~BridgeProducer() { close(); }
 
@@ -34,13 +24,18 @@ bool BridgeProducer::open(ID3D11Device* device, const std::wstring& name,
     HRESULT hr = device->QueryInterface(IID_PPV_ARGS(&device_));
     if (FAILED(hr)) return give_up("ID3D11Device5", hr);
 
-    ComPtr<ID3DBlob> code;
-    hr = D3DCompile(kCopyDepth, sizeof kCopyDepth - 1, "copy_depth", nullptr,
-                    nullptr, "main", "cs_5_0", 0, 0, &code, nullptr);
-    if (FAILED(hr)) return give_up("the depth copy shader", hr);
-    hr = device_->CreateComputeShader(code->GetBufferPointer(),
-                                      code->GetBufferSize(), nullptr, &copy_depth_);
-    if (FAILED(hr)) return give_up("CreateComputeShader", hr);
+    const auto make = [&](const char* source, const char* entry, ComPtr<ID3D11ComputeShader>& shader) {
+        ComPtr<ID3DBlob> code;
+        HRESULT made = D3DCompile(source, std::strlen(source), "copy_depth", nullptr,
+                                  nullptr, entry, "cs_5_0", 0, 0, &code, nullptr);
+        if (FAILED(made)) return made;
+        return device_->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(),
+                                            nullptr, &shader);
+    };
+    if (FAILED(hr = make(kCopyDepth, "main", copy_depth_)) ||
+        FAILED(hr = make(kResolveDepth, "normalZ", normal_ms_)) ||
+        FAILED(hr = make(kResolveDepth, "reversedZ", reversed_ms_)))
+        return give_up("the depth copy shader", hr);
 
     const D3D_FEATURE_LEVEL level = device_->GetFeatureLevel();
     const UINT flags =
@@ -71,6 +66,8 @@ void BridgeProducer::close() {
     close_memory();
     own_state_.Reset();
     copy_depth_.Reset();
+    normal_ms_.Reset();
+    reversed_ms_.Reset();
     device_.Reset();
 }
 
@@ -185,7 +182,7 @@ Publish BridgeProducer::publish(ID3D11DeviceContext* ctx, ID3D11Texture2D* color
                       shareable(color_desc.Format),
                       clean ? shareable(color_desc.Format) : shape_.extra};
     if (shape.format == DXGI_FORMAT_UNKNOWN || color_desc.SampleDesc.Count != 1 ||
-        depth_desc.SampleDesc.Count != 1) {
+        !depth_samples(depth_desc.SampleDesc.Count)) {
         char text[128];
         std::snprintf(text, sizeof text,
                       "publish: colour format %d / %u samples, depth %u samples "
@@ -220,7 +217,9 @@ Publish BridgeProducer::publish(ID3D11DeviceContext* ctx, ID3D11Texture2D* color
     if (clean)
         ctx4->CopySubresourceRegion(clean_[index].Get(), 0, 0, 0, 0, clean, 0, nullptr);
     if (depth) {
-        ctx4->CSSetShader(copy_depth_.Get(), nullptr, 0);
+        auto* shader = depth_desc.SampleDesc.Count == 1 ? copy_depth_.Get()
+                       : info.reversed_depth ? reversed_ms_.Get() : normal_ms_.Get();
+        ctx4->CSSetShader(shader, nullptr, 0);
         ctx4->CSSetShaderResources(0, 1, &depth);
         ctx4->CSSetUnorderedAccessViews(0, 1, depth_uav_[index].GetAddressOf(),
                                         nullptr);

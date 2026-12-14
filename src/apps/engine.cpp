@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -15,17 +16,26 @@
 #include <future>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <vector>
 
 #include "apps/args.h"
+#include "apps/calibration_display.h"
+#include "apps/leia_output.h"
+#include "apps/live_calibration.h"
 #include "apps/screen.h"
+#include "apps/stable_depth.h"
 #include "bridge/consumer.h"
 #include "core/capture.h"
 #include "core/layout.h"
 #include "core/pacer.h"
 #include "core/profile.h"
+#include "relief/autocorrect.h"
 #include "relief/colour.h"
+#include "relief/embedded_hud.h"
+#include "relief/framegen.h"
 #include "relief/interface.h"
+#include "relief/layers.h"
 #include "relief/packer.h"
 #include "relief/relief.h"
 
@@ -127,12 +137,21 @@ private:
 struct Latency {
     double before = 0, after = 0;
     int late = 0, flat = 0;
+    int flat_run=0, recoveries=0, longest=0;
+    bool seen_scene=false;
     std::vector<double> ages;
 
     void add(Pacer::Sample s) {
         if (!s.scene) {
             ++flat;
+            if (seen_scene) ++flat_run;
             return;
+        }
+        seen_scene=true;
+        if (flat_run) {
+            ++recoveries;
+            longest=(std::max)(longest,flat_run);
+            flat_run=0;
         }
         before += s.before;
         after += s.after;
@@ -150,6 +169,10 @@ struct Latency {
         } else {
             journal("    DXGI: no matched scene, flat %d", flat);
         }
+        if (recoveries)
+            journal("    DXGI: stereo restored %d times, longest interruption %d flat pictures",
+                    recoveries,longest);
+        recoveries=longest=0;
         before = after = 0;
         late = flat = 0;
         ages.clear();
@@ -196,9 +219,12 @@ struct Controls {
     HdrSettings hdr;
     bool hud_in_relief = false;   // H: left in the picture, as the game drew it
     Signal signal = Signal::Sbs1080;
+    bool leia = false;         // display-dependent output, never a fixed HDMI timing
     bool flat = false;         // 0: the plain picture in both eyes
     bool changed = true;       // redraw even without a new picture
     bool capture = false;
+    bool incident = false;
+    bool plane_adjusted = false, markers_adjusted = false;
     bool quit = false;
 } controls;
 
@@ -215,8 +241,11 @@ void move_plane(float by) {
 }
 
 void on_key(WPARAM key) {
+    if (controls.leia && ((key >= '1' && key <= '4') || key == 'A')) return;
     ReliefSettings& r = controls.relief;
     InterfaceSettings& hud = controls.hud;
+    if (key == 'F' || key == VK_LEFT || key == VK_RIGHT) controls.plane_adjusted = true;
+    if (key == 'M') controls.markers_adjusted = true;
     switch (key) {
         case '1': controls.signal = Signal::Fp720; break;
         case '2': controls.signal = Signal::Fp1080; break;
@@ -226,7 +255,7 @@ void on_key(WPARAM key) {
         case 'L': r.two_layers = !r.two_layers; break;
         case 'F': r.follow = !r.follow; break;
         case '0': controls.flat = !controls.flat; break;
-        case 'C': controls.capture = true; break;
+        case 'C': controls.capture = controls.incident = true; break;
         case 'H': controls.hud_in_relief = !controls.hud_in_relief; break;
         case 'M':
             hud.markers = !hud.markers;
@@ -239,6 +268,7 @@ void on_key(WPARAM key) {
         // Right: the screen plane moves away, the scene comes out.
         case VK_RIGHT: move_plane(1.0f / 1.05f); break;
         case VK_LEFT: move_plane(1.05f); break;
+        case VK_END: if (controls.leia) controls.quit = true; break;
         case VK_ESCAPE: controls.quit = true; break;
         default: return;
     }
@@ -249,7 +279,7 @@ void on_key(WPARAM key) {
     std::printf("relief %.3f  convergence %s  interface %s%.3f  %s%s  signal %s\n", r.relief,
                 plane, controls.hud_in_relief ? "IN THE RELIEF " : "", hud.depth,
                 r.two_layers ? "two layers" : "hard cut", controls.flat ? "  FLAT" : "",
-                layout_of(controls.signal).name);
+                controls.leia ? "leiasr" : layout_of(controls.signal).name);
 }
 
 // The same keys, with Ctrl and Alt, work while the game has the keyboard.
@@ -257,6 +287,8 @@ constexpr UINT kEverywhere[] = {VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_PRIOR, VK_
                                 '0',   'H',     'L',     'C',      'F', 'M'};
 
 void listen_everywhere(HWND window) {
+    if (controls.leia)
+        RegisterHotKey(window, VK_END, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_END);
     for (const UINT key : kEverywhere)
         if (!RegisterHotKey(window, int(key), MOD_CONTROL | MOD_ALT |
                             (key == 'M' ? MOD_NOREPEAT : 0), key))
@@ -299,7 +331,7 @@ void fit_window(HWND window, const SignalLayout& l, const Screen* own) {
         const RECT& r = own->place;
         SetWindowPos(window, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top,
                      SWP_NOACTIVATE);
-        if (own->width() != l.width || own->height() != l.height)
+        if (!controls.leia && (own->width() != l.width || own->height() != l.height))
             std::printf("this screen is in %dx%d, the signal %s is %dx%d: it is stretched, "
                         "and the projector will not read it right\n",
                         own->width(), own->height(), l.name, l.width, l.height);
@@ -324,13 +356,31 @@ struct Stage {
     std::filesystem::file_time_type stamp;
     std::unique_ptr<ReliefRenderer> relief;
     std::unique_ptr<InterfaceLayer> hud;
+    std::unique_ptr<LayerProbe> layers;
+    unsigned layer_reports = 0;
+    std::optional<LayerAnalysis> layer_sample;
+    LayerChoice applied_layers;
+    std::unique_ptr<EmbeddedHud> embedded;
+    std::unique_ptr<AutoCorrect> autocorrect;
+    std::filesystem::path correction_file;
+    double frame_budget = 1000.0 / 60;
+    bool embedded_failed = false;
+    bool native_reported = false;
     std::unique_ptr<ColourConverter> colour;
+    std::unique_ptr<FrameGenerator> generator;
+    FrameCadence cadence;
+    int64_t real_due = 0;
+    unsigned midpoints = 0, originals = 0;
+    int history_kind = -1;
     int64_t last_draw = 0, last_interface = 0;
     std::unique_ptr<Packer> packer;
+    CalibrationDisplay calibration_display;
     GpuTimer timer;
     ComPtr<IDXGISwapChain2> chain;
     HANDLE can_present = nullptr;
     Signal signal = Signal::Anaglyph;
+    std::unique_ptr<LeiaOutput> leia;
+    unsigned weaves = 0;
 
     static LUID luid_of(ID3D11Device* device) {
         ComPtr<IDXGIDevice> dxgi;
@@ -342,12 +392,14 @@ struct Stage {
         return desc.AdapterLuid;
     }
 
-    Stage(HWND window, bool warp, const LUID* on, Signal first)
+    Stage(HWND window, bool warp, const LUID* on, Signal first, const Screen* panel,
+          LeiaPtr device)
         : gpu(make_gpu(warp, on)),
           adapter(luid_of(gpu.device.Get())),
           stamp(shaders.stamp()),
           relief(std::make_unique<ReliefRenderer>(gpu.device.Get(), shaders)),
           hud(std::make_unique<InterfaceLayer>(gpu.device.Get(), shaders)),
+          layers(std::make_unique<LayerProbe>(gpu.device.Get(), shaders)),
           colour(std::make_unique<ColourConverter>(gpu.device.Get(), shaders)),
           packer(std::make_unique<Packer>(gpu.device.Get(), shaders)),
           timer(gpu.device.Get()),
@@ -360,13 +412,13 @@ struct Stage {
         check(card->GetParent(IID_PPV_ARGS(&factory)), "IDXGIFactory2");
         const SignalLayout& l = layout_of(signal);
         DXGI_SWAP_CHAIN_DESC1 desc = {};
-        desc.Width = l.width;
-        desc.Height = l.height;
+        desc.Width = panel ? panel->width() : l.width;
+        desc.Height = panel ? panel->height() : l.height;
         desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
         desc.SampleDesc.Count = 1;
         desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
         desc.BufferCount = 2;
-        desc.Scaling = DXGI_SCALING_STRETCH;
+        desc.Scaling = panel ? DXGI_SCALING_NONE : DXGI_SCALING_STRETCH;
         desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
         desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
         ComPtr<IDXGISwapChain1> made;
@@ -376,7 +428,10 @@ struct Stage {
         factory->MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER);
         check(made.As(&chain), "IDXGISwapChain2");
         check(chain->SetMaximumFrameLatency(1), "frame latency");
+        if (panel)
+            leia = std::make_unique<LeiaOutput>(std::move(device), gpu.ctx.Get(), window, panel->place);
         can_present = chain->GetFrameLatencyWaitableObject();
+        if (!can_present) throw GpuError("no frame latency waitable object");
     }
     ~Stage() {
         if (can_present) CloseHandle(can_present);
@@ -384,8 +439,48 @@ struct Stage {
     Stage(const Stage&) = delete;
     Stage& operator=(const Stage&) = delete;
 
+    void finish_corrections() {
+        if (!autocorrect) return;
+        try {
+            const auto decisions = autocorrect->take_decisions();
+            if (!decisions.empty()) journal("AutoCorrect decisions: %s", decisions.c_str());
+            if (!autocorrect->save()) journal("AutoCorrect: memory not saved");
+        } catch (const std::exception& e) {
+            journal("AutoCorrect: memory unavailable (%s)",e.what());
+        }
+        autocorrect.reset();
+    }
+
+    void start_corrections(const std::filesystem::path& file) {
+        finish_corrections();
+        try {
+            correction_file = file;
+            autocorrect = std::make_unique<AutoCorrect>(gpu.device.Get(), shaders, file);
+            journal("AutoCorrect: observing original pairs, %s",file.empty()?"session only":"local memory");
+        } catch (const std::exception& e) {
+            journal("AutoCorrect unavailable: %s",e.what());
+        }
+    }
+
+    void reset_history() {
+        if (autocorrect) autocorrect->reset();
+        cadence.reset();
+        if (generator) generator->reset();
+        real_due = 0;
+        history_kind = -1;
+    }
+
+    void disable_framegen(const GpuError& error) {
+        reset_history();
+        generator.reset();
+        journal("FrameGen unavailable: %s",error.what());
+        std::puts("SYPLAY FRAMEGEN UNAVAILABLE");
+        std::fflush(stdout);
+    }
+
     void set_signal(Signal next) {
         if (next == signal) return;
+        if (embedded) embedded->reset();
         signal = next;
         const SignalLayout& l = layout_of(signal);
         gpu.ctx->ClearState();
@@ -403,11 +498,20 @@ struct Stage {
             auto r = std::make_unique<ReliefRenderer>(gpu.device.Get(), shaders);
             auto p = std::make_unique<Packer>(gpu.device.Get(), shaders);
             auto h = std::make_unique<InterfaceLayer>(gpu.device.Get(), shaders);
+            auto probe = std::make_unique<LayerProbe>(gpu.device.Get(), shaders);
+            if (layers) probe->reset(layers->choice());
             auto c = std::make_unique<ColourConverter>(gpu.device.Get(), shaders);
+            if (generator) generator = std::make_unique<FrameGenerator>(gpu.device.Get(), shaders);
+            reset_history();
+            embedded.reset();
+            embedded_failed = false;
             relief = std::move(r);
             packer = std::move(p);
             hud = std::move(h);
+            layers = std::move(probe);
+            layer_reports = 0;
             colour = std::move(c);
+            if (autocorrect) start_corrections(correction_file);
             std::printf("shaders reloaded\n");
             return true;
         } catch (const GpuError& e) {
@@ -417,11 +521,15 @@ struct Stage {
     }
 
     void draw(const BridgeFrame& frame, const ReliefSettings& settings,
-              ID3D11RenderTargetView* target) {
+              ID3D11RenderTargetView* target, double refresh_ms = 0, bool original = false) {
         const DepthLayout layout(frame.info.reversed_depth, frame.info.own_from,
                                  frame.info.own_to);
         const bool apart = (frame.clean || frame.layer) && !frame.info.flat &&
                            !controls.flat && !controls.hud_in_relief;
+        if (apart && !native_reported) {
+            journal("Native HUD: %s",frame.clean ? "scene before interface" : "separate layer");
+            native_reported = true;
+        }
         // A floating-point picture that says nothing of itself is scRGB.
         ColorSpace space = frame.info.color_space;
         if (frame.color_format == DXGI_FORMAT_R16G16B16A16_FLOAT && space == ColorSpace::Sdr)
@@ -440,17 +548,117 @@ struct Stage {
         ReliefSettings s = settings;
         s.follow = s.follow && !frame.info.flat;
         if (since > 500.0) relief->restart();
-        relief->render(gpu.ctx.Get(), apart ? clean : whole, frame.depth.Get(), layout, s,
-                       float(since));
+        auto* scene = apart ? clean : whole;
+        auto* z = frame.depth.Get();
+        bool linear_hud=false;
+        applied_layers={};
+        layer_sample.reset();
+        if (layers && z && !frame.info.flat && s.relief>0) {
+            const auto prior=layers->choice();
+            try {
+                const auto source=!apart ? LayerSource::Composite :
+                                  frame.clean ? LayerSource::Clean : LayerSource::Alpha;
+                layer_sample=layers->tick(gpu.ctx.Get(),whole,z,
+                    source==LayerSource::Clean ? clean : frame.layer.Get(),source,
+                    layout.reversed,space==ColorSpace::Sdr,frame.info.frame_id,double(now)/qpc_per_ms());
+                const auto choice=layers->choice();
+                z=layers->orient(gpu.ctx.Get(),z,choice.flip_y);
+                linear_hud=source==LayerSource::Clean && space==ColorSpace::Sdr && choice.linear;
+                applied_layers={choice.flip_y,linear_hud};
+                if (layer_sample && (layer_reports++<3 || prior!=choice))
+                    journal("%s. Applied: depth %s, HUD %s",layer_sample->report().c_str(),
+                            choice.flip_y?"flip Y":"upright",linear_hud?"linear":"encoded");
+            } catch (const std::exception& e) {
+                journal("Layer analysis disabled: %s",e.what());
+                layers.reset();
+            }
+            if (!layers || prior!=layers->choice()) {
+                reset_history();
+                relief->restart();
+                hud->restart();
+                if (embedded) embedded->reset();
+            }
+        }
+        const bool infer = !apart && !controls.hud_in_relief && !frame.info.flat &&
+                           z && s.relief > 0 && !embedded_failed;
+        if (infer) {
+            try {
+                if (!embedded) {
+                    embedded = std::make_unique<EmbeddedHud>(gpu.device.Get(),shaders);
+                    journal("Embedded HUD: analysing composited images");
+                }
+                if (since > 150) embedded->reset();
+                scene = embedded->separate(gpu.ctx.Get(),whole,z,layout.reversed,frame.info.frame_id);
+            } catch (const GpuError& e) {
+                embedded_failed = true;
+                embedded.reset();
+                journal("Embedded HUD disabled: %s",e.what());
+            }
+        } else if (embedded) embedded->reset();
+        const bool protected_hud = infer && embedded;
+        // Only a newly acquired original may advance the history. Repaints,
+        // captures and the second presentation of B must never feed back.
+        if (generator && refresh_ms > 0) {
+            const int kind = int(space)*4 + (apart ? (frame.clean ? 1 : 2) : protected_hud ? 3 : 0);
+            if (history_kind != kind || since > 150) reset_history();
+            history_kind = kind;
+            if (frame.info.flat || !z || s.relief <= 0) {
+                reset_history();
+            } else {
+                using Action = FrameCadence::Action;
+                const auto action = cadence.next(frame.info.frame_id,
+                    double(frame.info.qpc)/qpc_per_ms(),refresh_ms);
+                const bool room = !real_due && timer.recent_ms() < cadence.delay_ms()*.8;
+                real_due = 0;
+                if (action == Action::Skip) generator->reset();
+                else try {
+                    if (generator->push(gpu.ctx.Get(),scene,z,layout,room && action==Action::Interpolate)) {
+                        scene = generator->color().srv.Get();
+                        z = generator->depth().srv.Get();
+                        original = false;
+                        real_due = now + int64_t((cadence.delay_ms()-.3*refresh_ms)*qpc_per_ms());
+                        if (!midpoints) journal("FrameGen: NVIDIA Optical Flow 5.0 active");
+                        ++midpoints;
+                    }
+                } catch (const GpuError& e) {
+                    disable_framegen(e);
+                }
+            }
+        }
+        relief->render(gpu.ctx.Get(), scene, z, layout, s, float(since));
+        if (autocorrect) {
+            if (!z || frame.info.flat || s.relief <= 0 || !s.two_layers || s.fixed_point ||
+                controls.hud_in_relief || (!apart && !protected_hud)) {
+                autocorrect->reset();
+            } else try {
+                const unsigned kind = unsigned(space)*16 + (layout.reversed ? 8u : 0u) +
+                    (applied_layers.flip_y ? 4u : 0u) + (apart ? (frame.clean ? 1u : 2u) : 0u);
+                autocorrect->process(gpu.ctx.Get(),
+                    {whole, z, protected_hud ? embedded->scene().srv.Get() : nullptr,
+                     relief->disparity().srv.Get(), relief->eye(0), relief->eye(1),
+                     frame.info.frame_id, double(now)/qpc_per_ms(), kind, s.relief, original},
+                    gpu.warp || timer.recent_ms() < frame_budget * .8);
+            } catch (const std::exception& e) {
+                journal("AutoCorrect disabled: %s",e.what());
+                gpu.ctx->ClearState();
+                autocorrect.reset();
+            }
+        }
+        if (protected_hud) embedded->restore(gpu.ctx.Get(),whole,*relief);
         if (apart) {
             const double without = double(now - last_interface) / qpc_per_ms();
             if (without > 500.0) hud->restart();
-            hud->render(gpu.ctx.Get(), whole, clean, *relief, controls.hud, float(without));
+            auto mode=controls.hud;
+            mode.linear_hud=linear_hud;
+            hud->render(gpu.ctx.Get(), whole, clean, *relief, mode, float(without));
             last_interface = now;
         }
-        packer->render(gpu.ctx.Get(), target, signal,
-                       apart ? hud->eye_linear(0) : relief->eye_linear(0),
-                       apart ? hud->eye_linear(1) : relief->eye_linear(1));
+        calibration_display.draw(gpu, apart ? hud->eye(0) : relief->eye(0),
+                                  apart ? hud->eye(1) : relief->eye(1), double(now)/qpc_per_ms());
+        auto* left = apart ? hud->eye_linear(0) : relief->eye_linear(0);
+        auto* right = apart ? hud->eye_linear(1) : relief->eye_linear(1);
+        if (leia) leia->update(left, right);
+        else packer->render(gpu.ctx.Get(), target, signal, left, right);
     }
 
     // What the screen says of its refreshes, and of the pictures made for them.
@@ -464,18 +672,25 @@ struct Stage {
         return changed;
     }
 
-    HRESULT present(const BridgeFrame* frame, const ReliefSettings& settings, UINT interval) {
+    HRESULT present(const BridgeFrame* frame, const ReliefSettings& settings, UINT interval,
+                    bool refresh_pair, double refresh_ms, bool original) {
         ComPtr<ID3D11Texture2D> back;
         check(chain->GetBuffer(0, IID_PPV_ARGS(&back)), "GetBuffer");
         D3D11_RENDER_TARGET_VIEW_DESC view = {};
-        view.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+        view.Format = leia ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
         view.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
         ComPtr<ID3D11RenderTargetView> target;
         check(gpu.device->CreateRenderTargetView(back.Get(), &view, &target), "target");
         if (frame) {
-            timer.begin(gpu.ctx.Get(), !frame->info.flat && settings.relief > 0);
-            draw(*frame, settings, target.Get());
-            timer.end(gpu.ctx.Get());
+            if (refresh_pair) {
+                timer.begin(gpu.ctx.Get(), !frame->info.flat && settings.relief > 0);
+                draw(*frame, settings, target.Get(), refresh_ms, original);
+            }
+            if (leia) {
+                leia->present(target.Get());
+                ++weaves;
+            }
+            if (refresh_pair) timer.end(gpu.ctx.Get());
         } else {
             const float black[4] = {0, 0, 0, 1};
             gpu.ctx->ClearRenderTargetView(target.Get(), black);
@@ -485,6 +700,15 @@ struct Stage {
 
     void dump(const BridgeFrame& frame, const ReliefSettings& settings,
               const std::filesystem::path& path) {
+        if (leia) {
+            // A woven screenshot is only meaningful on the calibrated panel.
+            if (!leia->pair().tex) return;
+            auto* pair = leia->pair().tex.Get();
+            D3D11_TEXTURE2D_DESC desc{};
+            pair->GetDesc(&desc);
+            save_png(path, desc.Width, desc.Height, read_back(gpu.device.Get(), gpu.ctx.Get(), pair).data());
+            return;
+        }
         const SignalLayout& l = layout_of(signal);
         const Texture out = make_texture(gpu.device.Get(), l.width, l.height,
                                          DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
@@ -531,28 +755,63 @@ int main(int argc, char** argv) try {
     Args args(argc, argv);
     // Read-only inventory for the launcher, including the driver's hidden modes.
     // Listing screens must never restore or change a mode.
-    if (args.flag("--outputs")) {
+    const bool leia_info = args.flag("--leiasr-info");
+    if (args.flag("--outputs") || leia_info) {
+        const char* reason = nullptr;
+        auto device = !leia_info && args.flag("--no-leiasr") ? LeiaPtr{} : open_leia(reason);
+        if (leia_info) {
+            std::printf("LeiaSR: %s\n", reason);
+            if (!device) return 10;
+        }
         int index = 0;
         for (auto& s : screens()) {
+            ++index;
+            const bool panel = device && matches_panel(*device, s.place, s.width(), s.height());
+            if (leia_info) {
+                if (!panel) continue;
+                std::printf("screen %d: %dx%d at %d Hz\n", index, s.width(), s.height(), s.hz());
+                return 0;
+            }
             BorrowedMode mode(s);
-            std::printf("%d %llu %d %d %d %d %d %d %d %d\n", ++index, s.identity,
+            std::printf("%d %llu %d %d %d %d %d %d %d %d %d %d %d\n", index, s.identity,
                         int(s.main), s.width(), s.height(), s.hz(),
                         int(mode.has(1920,2205,24)), int(mode.has(1280,1470,50)),
-                        int(mode.has(1920,1080,24)), int(mode.has(1920,1080,50)));
+                        int(mode.has(1920,1080,24)), int(mode.has(1920,1080,50)), int(panel),
+                        int(mode.has(1280,1470,60)), int(mode.has(1920,1080,60)));
         }
-        return 0;
+        if (leia_info) std::puts("No matching Windows monitor in physical pixels");
+        return leia_info ? 10 : 0;
+    }
+    if (const char* name = args.value("--signal")) {
+        controls.leia = std::strcmp(name, "leiasr") == 0;
+        if (!controls.leia && !parse_signal(name, controls.signal)) {
+            std::fprintf(stderr, "unknown signal: %s\n", name);
+            return 2;
+        }
     }
     const char* session = args.value("--session");
     const char* monitor = args.value("--monitor");
     const bool no_markers = args.flag("--no-markers");
-    if (session && std::strcmp(session,"sj3d_source.exe") && std::strcmp(session,"Cyberpunk2077.exe"))
-        return 2;
+    const bool auto_requested = args.flag("--autocalibrate");
+    const bool auto_disabled = args.flag("--no-autocalibrate");
+    const bool correct = !args.flag("--no-autocorrect");
+    const bool retrain = args.flag("--retrain");
+    const bool framegen = args.flag("--framegen");
+    const bool french = args.flag("--fr");
+    if ((auto_requested && auto_disabled) || (retrain && !auto_requested)) return 2;
+    // The launcher identifies its expected producer by executable basename.
+    // This is a comparison key only. Never accept a command or a path here.
+    if (session) {
+        const size_t n = std::strlen(session);
+        if (n <= 4 || n >= MAX_PATH || *session == '-' ||
+            std::strpbrk(session, "\\/:*?\"<>|\r\n\t") || _stricmp(session+n-4, ".exe")) return 2;
+    }
     const auto owner_id = DWORD(args.number("--owner", 0));
     const HANDLE owner = owner_id ? OpenProcess(SYNCHRONIZE, FALSE, owner_id) : nullptr;
     if (owner_id && !owner) return 2;
     const bool hidden_test = args.flag("--test-session");
     if (hidden_test) disable_test_journal();
-    else return_forgotten_mode();
+    else if (!controls.leia) return_forgotten_mode();
     const int frames = int(args.number("--frames", 0));
     const double patience = args.number("--wait", 0);   // seconds without a game
     const bool show_stats = args.flag("--stats");
@@ -563,6 +822,7 @@ int main(int argc, char** argv) try {
     const double wanted_relief = args.number("--relief", -1);
     const double wanted_convergence = args.number("--convergence", -1);
     const auto settle_controls = [&](const Profile& p) {
+        controls.plane_adjusted = controls.markers_adjusted = false;
         const ReliefSettings relief;
         const InterfaceSettings hud;
         controls.relief.relief =
@@ -582,22 +842,50 @@ int main(int argc, char** argv) try {
         controls.hdr.peak = p.hdr_peak.value_or(HdrSettings().peak);
     };
     settle_controls({});
+    // Apply just the validated fields. Keep manual settings for everything
+    // else, including paper white, relief and any changes made while playing.
+    const auto apply_calibration = [&](const Profile& measured) {
+        Profile p;
+        p.hdr_white = controls.hdr.white;
+        overlay_calibration(p, measured);
+        if (p.sight_x && p.sight_y) {
+            controls.hud.sight_x = *p.sight_x;
+            controls.hud.sight_y = *p.sight_y;
+        }
+        if (p.curve_x && p.curve_y) {
+            controls.hud.curve_x = *p.curve_x;
+            controls.hud.curve_y = *p.curve_y;
+        }
+        if (p.objective_markers && !no_markers && !controls.markers_adjusted)
+            controls.hud.markers = *p.objective_markers > .5f;
+        if (p.convergence && wanted_convergence < 0 && !controls.plane_adjusted) {
+            controls.relief.convergence_q = *p.convergence;
+            controls.relief.follow = p.follow.value_or(0.f) > .5f;
+        }
+        if (p.hdr_peak) controls.hdr.peak = *p.hdr_peak;
+        controls.changed = true;
+    };
     const char* dump = args.value("--dump");
     const char* capture = args.value("--capture");
     const double record_every = args.number("--record", 0);     // seconds
     int wanted_screen = int(args.number("--screen", 0));
     const int hz = int(args.number("--hz", 0));
     const bool args_create = args.flag("--create-mode");
+    if (controls.leia && (args.flag("--hz") || args_create || warp)) {
+        std::fprintf(stderr, "LeiaSR uses the current display mode and hardware GPU only\n");
+        return 2;
+    }
     auto all_screens = screens();
     if (monitor) {
         if (wanted_screen || args_create) return 2;
         for (size_t i = 0; i < all_screens.size(); ++i) {
             const auto& s = all_screens[i];
             if (!s.identity || std::to_string(s.identity) != monitor) continue;
-            if (s.main || wanted_screen) return 3;
+            if ((!controls.leia && s.main) || wanted_screen) return 3;
             wanted_screen = int(i + 1);
         }
-        if (!wanted_screen || (hz != 24 && hz != 50)) return 3;
+        if (!wanted_screen || (!controls.leia && hz != 24 && hz != 50 && hz != 60)) return 3;
+        if (controls.signal==Signal::Fp1080 && hz==60) return 3;
     }
     if (args.flag("--screens") || wanted_screen < 0 ||
         wanted_screen > int(all_screens.size())) {
@@ -607,35 +895,48 @@ int main(int argc, char** argv) try {
                         all_screens[i].main ? ", the main one" : "");
         return wanted_screen ? 2 : 0;
     }
-    Screen* const own_screen = wanted_screen ? &all_screens[wanted_screen - 1] : nullptr;
-    if (const char* name = args.value("--signal");
-        name && !parse_signal(name, controls.signal)) {
-        std::fprintf(stderr, "unknown signal: %s\n", name);
-        return 2;
-    }
     if (session && (args_create || (wanted_screen && !monitor) ||
-                    (!monitor && controls.signal != Signal::Anaglyph))) return 3;
+                    (!monitor && (controls.leia || controls.signal != Signal::Anaglyph)))) return 3;
     if (!args.rest().empty()) {
         std::fprintf(stderr,
-                     "sj3d_engine [--signal fp720|fp1080|tab1080|sbs1080|anaglyph] "
-                     "[--relief 0.015] [--convergence 0.025]\n            [--screen N [--hz 50] [--create-mode]] [--screens] [--record seconds] [--frames N] "
+                     "sj3d_engine [--signal fp720|fp1080|tab1080|sbs1080|anaglyph|leiasr] "
+                     "[--relief 0.015] [--convergence 0.025]\n            [--screen N [--hz 24|50|60] [--create-mode]] [--screens] [--record seconds] [--frames N] "
                      "[--wait seconds] [--dump file.png] [--capture file.sj3d] "
-                     "[--stats] [--warp]\n%s\n",
+                     "[--stats] [--warp] [--framegen] [--leiasr-info] [--no-autocorrect] [--autocalibrate [--retrain] | --no-autocalibrate]\n%s\n",
                      kKeys);
         return 2;
     }
 
+    Screen* own_screen = wanted_screen ? &all_screens[wanted_screen - 1] : nullptr;
+    LeiaPtr device;
+    if (controls.leia) {
+        const char* reason = nullptr;
+        device = open_leia(reason);
+        if (!device) throw LeiaError(reason);
+        Screen* match = nullptr;
+        for (auto& s : all_screens) {
+            if (!matches_panel(*device, s.place, s.width(), s.height())) continue;
+            if (match) throw LeiaError("ambiguous SR display");
+            match = &s;
+        }
+        if (!match || (own_screen && own_screen != match))
+            throw LeiaError("selected monitor does not match the active SR display");
+        own_screen = match;
+        journal("LeiaSR display %dx%d at %d Hz, %s", match->width(), match->height(),
+                match->hz(), match->main ? "primary" : "secondary");
+    }
+    const Screen* panel = controls.leia ? own_screen : nullptr;
     gone = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     SetConsoleCtrlHandler(on_console, TRUE);
     std::optional<BorrowedMode> borrowed;
     // The main screen is the player's desk: its mode is never touched.
-    if (own_screen && !own_screen->main) borrowed.emplace(*own_screen);
+    if (!panel && own_screen && !own_screen->main) borrowed.emplace(*own_screen);
     Pacer pacer;
     // Frame packing is a mode of the screen: it is needed, not asked for. The other
     // signals fit an ordinary picture, at the rate the player chose or found.
     bool packed = false;
     const auto settle_screen = [&] {
-        if (!own_screen) return;
+        if (!own_screen || panel) return;
         const SignalLayout& l = layout_of(controls.signal);
         const bool was_packed = packed;
         packed = l.height > l.width;
@@ -659,43 +960,103 @@ int main(int argc, char** argv) try {
     cls.lpszClassName = L"SyLCJeux3D";
     RegisterClassW(&cls);
     HWND window = CreateWindowExW(
-        0, cls.lpszClassName, L"SyPlay 3D",
+        panel ? WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT : 0,
+        cls.lpszClassName, L"SyPlay3D",
         own_screen ? WS_POPUP : WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, 60,
         60, 960, 540,
         nullptr, nullptr, cls.hInstance, nullptr);
     if (!window) throw GpuError("the window could not be created");
+    if (panel && !SetLayeredWindowAttributes(window, 0, 255, LWA_ALPHA))
+        throw LeiaError("cannot create a click-through output");
     fit_window(window, layout_of(controls.signal), own_screen);
-    if (!hidden_test) ShowWindow(window, SW_SHOWNOACTIVATE);
-    if (own_screen) ShowCursor(FALSE);
+    if (!hidden_test && !panel) ShowWindow(window, SW_SHOWNOACTIVATE);
+    if (own_screen && !panel) ShowCursor(FALSE);
     std::printf("%s\nwith Ctrl+Alt while the game is played: arrows, page up/down, 0, F, H, L, M, C\n",
-                kKeys);
+                panel ? "LeiaSR: Ctrl+Alt+End to quit" : kKeys);
     if (!hidden_test) listen_everywhere(window);
 
-    auto stage = std::make_unique<Stage>(window, warp, nullptr, controls.signal);
+    auto stage = std::make_unique<Stage>(window, warp, nullptr, controls.signal, panel, std::move(device));
     std::string priority = warp || in_turn ? "" : go_first(stage->gpu.device.Get());
     BridgeConsumer bridge;
+    std::unique_ptr<LiveCalibration> calibration;
+    std::optional<LayerReview> review;
+    std::future<bool> reviewed;
+    std::optional<CalibrationProgress> last_progress;
+    const auto report_progress = [&](CalibrationProgress p) {
+        if (last_progress == p) return;
+        last_progress = p;
+        stage->calibration_display.set(p,french);
+        const auto text = p.message();
+        journal("AutoCalibrate: %s",text.c_str());
+        std::printf("SYPLAY CALIBRATION %s\n",text.c_str());
+        std::fflush(stdout);
+        controls.changed = true;
+    };
     std::optional<BridgeFrame> frame;
     Stats total;
     Latency latency;
     uint64_t last_id = 0;
+    StableDepth stable_depth;
+    int64_t last_pickup = 0;
     bool may_present = false, black_shown = false, captured = false;
+    bool panel_visible = false;
     std::optional<Pacer::Turn> turn;
     std::filesystem::path account;      // of the last capture, still to come
+    std::filesystem::path owned_report; // only replace a --capture sidecar created here
+    // Sample the capture's decision on a sustained loss or recovery, even
+    // without a manual capture. Log only the depth summary, never pixels.
+    bool survey_pending=false, survey_flat=false, survey_reported=false;
+    int64_t survey_since=0, survey_next=0;
+    std::string layer_note;
     std::string game_name;
     int recorded = 0, told_flat = 0;
     std::future<void> saving;           // a capture being written: 44 MB, not in our way
     int64_t next_record = 0, asked_at = 0;
     int64_t next_try = 0, next_check = 0, next_journal = 0, alone_since = qpc();
     int session_result = 0;
+    const auto hide_panel = [&] {
+        if (!panel_visible) return;
+        stage->reset_history();
+        ShowWindow(window, SW_HIDE);
+        panel_visible = false;
+        stage->leia->suspend();
+    };
     if (session) {
         std::puts("SYPLAY READY");
         std::fflush(stdout);
     }
     const int64_t journal_period = int64_t((show_stats ? 2000 : 15000) * qpc_per_ms());
     Stats told;                          // at the last line of the journal
+    const auto hud_sample = [&]() -> std::string {
+        if (!stage->embedded) return {};
+        const auto n = stage->embedded->sample(stage->gpu.ctx.Get());
+        if (!n) return {};
+        const auto note = "Embedded HUD: " + std::to_string(*n) + " protected pixels in sampled frame " +
+            std::to_string(stage->embedded->sample_id()) + ", stationary " +
+            std::to_string(stage->embedded->stationary_sample());
+        journal("%s", note.c_str());
+        if (show_stats) std::printf("%s\n",note.c_str());
+        return note;
+    };
     const auto tell_session = [&] {
         const CaptureStats c = bridge.take_stats();
+        if (stage->autocorrect) {
+            const auto summary = stage->autocorrect->report();
+            journal("AutoCorrect: %s",summary.c_str());
+            if (show_stats) std::printf("AutoCorrect: %s\n",summary.c_str());
+            const auto decisions = stage->autocorrect->take_decisions();
+            if (!decisions.empty()) {
+                journal("AutoCorrect decisions: %s", decisions.c_str());
+                if (show_stats) std::printf("AutoCorrect decisions: %s\n", decisions.c_str());
+            }
+        }
+        hud_sample();
         const int shown = total.shown - told.shown;
+        if (framegen) {
+            journal("FrameGen: %u midpoint passes, %u delayed originals",stage->midpoints,stage->originals);
+            std::printf("SYPLAY FRAMEGEN %u %u\n",stage->midpoints,stage->originals);
+            std::fflush(stdout);
+        }
         journal("shown %d, missed %d, age %.1f ms (worst %.1f), GPU %.2f ms | capture: sent %u, "
                 "busy %u, settling %u, failed %u, flat %u, interface apart %u, %.2f ms each, "
                 "worst %.1f (depth's copy %.1f), over 4 ms: %u",
@@ -714,6 +1075,10 @@ int main(int argc, char** argv) try {
                     stage->timer.recent_ms(), pacer.extra());
             latency.report();
         }
+        if (panel) {
+            journal("    LeiaSR: %u weaves for %d game frames", stage->weaves, shown);
+            stage->weaves = 0;
+        }
         told = total;
         total.age_worst_lately = 0;
     };
@@ -725,13 +1090,27 @@ int main(int argc, char** argv) try {
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+        if (controls.quit) break;
         const int64_t now = qpc();
 
         if (now >= next_check) {
             if (owner && WaitForSingleObject(owner, 0) != WAIT_TIMEOUT) break;
             next_check = now + int64_t(500 * qpc_per_ms());
             bool available = true;
+            if (panel) {
+                RECT bounds{};
+                available = own_screen->look() && stage->leia->connected() &&
+                            GetWindowRect(window, &bounds) && EqualRect(&bounds, &panel->place) &&
+                            bounds.right - bounds.left == panel->width() &&
+                            bounds.bottom - bounds.top == panel->height();
+                if (!available) {
+                    journal("LeiaSR: display lost or geometry changed");
+                    session_result = 10;
+                    break;
+                }
+            }
             if (borrowed && borrowed->watch(&available)) {
+                stage->reset_history();
                 fit_window(window, layout_of(controls.signal), own_screen);
                 pacer.restart(1000.0 / true_rate(own_screen->hz()));
                 turn.reset();
@@ -749,7 +1128,17 @@ int main(int argc, char** argv) try {
             if (bridge.connected() && !bridge.producer_alive()) {
                 std::printf("the game has closed\n");
                 tell_session();
+                stage->finish_corrections();
                 journal("the game has closed");
+                calibration.reset();
+                review.reset();
+                last_progress.reset();
+                stage->calibration_display.clear();
+                stage->reset_history();
+                stage->generator.reset();
+                stage->embedded.reset();
+                stage->embedded_failed = false;
+                hide_panel();
                 frame.reset();
                 bridge.disconnect();
                 if (session) break;
@@ -782,7 +1171,13 @@ int main(int argc, char** argv) try {
                               card.HighPart != stage->adapter.HighPart)) {
                     // The game runs on the other card: so must we.
                     stage.reset();
-                    stage = std::make_unique<Stage>(window, warp, &card, controls.signal);
+                    if (panel) {
+                        const char* reason = nullptr;
+                        device = open_leia(reason);
+                        if (!device) throw LeiaError(reason);
+                    }
+                    stage = std::make_unique<Stage>(window, warp, &card, controls.signal,
+                                                    panel, std::move(device));
                     if (!in_turn) priority = go_first(stage->gpu.device.Get());
                     may_present = false;
                 }
@@ -793,6 +1188,26 @@ int main(int argc, char** argv) try {
                         break;
                     }
                     game_name = name;
+                    stable_depth = {};
+                    if (correct) {
+                        std::filesystem::path memory;
+                        if (!hidden_test && !name.empty() && _stricmp(name.c_str(),"sj3d_source.exe") &&
+                            name.find_first_of("\\/:*?\"<>|\r\n\t") == std::string::npos)
+                            memory = profile_path(name, captures() / "AutoCorrect");
+                        stage->start_corrections(memory);
+                    }
+                    stage->native_reported = false;
+                    if (stage->embedded) stage->embedded->reset();
+                    if (framegen) {
+                        stage->reset_history();
+                        stage->midpoints = stage->originals = 0;
+                        try {
+                            NvidiaFlow::check_adapter(stage->gpu.device.Get());
+                            stage->generator = std::make_unique<FrameGenerator>(stage->gpu.device.Get(),stage->shaders);
+                        } catch (const GpuError& e) {
+                            stage->disable_framegen(e);
+                        }
+                    }
                     next_record = now + int64_t(record_every * 1000.0 * qpc_per_ms());
                     const auto path = profile_path(name);
                     Profile profile;
@@ -803,18 +1218,61 @@ int main(int argc, char** argv) try {
                         std::puts("SYPLAY CONNECTED");
                         std::fflush(stdout);
                     }
+                    if (hidden_test && auto_requested) {
+                        // Exercise the session transport under WARP with no profile I/O.
+                        calibration = std::make_unique<LiveCalibration>(stage->gpu,std::filesystem::path{});
+                        report_progress(calibration->progress());
+                    } else if (!auto_disabled && (auto_requested || !known) && !name.empty() &&
+                        _stricmp(name.c_str(), "sj3d_source.exe")) {
+                        try {
+                            const auto learned = calibration_path(name);
+                            // Keep the previous local profile until a full replacement
+                            // is ready. An interrupted or inconclusive run changes nothing.
+                            if (!retrain && std::filesystem::exists(learned)) {
+                                Profile p;
+                                if (load_profile(learned, p, err) && (p.convergence || p.curve_y || p.sight_y)) {
+                                    overlay_calibration(profile,p);
+                                    settle_controls(profile);
+                                    journal("AutoCalibrate: saved profile loaded");
+                                    report_progress({CalibrationPhase::Loaded});
+                                    if (!p.depth_flip_y || !p.hud_linear)
+                                        review.emplace(learned);
+                                } else {
+                                    journal("AutoCalibrate: invalid profile ignored");
+                                    report_progress({CalibrationPhase::Error});
+                                }
+                            } else {
+                                calibration = std::make_unique<LiveCalibration>(stage->gpu, learned);
+                                journal(retrain ? "AutoCalibrate: retraining, previous profile retained until save"
+                                                : "AutoCalibrate: sampling in the background");
+                                report_progress(calibration->progress());
+                            }
+                        } catch (const std::exception& e) {
+                            journal("AutoCalibrate unavailable: %s", e.what());
+                            report_progress({CalibrationPhase::Error});
+                        }
+                    }
+                    stage->layer_reports=0;
+                    stage->layer_sample.reset();
+                    stage->applied_layers={};
+                    if (stage->layers)
+                        stage->layers->reset({profile.depth_flip_y.value_or(0)>.5f,
+                                              profile.hud_linear.value_or(0)>.5f});
                     std::printf("a game is connected: %s%s\n", name.c_str(),
                                 known ? ", with its profile" : "");
                     journal("%s connected%s, signal %s%s", name.c_str(),
-                            known ? " with its profile" : "", layout_of(controls.signal).name,
+                            known ? " with its profile" : "", panel ? "leiasr" : layout_of(controls.signal).name,
                             own_screen ? " on a screen of its own" : "");
                     if (!priority.empty()) journal("    %s", priority.c_str());
                     next_journal = now + journal_period;
+                    account.clear();
+                    survey_pending=survey_reported=false;
+                    survey_since=survey_next=0;
                     last_id = 0;
                     stage->timer.reset();
                     latency = {};
                     turn.reset();
-                    if (own_screen) pacer.restart(1000.0 / true_rate(own_screen->hz()));
+                    if (own_screen && !panel) pacer.restart(1000.0 / true_rate(own_screen->hz()));
                 } else {
                     say_once("the game cannot be joined: " + err);
                 }
@@ -828,6 +1286,7 @@ int main(int argc, char** argv) try {
         }
         if (session) controls.signal = stage->signal;
         if (controls.signal != stage->signal) {
+            stage->reset_history();
             stage->set_signal(controls.signal);
             settle_screen();
             turn.reset();
@@ -836,9 +1295,21 @@ int main(int argc, char** argv) try {
             black_shown = false;
         }
 
+        // Never cover the desktop or a game launcher with the SR overlay.
+        // The synthetic source has no foreground window of its own.
+        if (panel) {
+            DWORD foreground = 0;
+            GetWindowThreadProcessId(GetForegroundWindow(), &foreground);
+            if (!bridge.connected() || (_stricmp(game_name.c_str(), "sj3d_source.exe") &&
+                (!foreground || foreground != bridge.producer_pid()))) {
+                hide_panel();
+                MsgWaitForMultipleObjects(0, nullptr, FALSE, 40, QS_ALLINPUT);
+                continue;
+            }
+        }
         // Wait for the screen first, then take the newest picture: a picture
         // taken before the wait would grow old during it.
-        if (!may_present) {
+        if (!may_present && (!panel || panel_visible)) {
             const DWORD r = MsgWaitForMultipleObjects(1, &stage->can_present, FALSE, 100,
                                                       QS_ALLINPUT);
             may_present = r == WAIT_OBJECT_0;
@@ -846,7 +1317,7 @@ int main(int argc, char** argv) try {
         }
         // On a screen of its own the picture is taken late, just in time for the
         // screen's next refresh.
-        if (own_screen) {
+        if (own_screen && !panel) {
             if (stage->learn(pacer, latency)) turn.reset();
             const double at = double(qpc()) / qpc_per_ms();
             if (turn && at > turn->start + pacer.period() * 0.5) turn.reset();
@@ -860,7 +1331,7 @@ int main(int argc, char** argv) try {
         }
         BridgeFrame fresh;
         const bool got = bridge.connected() &&
-                         bridge.acquire(stage->gpu.ctx.Get(), fresh, 4);
+                         bridge.acquire(stage->gpu.ctx.Get(), fresh, panel ? 0 : 4);
         const int64_t taken = got ? qpc() : 0;
         if (got) {
             frame = std::move(fresh);
@@ -870,16 +1341,41 @@ int main(int argc, char** argv) try {
         // The first pictures of a game are often black.
         const bool due = capture && got && !captured &&
                          (total.shown >= 10 || (frames > 0 && total.shown + 1 >= frames));
-        const bool redraw = got || (controls.changed && frame) || (!frame && !black_shown);
+        // Never hold a bridge slot past a successful acquire. If a new original
+        // already arrived, discard the pending repeat and prefer the fresh one.
+        const bool delayed = !got && frame && stage->real_due &&
+                             (controls.changed || qpc() >= stage->real_due);
+        if (delayed) {
+            stage->real_due = 0;
+            ++stage->originals;
+        }
+        const bool refresh_pair = got || delayed || (controls.changed && frame);
+        const bool redraw = panel ? frame.has_value() : refresh_pair || (!frame && !black_shown);
         if (redraw) {
             const ReliefSettings settings = effective(frame);
+            if (panel && !panel_visible) {
+                ShowWindow(window, SW_SHOWNOACTIVATE);
+                panel_visible = true;
+            }
             // Once paced, use interval zero: interval one cost a picture per
             // second at 23.976 Hz. The window still flips between refreshes.
-            check(stage->present(frame ? &*frame : nullptr, settings, turn ? 0 : 1), "Present");
+            double refresh_ms = 0;
+            if (got) {
+                const int rate = own_screen ? own_screen->hz() :
+                    (all_screens.empty() ? 0 : all_screens.front().hz());
+                stage->frame_budget = 1000.0 / (rate>1 ? true_rate(rate) : 60.0);
+                if (stage->generator) refresh_ms = stage->frame_budget;
+            }
+            const HRESULT presented = stage->present(frame ? &*frame : nullptr, settings,
+                                                      turn ? 0 : 1, refresh_pair, refresh_ms, got || delayed);
+            check(presented, "Present");
+            if (panel && presented == DXGI_STATUS_OCCLUDED)
+                MsgWaitForMultipleObjects(0, nullptr, FALSE, 40, QS_ALLINPUT);
             may_present = false;
             controls.changed = false;
             black_shown = !frame;
             if (got) {
+                last_pickup = taken;
                 const double age = double(qpc() - frame->info.qpc) / qpc_per_ms();
                 const int skipped =
                     last_id && frame->info.frame_id > last_id
@@ -887,13 +1383,61 @@ int main(int argc, char** argv) try {
                         : 0;
                 last_id = frame->info.frame_id;
                 total.add(age, skipped);
+            }
+            if (session && (got || delayed) && !stage->real_due &&
+                stable_depth.observe(last_id, double(last_pickup) / qpc_per_ms(),
+                    presented == S_OK && !frame->info.flat && frame->depth && settings.relief > 0)) {
+                std::printf("SYPLAY DEPTH STABLE %lu\n", bridge.producer_pid());
+                std::fflush(stdout);
+                journal("Stable 3D: sustained depth on original frames");
+            }
+            // Associate measured latency with the original's own presentation,
+            // even when we spent an intervening refresh on its midpoint.
+            if ((got || delayed) && !stage->real_due && turn) {
                 UINT count = 0;
-                if (turn && SUCCEEDED(stage->chain->GetLastPresentCount(&count)))
+                if (SUCCEEDED(stage->chain->GetLastPresentCount(&count)))
                     pacer.submitted(count, *turn, double(frame->info.qpc) / qpc_per_ms(),
-                                    double(taken) / qpc_per_ms(),
+                                    double(last_pickup) / qpc_per_ms(),
                                     !frame->info.flat && settings.relief > 0);
             }
             turn.reset();
+        }
+        if (calibration) {
+            try {
+                auto result = calibration->tick(got ? &*frame : nullptr, double(now) / qpc_per_ms());
+                report_progress(calibration->progress());
+                if (result) {
+                    if (result->usable()) {
+                        apply_calibration(result->learned);
+                        if (stage->autocorrect) stage->autocorrect->reset();
+                    }
+                    journal("AutoCalibrate: %d scenes, %d clean, %d HUD curve checks, "
+                            "%d depth votes, %d blend votes, %s",result->scenes,result->clean,
+                            result->checked,result->flip_y.yes+result->flip_y.no,
+                            result->linear.yes+result->linear.no,
+                            result->usable() ? "saved and applied" : "no change");
+                    calibration.reset();
+                }
+            } catch (const std::exception& e) {
+                journal("AutoCalibrate stopped: %s", e.what());
+                auto stopped = calibration->progress();
+                stopped.phase = CalibrationPhase::Error;
+                report_progress(stopped);
+                calibration.reset();
+            }
+        }
+        // A loaded profile needs no further full-frame copies. Only save
+        // missing decisions once per session, on a worker after Present.
+        try {
+            if (reviewed.valid() && reviewed.wait_for(std::chrono::seconds(0))==std::future_status::ready)
+                journal("Layer analysis: local profile %s",reviewed.get()?"completed":"unchanged");
+            if (review && stage->layer_sample && review->observe(*stage->layer_sample)) {
+                reviewed=std::async(std::launch::async,&LayerReview::save_missing,std::move(*review));
+                review.reset();
+            }
+        } catch (const std::exception& e) {
+            journal("Layer analysis: local profile unchanged (%s)",e.what());
+            review.reset();
         }
         // A read-back can stall the CPU. Submit the eyes FIRST. The bridge
         // keeps this picture ours until the next successful acquire.
@@ -912,8 +1456,33 @@ int main(int argc, char** argv) try {
                 bridge.ask_diary();
                 asked_at = now;
                 account = capture_name(game_name);
+                layer_note.clear();
                 account.replace_filename(account.stem().string() + "_flat.txt");
             }
+        }
+        std::string correction_note;
+        if (controls.incident) {
+            controls.incident = false;
+            if (stage->autocorrect && frame) {
+                correction_note = "\nAutoCorrect: " + stage->autocorrect->mark(double(now)/qpc_per_ms());
+                std::istringstream lines(correction_note.substr(1));
+                for (std::string line; std::getline(lines,line);) journal("%s",line.c_str());
+            }
+            if (frame && !frame->info.flat) {
+                const auto sample = hud_sample();
+                if (!sample.empty()) correction_note += "\n" + sample;
+            }
+        }
+        if (controls.capture && frame && frame->info.flat && !capture) {
+            // A flat bridge slot can still contain depth bytes from an older
+            // picture. Never write these next to today's colour as a pair.
+            controls.capture=false;
+            bridge.ask_diary();
+            asked_at=now;
+            account=capture_name(game_name);
+            layer_note="No depth supplied for the requested frame." + correction_note;
+            account.replace_filename(account.stem().string()+"_flat.txt");
+            std::ofstream(account,std::ios::binary)<<layer_note<<'\n';
         }
         if (controls.capture || due) {
             controls.capture = false;
@@ -928,6 +1497,14 @@ int main(int argc, char** argv) try {
                                   {frame->info.reversed_depth, frame->info.own_from,
                                    frame->info.own_to},
                                   frame->info.color_space, data, err)) {
+                    // Report this precise original, even between two live probes.
+                    const auto applied=stage->applied_layers;
+                    layer_note=analyse_layers(data).report()+
+                        ". Applied: depth "+(applied.flip_y?"flip Y":"upright")+
+                        ", HUD "+(controls.hud_in_relief?"in scene":applied.linear?"linear":
+                                   frame->clean?"encoded":frame->layer?"separate":"visual");
+                    journal("%s (%s)",layer_note.c_str(),path.filename().string().c_str());
+                    layer_note += correction_note;
                     const auto save = [path, data = std::move(data)] {
                         std::string why;
                         if (save_frame(path, data, why))
@@ -937,18 +1514,53 @@ int main(int argc, char** argv) try {
                     };
                     saving = std::async(std::launch::async, save);
                     if (capture) saving.wait();         // someone waits for that very file
-                    bridge.ask_diary();
-                    asked_at = now;
+                    if (capture) captured = true;       // a manual mark can precede the automatic shot
                     account = std::filesystem::path(path).replace_extension(".txt");
+                    // Some producers have no pass diary, or close before answering.
+                    // Keep the measurements beside the capture in that case too.
+                    if (account!=path && (!capture || account==owned_report || !std::filesystem::exists(account))) {
+                        std::ofstream report(account, std::ios::binary);
+                        report << layer_note << '\n';
+                        report.close();
+                        if (capture && report) owned_report = account;
+                        bridge.ask_diary();
+                        asked_at = now;
+                    } else account.clear();
                 } else
                     std::printf("capture: %s\n", err.c_str());
             }
         }
+        if (got && !hidden_test && !capture && !record_every) {
+            if (!survey_since || survey_flat!=frame->info.flat) {
+                survey_since=now;
+                survey_flat=frame->info.flat;
+                survey_reported=false;
+            }
+            if (!survey_pending && !survey_reported && account.empty() && now>=survey_next &&
+                now-survey_since>=int64_t((survey_flat?5000:2000)*qpc_per_ms())) {
+                bridge.ask_diary();
+                asked_at=now;
+                survey_pending=survey_reported=true;
+                survey_next=now+int64_t(8000*qpc_per_ms());
+            }
+        }
         // How the game makes its pictures comes a little after the capture.
-        if (std::string text; !account.empty() && bridge.read_diary(text)) {
-            std::ofstream(account, std::ios::binary) << text;
+        if (std::string text; (!account.empty() || survey_pending) && bridge.read_diary(text)) {
+            for (const char* label : {"depth survey: ","stereo continuity: "}) {
+                const auto start=text.find(label);
+                if (start==std::string::npos) continue;
+                const auto end=text.find_first_of("\r\n",start);
+                journal("%s",text.substr(start,end-start).c_str());
+            }
+            if (!account.empty()) {
+                std::ofstream diary(account, std::ios::binary);
+                diary << text;
+                if (!layer_note.empty()) diary << '\n' << layer_note << '\n';
+            }
+            survey_pending=false;
             account.clear();
         } else if (now - asked_at > int64_t(5000 * qpc_per_ms())) {
+            survey_pending=false;
             account.clear();                    // this game does not answer
         }
         if (!redraw)
@@ -956,9 +1568,11 @@ int main(int argc, char** argv) try {
     }
     timeEndPeriod(1);
     if (saving.valid()) saving.wait();
+    calibration.reset();
     if (bridge.connected()) tell_session();
     if (total.shown) journal("the engine leaves");
     if (dump && frame) stage->dump(*frame, effective(frame), dump);
+    stage->finish_corrections();
     if (total.shown)
         std::printf("engine: shown %d, missed %d, age at present %.1f ms "
                     "(worst %.1f), GPU %.2f ms per picture\n",
@@ -966,6 +1580,8 @@ int main(int argc, char** argv) try {
                     total.age_worst, stage->timer.mean_ms());
     frame.reset();
     bridge.disconnect();
+    hide_panel();
+    stage.reset(); // the weaver must restore its window procedure before DestroyWindow
     DestroyWindow(window);
     at_end_of_session = nullptr;
     if (borrowed && !borrowed->restore()) session_result = 9;
@@ -974,6 +1590,10 @@ int main(int argc, char** argv) try {
     SetEvent(gone);
     if (session && !session_result && !game_name.empty() && total.shown == 0) return 8;
     return frames > 0 && total.shown < frames ? 1 : session_result;
+} catch (const LeiaError& e) {
+    std::fprintf(stderr, "LeiaSR: %s\n", e.what());
+    journal("LeiaSR: %s", e.what());
+    return 10;
 } catch (const std::exception& e) {
     std::fprintf(stderr, "%s\n", e.what());
     return 1;
