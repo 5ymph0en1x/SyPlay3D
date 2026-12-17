@@ -4,7 +4,7 @@ Reports from different projectors, TVs and GPUs are especially useful for this b
 
 ## Before opening an issue
 
-1. Note the launcher version, Windows version, GPU, driver, Steam AppID, game build and ReShade mode.
+1. Note the launcher version, Windows version, GPU, driver, Steam AppID or non-Steam EXE name, game build and ReShade mode.
 2. Run **Test 3D · 10 s** without the game. If you have red/cyan glasses, compare the desktop window with the external display.
 3. For an in-game issue, identify a short route or scene that reproduces it. Use **Ctrl + Alt + 0** to compare with the flat image. For yellow objective markers, also try **Ctrl + Alt + M**. For HUD or depth issues, try a short pan and press **Ctrl + Alt + C** while the problem is visible. Include the relevant lines from the text report, such as `Embedded HUD`, `AutoCorrect decisions` or `depth survey`. The companion `.sj3d` file contains the game image and must stay local.
 4. Record what you expected, what happened and whether the display returned to its original resolution and refresh rate.

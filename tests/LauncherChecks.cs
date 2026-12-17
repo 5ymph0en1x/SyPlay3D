@@ -105,6 +105,118 @@ namespace SyPlay {
                 f.Write(0x4550); f.Write((ushort)0x8664);
             }
         }
+        static void GameFgChecks(string scratch) {
+            var dir=Directory.CreateDirectory(Path.Combine(scratch,@"Sample\Saved\Config\Windows")).FullName;
+            var file=Path.Combine(dir,"GameUserSettings.ini");
+            const string name="Sample-Win64-Shipping.exe";
+            const string start="[/Script/Project.InfernoUserSettings]\n";
+            Expect(!GameFrameGen.Configured(name,scratch),"missing FG preferences");
+            foreach(string vendor in new[]{"DLSS","FSR","XeSS"}) {
+                var data=start+"b"+vendor+"FrameGeneration = True\n[Other]\nbDLSSFrameGeneration=False\n";
+                File.WriteAllText(file,data);
+                Expect(GameFrameGen.Configured(name,scratch) && File.ReadAllText(file)==data,
+                    "detect configured "+vendor+" without writing");
+            }
+            Expect(!GameFrameGen.Configured("Sample.exe",scratch) &&
+                   !GameFrameGen.Configured("Another-Win64-Shipping.exe",scratch),"scope preferences to the game");
+            File.WriteAllText(file,start+"bDLSSFrameGeneration=True\nbDLSSFrameGeneration=False\n"+
+                ";bFSRFrameGeneration=True\nbXeSSFrameGeneration=0\n[Other]\nbFSRFrameGeneration=True\n");
+            Expect(!GameFrameGen.Configured(name,scratch),"disabled, overridden and commented settings ignored");
+            Expect(GameFrameGen.Phase("SYPLAY GAME_FG LIKELY")=="game-fg-likely" &&
+                   GameFrameGen.Phase("SYPLAY GAME_FG DEPTH_LOSS")=="game-fg-loss" &&
+                   GameFrameGen.Phase("SYPLAY GAME_FG CLEAR")=="game-fg-clear" &&
+                   GameFrameGen.Phase("SYPLAY FRAMEGEN UNAVAILABLE")==null &&
+                   GameFrameGen.Phase("SYPLAY GAME_FG UNKNOWN")==null,"in-game and SyPlay interpolation stay separate");
+        }
+
+        static void FolderChecks(string scratch, bool preview) {
+            var root=Path.Combine(scratch,"Mes jeux été");
+            var first=Path.Combine(root,@"Alpha\bin\x64\Game.exe");
+            var second=Path.Combine(root,@"Studio\Beta\Game.exe");
+            var protectedExe=Path.Combine(root,@"Online\Runner.exe");
+            var demo=Path.Combine(root,@"Demo\Runner\Binaries\Win64\Runner-Win64-Shipping.exe");
+            Fake(first);
+            Fake(second);
+            Fake(protectedExe);
+            Fake(Path.Combine(root,@"Online\EasyAntiCheat\Setup.exe"));
+            Fake(Path.Combine(root,@"Tools\unins001.exe"));
+            Fake(Path.Combine(root,@"Tools\GameLauncher.exe"));
+            Fake(Path.Combine(root,@"Tools\CrashReport.exe"));
+            Fake(Path.Combine(root,@"Tools\textures\Game.exe"));
+            Fake(Path.Combine(root,@"Demo\BootstrapGame.exe"));
+            Fake(Path.Combine(root,@"Demo\Demo.exe"));
+            Fake(demo);
+            var mixed=Path.Combine(scratch,"Mixed");
+            Fake(Path.Combine(mixed,"Sample.exe"));
+            Fake(Path.Combine(mixed,@"Separate\Other.exe"));
+            var pair=new Games();
+            pair.AddGames(mixed);
+            Expect(pair.List().Count==2 && pair.List().All(g=>g.Choices.Count==1 && Games.StillEligible(g)),
+                "loose EXE at the collection root does not swallow an installed game");
+            var settings=Path.Combine(scratch,"folder.json");
+            File.WriteAllText(settings,"{\"Language\":\"fr\",\"Folders\":[],\"Profiles\":{},\"Selected\":\"480490\"}");
+            var lib=LibrarySettings.Load(settings,new Preferences());
+            Expect(lib.Selected=="480490" && lib.GameFolders.Count==0,"old Steam-only settings preserved");
+            Expect(lib.RememberFolder(root) && lib.RememberFolder(root.ToUpperInvariant()+"\\") &&
+                   lib.GameFolders.Single()==root && lib.Folders.Count==0,"only remember a game folder once");
+            Expect(!lib.RememberFolder(Path.GetPathRoot(root)) && !lib.RememberFolder(first) &&
+                   !lib.RememberFolder(Path.Combine(root,"missing")),"skip drives, files and missing folders");
+            Expect(lib.RememberFolder(scratch) && lib.Folders.Single()==scratch && lib.GameFolders.Count==1,
+                "Steam registration stays separate");
+            var catalog=new Games();
+            catalog.AddGames(root);
+            catalog.AddGames(Path.Combine(root,"Alpha"));
+            catalog.AddGames(Path.GetDirectoryName(first));
+            catalog.AddGames(scratch);
+            var items=catalog.List();
+            Expect(items.Count==4 && items.All(g=>g.Standalone && g.SteamId==null),"folder discovery and overlap");
+            var alpha=items.Single(g=>g.Exe==first);
+            var beta=items.Single(g=>g.Exe==second);
+            Expect(alpha.Title=="Alpha" && beta.Title=="Beta" && items.Single(g=>g.Exe==demo).Choices.Count==2,
+                "one renderer per install, including shipping EXE");
+            Expect(alpha.Key!=beta.Key && alpha.ProfileName!=beta.ProfileName && alpha.ShortcutId==alpha.ProfileName &&
+                alpha.Key==Games.LocalKey(alpha.Root.ToUpperInvariant()) && alpha.ProfileName.Length==38,
+                "keys isolate two games called Game.exe");
+            Refuses(()=>Session.GameStart(items.Single(g=>g.Exe==protectedExe)),"protected folder game");
+            var info=Session.GameStart(alpha);
+            Expect(info.FileName==first && !info.UseShellExecute && info.WorkingDirectory==Path.GetDirectoryName(first)
+                && String.IsNullOrEmpty(info.Arguments),"direct launch with no shell or command");
+            var prefs=lib.For(alpha,new Preferences());
+            prefs.Strength=26;
+            lib.For(beta,prefs).Strength=11;
+            lib.Save(settings);
+            lib=LibrarySettings.Load(settings,new Preferences());
+            Expect(lib.Selected==beta.Key && lib.Profiles[alpha.Key].Strength==26 && lib.Profiles[beta.Key].Strength==11 &&
+                lib.GameFolders.Single()==root,"independent folder settings survive a restart");
+            var learned=Directory.CreateDirectory(Path.Combine(scratch,"Learned")).FullName;
+            File.WriteAllText(Path.Combine(learned,alpha.ProfileName+".ini"),
+                "# SyPlay AutoCalibrate v1\n# Frames 16, scenes 16\nconvergence = 0.1035839\nconvergence_follows = 1\n");
+            var launcher=new Launcher(lib,items,true,learnedFolder:learned);
+            Expect((Game)((ComboBox)launcher.View.FindName("Games")).SelectedItem==beta && alpha.Local && !beta.Local &&
+                !alpha.Official && alpha.Origin.Contains("Hors Steam"),"correct selection, source and calibration");
+            Expect(((Button)launcher.View.FindName("Browse")).Content.ToString().Contains("Ajouter un dossier"),
+                "folder picker available in French");
+            if(preview) Render(launcher,Path.Combine(AppFiles.Bin,"launcher-folders.png"));
+            var forget=launcher.ManagementMenu().Items.OfType<MenuItem>().Single(m=>m.Header.ToString().EndsWith(root));
+            forget.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            Expect(lib.GameFolders.Count==0 && lib.Folders.Single()==scratch && File.Exists(first) &&
+                   File.Exists(second) && lib.Profiles.ContainsKey(alpha.Key),"forget keeps files and preferences");
+            if(File.Exists(AppFiles.ReShade)) {
+                Addon.Install(alpha,Check.MissingReShade);
+                var dir=Path.GetDirectoryName(first);
+                Expect(Addon.Inspect(first)==Check.Installed,"prepare a folder game");
+                Addon.Remove(alpha,Addon.Owned(dir));
+                Expect(Addon.Inspect(first)==Check.MissingReShade && File.Exists(first),"remove only owned files");
+            }
+            Fake(Path.Combine(root,@"Alpha\EasyAntiCheat\Setup.exe"));
+            Refuses(()=>Session.GameStart(alpha),"new protection after scan");
+            File.Delete(second);
+            Refuses(()=>Session.GameStart(beta),"missing folder game");
+            var cancelled=new Games(new System.Threading.CancellationToken(true));
+            bool stopped=false;
+            try { cancelled.AddGames(root); } catch(OperationCanceledException) { stopped=true; }
+            Expect(stopped,"cancellable folder scan");
+        }
         static void StartupChecks() {
             const string connected="2026-12-13 22:29:02  re9.exe connected, signal fp1080 on a screen of its own\n";
             const string sample=" | capture: sent 344, busy 0, settling 0, failed 0, flat 344, interface apart 0\n";
@@ -347,7 +459,20 @@ namespace SyPlay {
 
             foreach(string env in new[]{"SYPLAY_TEST_PRE_REPORT","SYPLAY_TEST_PRE_CROSS",
                                         "SYPLAY_TEST_PRE_ALIAS","SYPLAY_TEST_PRE_STAMP","SYPLAY_TEST_PRE_STAR",
-                                        "SYPLAY_TEST_PRE_INDIRECT","SYPLAY_TEST_PRE_RENAME"}) {
+                                        "SYPLAY_TEST_PRE_INDIRECT","SYPLAY_TEST_PRE_RENAME","SYPLAY_TEST_020",
+                                        "SYPLAY_TEST_PREVIEW2","SYPLAY_TEST_LOCAL_PREVIEW2",
+                                        "SYPLAY_TEST_PREVIEW3","SYPLAY_TEST_LOCAL_PREVIEW3",
+                                        "SYPLAY_TEST_PREVIEW4","SYPLAY_TEST_LOCAL_PREVIEW4",
+                                        "SYPLAY_TEST_PREVIEW6","SYPLAY_TEST_LOCAL_PREVIEW6",
+                                        "SYPLAY_TEST_PREVIEW7","SYPLAY_TEST_LOCAL_PREVIEW7",
+                                        "SYPLAY_TEST_PREVIEW8","SYPLAY_TEST_LOCAL_PREVIEW8",
+                                        "SYPLAY_TEST_PREVIEW9","SYPLAY_TEST_LOCAL_PREVIEW9",
+                                        "SYPLAY_TEST_PREVIEW41","SYPLAY_TEST_PREVIEW40","SYPLAY_TEST_PREVIEW38","SYPLAY_TEST_PREVIEW37","SYPLAY_TEST_PREVIEW36","SYPLAY_TEST_PREVIEW35","SYPLAY_TEST_PREVIEW34","SYPLAY_TEST_PREVIEW33","SYPLAY_TEST_PREVIEW32","SYPLAY_TEST_PREVIEW31","SYPLAY_TEST_PREVIEW30","SYPLAY_TEST_PREVIEW29","SYPLAY_TEST_PREVIEW28","SYPLAY_TEST_PREVIEW26","SYPLAY_TEST_PREVIEW24","SYPLAY_TEST_PREVIEW23","SYPLAY_TEST_PREVIEW22","SYPLAY_TEST_PREVIEW21","SYPLAY_TEST_PREVIEW20","SYPLAY_TEST_PREVIEW19","SYPLAY_TEST_PREVIEW18","SYPLAY_TEST_PREVIEW17","SYPLAY_TEST_PREVIEW16","SYPLAY_TEST_PREVIEW15",
+                                        "SYPLAY_TEST_PREVIEW14","SYPLAY_TEST_LOCAL_PREVIEW14",
+                                        "SYPLAY_TEST_PREVIEW13","SYPLAY_TEST_LOCAL_PREVIEW13",
+                                        "SYPLAY_TEST_PREVIEW12","SYPLAY_TEST_LOCAL_PREVIEW12",
+                                        "SYPLAY_TEST_PREVIEW11","SYPLAY_TEST_LOCAL_PREVIEW11",
+                                        "SYPLAY_TEST_PREVIEW10","SYPLAY_TEST_LOCAL_PREVIEW10"}) {
                 string preReport=Environment.GetEnvironmentVariable(env);
                 if(String.IsNullOrEmpty(preReport)) continue;
                 string expectedHash=env=="SYPLAY_TEST_PRE_REPORT"?Addon.BeforeQueueReport:
@@ -355,7 +480,56 @@ namespace SyPlay {
                     env=="SYPLAY_TEST_PRE_ALIAS"?Addon.BeforeQueueAlias:
                     env=="SYPLAY_TEST_PRE_STAMP"?Addon.BeforeQueueStamp:
                     env=="SYPLAY_TEST_PRE_STAR"?Addon.BeforeContinuity:
-                    env=="SYPLAY_TEST_PRE_INDIRECT"?Addon.BeforeIndirect:Addon.BeforeRename;
+                    env=="SYPLAY_TEST_PRE_INDIRECT"?Addon.BeforeIndirect:
+                    env=="SYPLAY_TEST_PREVIEW41"?Addon.Preview41:
+                    env=="SYPLAY_TEST_PREVIEW40"?Addon.Preview40:
+                    env=="SYPLAY_TEST_PREVIEW38"?Addon.Preview38:
+                    env=="SYPLAY_TEST_PREVIEW37"?Addon.Preview37:
+                    env=="SYPLAY_TEST_PREVIEW36"?Addon.Preview36:
+                    env=="SYPLAY_TEST_PREVIEW35"?Addon.Preview35:
+                    env=="SYPLAY_TEST_PREVIEW34"?Addon.Preview34:
+                    env=="SYPLAY_TEST_PREVIEW33"?Addon.Preview33:
+                    env=="SYPLAY_TEST_PREVIEW32"?Addon.Preview32:
+                    env=="SYPLAY_TEST_PREVIEW31"?Addon.Preview31:
+                    env=="SYPLAY_TEST_PREVIEW30"?Addon.Preview30:
+                    env=="SYPLAY_TEST_PREVIEW29"?Addon.Preview29:
+                    env=="SYPLAY_TEST_PREVIEW28"?Addon.Preview28:
+                    env=="SYPLAY_TEST_PREVIEW26"?Addon.Preview26:
+                    env=="SYPLAY_TEST_PREVIEW24"?Addon.Preview24:
+                    env=="SYPLAY_TEST_PREVIEW23"?Addon.Preview23:
+                    env=="SYPLAY_TEST_PREVIEW22"?Addon.Preview22:
+                    env=="SYPLAY_TEST_PREVIEW21"?Addon.Preview21:
+                    env=="SYPLAY_TEST_PREVIEW20"?Addon.Preview20:
+                    env=="SYPLAY_TEST_PREVIEW19"?Addon.Preview19:
+                    env=="SYPLAY_TEST_PREVIEW18"?Addon.Preview18:
+                    env=="SYPLAY_TEST_PREVIEW17"?Addon.Preview17:
+                    env=="SYPLAY_TEST_PREVIEW16"?Addon.Preview16:
+                    env=="SYPLAY_TEST_PREVIEW15"?Addon.Preview15:
+                    env=="SYPLAY_TEST_PREVIEW14"?Addon.Preview14:
+                    env=="SYPLAY_TEST_LOCAL_PREVIEW14"?Addon.LocalPreview14:
+                    env=="SYPLAY_TEST_PREVIEW13"?Addon.Preview13:
+                    env=="SYPLAY_TEST_PREVIEW12"?Addon.Preview12:
+                    env=="SYPLAY_TEST_PREVIEW11"?Addon.Preview11:
+                    env=="SYPLAY_TEST_LOCAL_PREVIEW13"?Addon.LocalPreview13:
+                    env=="SYPLAY_TEST_LOCAL_PREVIEW12"?Addon.LocalPreview12:
+                    env=="SYPLAY_TEST_LOCAL_PREVIEW11"?Addon.LocalPreview11:
+                    env=="SYPLAY_TEST_PREVIEW10"?Addon.Preview10:
+                    env=="SYPLAY_TEST_LOCAL_PREVIEW10"?Addon.LocalPreview10:
+                    env=="SYPLAY_TEST_PREVIEW9"?Addon.Preview9:
+                    env=="SYPLAY_TEST_LOCAL_PREVIEW9"?Addon.LocalPreview9:
+                    env=="SYPLAY_TEST_PREVIEW8"?Addon.Preview8:
+                    env=="SYPLAY_TEST_LOCAL_PREVIEW8"?Addon.LocalPreview8:
+                    env=="SYPLAY_TEST_PREVIEW7"?Addon.Preview7:
+                    env=="SYPLAY_TEST_LOCAL_PREVIEW7"?Addon.LocalPreview7:
+                    env=="SYPLAY_TEST_PREVIEW6"?Addon.Preview6:
+                    env=="SYPLAY_TEST_LOCAL_PREVIEW6"?Addon.LocalPreview6:
+                    env=="SYPLAY_TEST_PREVIEW4"?Addon.Preview4:
+                    env=="SYPLAY_TEST_LOCAL_PREVIEW4"?Addon.LocalPreview4:
+                    env=="SYPLAY_TEST_PREVIEW3"?Addon.Preview3:
+                    env=="SYPLAY_TEST_LOCAL_PREVIEW3"?Addon.LocalPreview3:
+                    env=="SYPLAY_TEST_PREVIEW2"?Addon.Preview2:
+                    env=="SYPLAY_TEST_LOCAL_PREVIEW2"?Addon.LocalPreview2:
+                    env=="SYPLAY_TEST_020"?Addon.Release020:Addon.BeforeRename;
                 Expect(Addon.Hash(preReport)==expectedHash,"authenticated earlier modes fixture");
                 foreach(CaptureMode mode in Enum.GetValues(typeof(CaptureMode))) {
                     Addon.Install(game,Check.MissingReShade,mode);
@@ -698,6 +872,51 @@ namespace SyPlay {
                 if(preview && state==Check.MissingReShade) Render(launcher,Path.Combine(AppFiles.Bin,"launcher-review.png"));
             }
         }
+        static void PackingChecks(string scratch) {
+            var key=new string('A',64);
+            var file=Path.Combine(scratch,"FramePacking.json");
+            var prefs=new Preferences{Target="12",Format="fp1080:24"};
+            var policy=new PackingPolicy{Edid=key,PreviousIds=new[]{"12"},Restore1080p24=true,Restore720p50=true};
+            Preferences.Write(file,policy);
+            policy=PackingPolicy.Load(file);
+            string flat="2 34 0 1920 1080 24 0 0 1 1 0 0 1 "+key;
+            string full="2 34 0 1920 1080 24 1 1 1 1 0 0 1 "+key;
+            var outputs=Output.Parse(flat,false,policy);
+            Expect(PackingPolicy.Resolve(outputs,prefs,null)==null,"never infer alias from resolution");
+            Expect(PackingPolicy.Resolve(outputs,prefs,policy).Id=="34","projector re-enumerated");
+            Expect(outputs[0].Selection(prefs.Format)==-1 && prefs.Format=="fp1080:24","keep saved packing while unavailable");
+            Expect(policy.Request(outputs)=="--restore-packing both --monitor 34 --edid "+key,"recover both on one approved output");
+            Expect(policy.Request(Output.Parse(flat.Replace("24 0 0","24 1 0"),true)).Contains("packing 50 "),"only 50 missing");
+            Expect(policy.Request(Output.Parse(flat.Replace("24 0 0","24 0 1"),true)).Contains("packing 24 "),"only 24 missing");
+            Expect(policy.Request(Output.Parse(full,false))==null,"no driver work if present");
+            Expect(policy.Request(Output.Parse("2 34 0 1920 1080 24 0 0 0 0 0 0 0 "+key,false,policy,true))!=null,
+                   "recover even without selectable outputs");
+            Expect(policy.Request(Output.Parse(flat.Replace("0 0 1 "+key,"1 0 1 "+key),false))==null,"skip Leia");
+            Expect(policy.Request(Output.Parse(flat.Replace("34 0","34 1"),false))==null,"skip primary");
+            Expect(policy.Request(Output.Parse(flat.Replace(key,"-"),false))==null,"skip unreadable EDID");
+            Expect(policy.Request(Output.Parse(flat.Replace(key,new string('B',64)),false))==null,"skip unknown EDID");
+            Expect(policy.Request(Output.Parse(flat.Replace(key,key+" --hz 60"),false))==null,"malformed inventory");
+            var ambiguous=Output.Parse(flat+"\n1 67 1 1920 1080 24 0 0 0 0 0 0 0 "+key,false);
+            Expect(policy.Request(ambiguous)==null && PackingPolicy.Resolve(ambiguous,prefs,policy)==null,"duplicate including primary");
+            var fast=Output.Parse(full.Replace("0 0 1 "+key,"0 1 1 "+key),true,policy);
+            Expect(fast[0].Formats.Contains("fp720:50") && policy.Request(fast)==null,"retain approved 50 if 60 exists");
+            prefs.TargetEdid=key;
+            prefs.Target="34";
+            prefs.Format="sbs1080:24";
+            prefs.Save(Path.Combine(scratch,"stored-output.json"));
+            prefs=Preferences.Load(Path.Combine(scratch,"stored-output.json"));
+            Expect(PackingPolicy.Resolve(Output.Parse(full.Replace("34 0","56 0"),true),prefs,null).Id=="56"
+                   && prefs.Format=="sbs1080:24","EDID survives changes of port without changing format");
+            Expect(PackingPolicy.Resolve(Output.Parse(full.Replace(key,new string('B',64)),true),prefs,policy)==null,
+                   "old connector reused for another display");
+            Expect(outputs[0].Arguments(prefs,true,100).Contains("--display-edid "+key),"recheck fingerprint on launch");
+            Expect(policy.Verified(Output.Parse(full,false)) && !policy.Verified(outputs) &&
+                   !policy.Verified(Output.Parse("",false)),"verify both modes on the same display after repair");
+            policy.Restore1080p24=policy.Restore720p50=false;
+            Expect(policy.Request(outputs)==null,"recognition alone does not grant driver access");
+            File.WriteAllText(file,"{broken");
+            Expect(PackingPolicy.Load(file)==null,"invalid approval");
+        }
         [STAThread]
         public static int Main(string[] args) {
             RenderOptions.ProcessRenderMode=System.Windows.Interop.RenderMode.SoftwareOnly;
@@ -716,6 +935,7 @@ namespace SyPlay {
                 Expect(read.AutoCalibrate && !new Preferences().AutoCalibrate,"calibration opt-in saved");
                 File.WriteAllText(path,"{bad");
                 Expect(Preferences.Load(path).Strength==15,"corrupt file fallback");
+                PackingChecks(scratch);
                 var screens=Output.Parse("1 119 1 2560 1440 360 1 1 1 1\n2 123 0 1920 1080 24 1 1 1 1",true);
                 Expect(screens.Count==2 && screens.First().Id=="123","primary excluded");
                 Expect(screens[0].Formats.Count==6 && screens[1].Formats.Single()=="anaglyph","formats");
@@ -754,6 +974,38 @@ namespace SyPlay {
                 prefs.Target="123"; prefs.Format="fp1080:24"; prefs.Markers=false;
                 string cli=screens.First().Arguments(prefs,false,12345);
                 Expect(!cli.Contains("--framegen"),"frame generation off by default");
+                string savedRegional=Environment.GetEnvironmentVariable("SYPLAY_REGIONAL_SESSION");
+                try {
+                    Environment.SetEnvironmentVariable("SYPLAY_REGIONAL_SESSION",null);
+                    Expect(!screens.First().Arguments(prefs,false,12345).Contains("--regional-depth"),"regional off by default");
+                    Environment.SetEnvironmentVariable("SYPLAY_REGIONAL_SESSION",Path.GetFileName(prefs.Game)+".bak");
+                    Expect(!screens.First().Arguments(prefs,false,12345).Contains("--regional-depth"),"exact executable only");
+                    Environment.SetEnvironmentVariable("SYPLAY_REGIONAL_SESSION",Path.GetFileName(prefs.Game).ToUpperInvariant());
+                    Expect(screens.First().Arguments(prefs,false,12345).Contains(" --regional-depth "),"regional enabled");
+                    Expect(!screens.First().Arguments(prefs,true,12345).Contains("--regional-depth"),"demo unaffected");
+                    prefs.FrameGeneration=true;
+                    Expect(!screens.First().Arguments(prefs,false,12345).Contains("--regional-depth"),"originals only");
+                } finally {
+                    prefs.FrameGeneration=false;
+                    Environment.SetEnvironmentVariable("SYPLAY_REGIONAL_SESSION",savedRegional);
+                }
+                string savedBubbles=Environment.GetEnvironmentVariable("SYPLAY_BUBBLE_SESSION");
+                try {
+                    Environment.SetEnvironmentVariable("SYPLAY_BUBBLE_SESSION",null);
+                    Expect(!screens.First().Arguments(prefs,false,12345).Contains("--relief-bubbles"),"bubbles off by default");
+                    Environment.SetEnvironmentVariable("SYPLAY_BUBBLE_SESSION","Cyberpunk2077.exe.bak");
+                    Expect(!screens.First().Arguments(prefs,false,12345).Contains("--relief-bubbles"),"bubbles require exact name");
+                    Environment.SetEnvironmentVariable("SYPLAY_BUBBLE_SESSION","CYBERPUNK2077.exe");
+                    Expect(screens.First().Arguments(prefs,false,12345).Contains(" --relief-bubbles "),"bubbles for matching game");
+                    prefs.FrameGeneration=true;
+                    Expect(!screens.First().Arguments(prefs,false,12345).Contains("--relief-bubbles"),"no bubbles on generated frames");
+                    prefs.FrameGeneration=false;
+                    Environment.SetEnvironmentVariable("SYPLAY_BUBBLE_SESSION","sj3d_source.exe");
+                    Expect(!screens.First().Arguments(prefs,true,12345).Contains("--relief-bubbles"),"demo unaffected");
+                } finally {
+                    prefs.FrameGeneration=false;
+                    Environment.SetEnvironmentVariable("SYPLAY_BUBBLE_SESSION",savedBubbles);
+                }
                 prefs.FrameGeneration=true;
                 Expect(screens.First().Arguments(prefs,false,12345).Contains("--framegen") &&
                     !screens.First().Arguments(prefs,true,12345).Contains("--framegen"),"interpolate games only");
@@ -823,6 +1075,8 @@ namespace SyPlay {
                 var gamePrefs=new Preferences{Game=main,Target="123",Format="fp1080:24"};
                 Expect(screens[0].Arguments(gamePrefs,false,55).Contains("--session \"New Game-Win64-Shipping.exe\""),"quoted session");
 
+                GameFgChecks(scratch);
+                FolderChecks(scratch,args.Contains("--preview"));
                 StartupChecks();
                 Badges(scratch,item,catalog.List().First());
                 Preparation(catalog.List().First(),extra,scratch,args.Contains("--preview"));
@@ -849,7 +1103,7 @@ namespace SyPlay {
                 var lib=LibrarySettings.Load(Path.Combine(scratch,"library.json"),prefs);
                 lib.Folders.Add(games);
                 var launcher=new Launcher(lib,catalog.List(),true);
-                Expect(launcher.View.Title=="SyPlay3D" && Launcher.Version=="0.2.0" &&
+                Expect(launcher.View.Title=="SyPlay3D" && Launcher.Version=="0.3.0" &&
                        ((TextBlock)launcher.View.FindName("ReleaseVersion")).Text==Launcher.Version,"product and version");
                 var picker=(ComboBox)launcher.View.FindName("Games");
                 var filter=(TextBox)picker.Template.FindName("Filter",picker);
@@ -910,7 +1164,23 @@ namespace SyPlay {
                 launcher.ShowCalibration(CalibrationUpdate.Parse("SYPLAY CALIBRATION HUD 18 11 24 16 60"));
                 Expect(state.Text.Contains("HUD") && bar.Value==11,"HUD progress");
                 launcher.ShowCalibration(CalibrationUpdate.Parse("SYPLAY CALIBRATION NO_DEPTH 3 0 4 16 60"));
-                Expect(state.Text.Contains("Profondeur absente") && bar.Value==3,"depth stalled");
+                Expect(state.Text.Contains("Sans profondeur") && bar.Value==3,"depth stalled");
+                launcher.ShowDepth("MISALIGNED");
+                launcher.ShowCalibration(CalibrationUpdate.Parse("SYPLAY CALIBRATION NO_DEPTH 3 0 4 16 60"));
+                Expect(state.Text.Contains("Recherche de la profondeur") && bar.Value==3,"detail retains progress");
+                launcher.ShowDepth("CHECKING");
+                Expect(state.Text.Contains("Recherche de la profondeur"),"searching while candidates exist");
+                launcher.ShowGameFrameGen("game-fg-loss");
+                Expect(state.Text.Contains("génération d’images") && state.Text.Contains("Recherche de la profondeur") &&
+                    bar.Value==3,"FG advice preserves depth and calibration progress");
+                launcher.ShowGameFrameGen("game-fg-clear");
+                Expect(!state.Text.Contains("génération d’images"),"FG advice clears");
+                launcher.ShowDepth("INVALID");
+                Expect(state.Text.Contains("Recherche de la profondeur"),"ignore unknown depth message");
+                launcher.ShowDepth("INTERMITTENT");
+                Expect(state.Text.Contains("Profil enregistré, relief intermittent"),"intermittent relief");
+                launcher.ShowDepth("READY");
+                Expect(!state.Text.Contains("intermittent"),"clear reason on recovery");
                 launcher.ShowCalibration(CalibrationUpdate.Parse("SYPLAY CALIBRATION SAVED 16 16 20 16 60"));
                 Expect(state.Text.Contains("appliqué") && bar.Visibility==Visibility.Collapsed,"completion");
                 launcher.Busy(false);
@@ -927,6 +1197,12 @@ namespace SyPlay {
                             bool invalid=name.Contains("\\") || name.EndsWith(".dll");
                             Expect(probe.WaitForExit(5000) && probe.ExitCode==(invalid?2:0),"session name "+name);
                         }
+                    }
+                    var key=Games.LocalKey(Path.Combine(scratch,"Game.exe"));
+                    foreach(var id in new[]{key,"local-1234","..\\game",key.Substring(0,37)+"!"}) {
+                        var command="--signal leiasr --screens --session Game.exe --local-profile "+id;
+                        using(var probe=Process.Start(AppFiles.Hidden(AppFiles.Engine,command)))
+                            Expect(probe.WaitForExit(5000) && probe.ExitCode==(id==key?0:2),"local profile identifier "+id);
                     }
                     foreach (string flag in new[]{"--hz 50","--create-mode","--warp"}) {
                         using(var probe=Process.Start(AppFiles.Hidden(AppFiles.Engine,"--signal leiasr "+flag))) {

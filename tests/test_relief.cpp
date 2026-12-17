@@ -594,6 +594,49 @@ bool about(float got, float wanted, float by = 0.1f) {
 
 }  // namespace
 
+TEST(relief_continuity_only_the_plane_survives_a_short_gap) {
+    Gaze actual, reference;
+    const auto wall=[](int,int){return .005f;};
+    const auto near_wall=[](int,int){return .015f;};
+    Gpu& device=gpu();
+    std::vector<uint32_t> rgb(Gaze::kW*Gaze::kH);
+    for (unsigned i=0;i<rgb.size();++i) rgb[i]=0xff000000u|(0xffffffu&(i*4717u));
+    const auto image=make_texture(device.device.Get(),Gaze::kW,Gaze::kH,
+        DXGI_FORMAT_R8G8B8A8_UNORM,D3D11_BIND_SHADER_RESOURCE,rgb.data(),Gaze::kW*4);
+    auto gap=[&](float ms){
+        actual.renderer.render(device.ctx.Get(),image.srv.Get(),nullptr,{true},actual.settings,ms);
+        for (int i=0;i<2;++i) {
+            const auto eye=read_back(device.device.Get(),device.ctx.Get(),actual.renderer.eye(i).tex.Get());
+            CHECK(eye.size()==rgb.size()*4 && !std::memcmp(eye.data(),rgb.data(),eye.size()));
+        }
+        const auto d=grab_floats(actual.renderer.disparity().tex.Get());
+        CHECK(std::all_of(d.begin(),d.end(),[](float v){return v==0;}));
+    };
+    actual.look(wall);
+    reference.look(wall);
+    gap(40);
+    const float expected=reference.look(near_wall,80);
+    CHECK(about(actual.look(near_wall,40),expected,.001f) && expected<.013f);
+    gap(240);
+    gap(240);
+    CHECK(about(actual.look(near_wall,40),.015f));
+    gap(40);
+    CHECK(about(actual.look([](int,int){return .995f;},40,{false}),.005f));
+}
+
+TEST(relief_continuity_small_foreground_and_approaching_world) {
+    Gaze g;
+    g.settings.convergence_q=.07451747f;
+    const float rest=g.look([](int,int){return .005f;});
+    for(int rows : {18,22,23,28,21,0}) {
+        const float q=g.look([=](int x,int y){return x>=192 && y>=180-rows?.125f:.005f;},42);
+        CHECK(about(q,rest,.001f));
+    }
+    for (int i=0;i<30;++i)
+        g.look([](int x,int){return x<300?.125f:.005f;},42);
+    CHECK(about(g.look([](int,int){return .125f;},42),.125f));
+}
+
 TEST(relief_screen_goes_where_one_looks) {
     Gaze g;
     const auto all = [](float q) { return [q](int, int) { return q; }; };
@@ -651,4 +694,141 @@ TEST(relief_screen_moves_without_a_jump) {
     CHECK_MSG(at < from && at > 0.007f, "%g", at);
     for (int i = 0; i < 100; ++i) at = g.look(all(0.004f), 40.0f);
     CHECK_MSG(about(at, 0.004f, 0.15f), "%g", at);
+}
+
+TEST(auto_budget_preserves_extreme_displacements_for_both_eyes) {
+    for (float q:{0.f,0.1f,0.9f}) {
+        const Flat flat(641,18,q);
+        for (float strength:{.006f,.015f,.04f,.06f}) {
+            ReliefSettings s;
+            s.relief=strength;
+            s.convergence_q=.1f;
+            const auto full=run(flat.color.srv.Get(),flat.depth.srv.Get(),true,s);
+            s.economy=true;
+            const auto light=run(flat.color.srv.Get(),flat.depth.srv.Get(),true,s);
+            CHECK(full.disparity==light.disparity);
+            CHECK(full.left.px==light.left.px && full.right.px==light.right.px);
+        }
+    }
+}
+
+// Compare every RGBA byte with the unpruned traversal. Alpha is consumed
+// by hole repair, so an identical RGB image alone is insufficient.
+TEST(relief_visibility_matches_exhaustive_search) {
+    auto* dev = gpu().device.Get();
+    auto* ctx = gpu().ctx.Get();
+    ReliefRenderer reference(dev, shaders(), ReliefRenderer::EyeSearch::Exhaustive);
+    ReliefRenderer pruned(dev, shaders());
+    const auto compare = [&](const Texture& color, const Texture& depth, bool reversed,
+                             const ReliefSettings& s) {
+        reference.render(ctx, color.srv.Get(), depth.srv.Get(), {reversed}, s);
+        pruned.render(ctx, color.srv.Get(), depth.srv.Get(), {reversed}, s);
+        for (int eye : {0, 1})
+            CHECK(grab(reference.eye(eye).tex.Get()).px == grab(pruned.eye(eye).tex.Get()).px);
+    };
+    for (bool reversed : {false, true}) {
+        SceneView v;
+        v.time = 1.5f;
+        v.reversed = reversed;
+        v.jitter_x = 0.25f;
+        v.spread = 1.75f;
+        scene().render(ctx, 641, 181, v);
+        for (bool economy : {false, true}) for (bool layers : {false, true}) {
+            ReliefSettings s;
+            s.economy = economy;
+            s.two_layers = layers;
+            s.relief = economy ? .06f : .015f;
+            compare(scene().color(), scene().depth(), reversed, s);
+        }
+    }
+    // Partial packets, single-column views, thin openings and oblique bars.
+    for (int w : {1, 7, 8, 9, 127, 512, 1027}) {
+        constexpr int h = 13;
+        const Flat flat(w, h, .1f);
+        std::vector<float> z(w * h);
+        for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
+            const int a = (x + 2 * y) % 47;
+            z[y * w + x] = a < 3 || a == 9 || a >= 22 ? .16f : .004f;
+        }
+        auto depth = make_texture(dev, w, h, DXGI_FORMAT_R32_FLOAT, D3D11_BIND_SHADER_RESOURCE,
+                                  z.data(), w * 4);
+        ReliefSettings s;
+        s.hard = s.relief = .06f;
+        compare(flat.color, depth, true, s);
+    }
+}
+
+TEST(auto_budget_preserves_occlusion_geometry) {
+    SceneView v;
+    v.time=1.5f;
+    scene().render(gpu().ctx.Get(),640,360,v);
+    ReliefSettings s;
+    s.relief=.04f;
+    const auto full=run(scene().color().srv.Get(),scene().depth().srv.Get(),v.reversed,s);
+    s.economy=true;
+    const auto light=run(scene().color().srv.Get(),scene().depth().srv.Get(),v.reversed,s);
+    CHECK(full.disparity==light.disparity);
+    CHECK(full.left.px!=full.right.px && light.left.px!=light.right.px);
+}
+
+// Opt in to a real GPU run. A readback is allowed on the bench, never in the
+// live timer. Alternate modes and discard warmup to reduce ordering bias.
+TEST(auto_budget_pass_benchmark) {
+    if (use_warp() || !std::getenv("SJ3D_GPU_BENCH")) {
+        std::puts("    NOT DONE: set SJ3D_GPU_BENCH=1 and run on hardware");
+        return;
+    }
+    auto* dev=gpu().device.Get();
+    auto* ctx=gpu().ctx.Get();
+    ReliefRenderer renderer(dev,shaders());
+    ReliefRenderer::Markers marks;
+    ComPtr<ID3D11Query> disjoint;
+    D3D11_QUERY_DESC q={D3D11_QUERY_TIMESTAMP_DISJOINT,0};
+    check(dev->CreateQuery(&q,&disjoint),"benchmark clock");
+    q.Query=D3D11_QUERY_TIMESTAMP;
+    for (auto& m:marks) check(dev->CreateQuery(&q,&m),"benchmark marker");
+    SceneView v;
+    v.time=1.5f;
+    scene().render(ctx,2560,1440,v);
+    for (float strength:{.015f,.04f}) {
+        std::vector<double> samples[2][6];
+        for (int i=0;i<32;++i) {
+            ReliefSettings s;
+            s.relief=strength;
+            const int mode=i%2;
+            s.economy=mode!=0;
+            ctx->Begin(disjoint.Get());
+            renderer.render(ctx,scene().color().srv.Get(),scene().depth().srv.Get(),
+                            {v.reversed},s,0,&marks);
+            ctx->End(disjoint.Get());
+            ctx->Flush();
+            D3D11_QUERY_DATA_TIMESTAMP_DISJOINT clock{};
+            const auto deadline=GetTickCount64()+3000;
+            HRESULT hr;
+            do {
+                hr=ctx->GetData(disjoint.Get(),&clock,sizeof clock,D3D11_ASYNC_GETDATA_DONOTFLUSH);
+                if (hr==S_FALSE) Sleep(1);
+            } while (hr==S_FALSE && GetTickCount64()<deadline);
+            if (hr!=S_OK) { CHECK(hr==S_OK); return; }
+            if (i<8 || clock.Disjoint || !clock.Frequency) continue;
+            UINT64 t[6]={};
+            for (int j=0;j<6;++j) {
+                hr=ctx->GetData(marks[j].Get(),&t[j],sizeof(UINT64),D3D11_ASYNC_GETDATA_DONOTFLUSH);
+                if (hr!=S_OK) { CHECK(hr==S_OK); return; }
+            }
+            const double tick=1000./double(clock.Frequency);
+            for (int j=0;j<5;++j) samples[mode][j].push_back(double(t[j+1]-t[j])*tick);
+            samples[mode][5].push_back(double(t[5]-t[0])*tick);
+        }
+        for (int mode:{0,1}) {
+            if (samples[mode][5].size()<8) { CHECK(false); return; }
+            std::printf("    1440p %.1f%% %s, median ms (setup, disparity, matte, L, R, total):",
+                        100.*strength,mode?"economy":"full");
+            for (auto& pass:samples[mode]) {
+                std::sort(pass.begin(),pass.end());
+                std::printf(" %.3f",pass[pass.size()/2]);
+            }
+            std::puts("");
+        }
+    }
 }

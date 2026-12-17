@@ -6,7 +6,6 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
-#include <set>
 
 #include "bridge/protocol.h"
 
@@ -18,10 +17,21 @@ namespace sj3d {
 
 void say(reshade::log::level level, const std::string& text) {
     static std::mutex mutex;
-    static std::set<std::string> said;
-    const std::lock_guard lock(mutex);
-    if (said.size() < 200 && said.insert(text).second)
-        reshade::log::message(level, text.c_str());
+    static LogGate gate;
+    {
+        const std::lock_guard lock(mutex);
+        if (!gate.allow(int(level),level==reshade::log::level::error,text,now_ms())) return;
+    }
+    reshade::log::message(level,text.c_str());
+}
+
+int window_rank(reshade::api::swapchain* chain) {
+    const auto window=static_cast<HWND>(chain->get_hwnd());
+    if (!window) return 1; // Composition surfaces have no HWND.
+    if (!IsWindowVisible(window) || IsIconic(window)) return 0;
+    const auto style=GetWindowLongPtrW(window,GWL_EXSTYLE);
+    if (style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) return 1;
+    return GetAncestor(window,GA_ROOT)==GetForegroundWindow() ? 3 : 2;
 }
 
 double now_ms() {
@@ -88,8 +98,10 @@ std::string Ledger::text() {
     return line;
 }
 
-ColorSpace color_space_of(reshade::api::swapchain* chain) {
-    switch (chain->get_color_space()) {
+ColorSpace color_space_of(reshade::api::swapchain* chain,uint32_t* raw) {
+    const auto space=chain->get_color_space();
+    if(raw) *raw=uint32_t(space);
+    switch (space) {
         case reshade::api::color_space::hdr10_pq: return ColorSpace::Pq;
         case reshade::api::color_space::scrgb: return ColorSpace::ScRgb;
         default: return ColorSpace::Sdr;

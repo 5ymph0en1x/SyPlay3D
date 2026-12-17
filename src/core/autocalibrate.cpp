@@ -50,8 +50,32 @@ float plane_of(const FrameData& f) {
             seen.insert(seen.end(), r < 0.16f ? 4 : r < 0.5f ? 2 : 1, q);
         }
     }
+    // Test the whole scene for useful depth, before estimating its plane.
+    // A flat background behind nearer objects still contains geometry
+    // for the orientation and blend measurements.
     if (all.size() < 64 || percentile(all, .95f) - percentile(all, .05f) < .00001f)
         return 0;
+    // Same scene split as CS_Aim. The recorded profile must not bake the
+    // transient foreground into the bounds of the adaptive plane.
+    const auto bin=[](float q) {
+        return std::clamp(int(std::floor((std::log2(std::max(q,1e-6f))+14)*8)),0,111);
+    };
+    std::array<size_t,112> count{}, weight{};
+    for (float q:all) ++count[bin(q)];
+    for (float q:seen) ++weight[bin(q)];
+    size_t pixels=0, focus=0;
+    int last=-1;
+    for (int j=0;j<int(count.size());++j) {
+        if (!count[j]) continue;
+        if (last>0 && j-last>=int(std::ceil(std::log2(6.)*8)) &&
+            4*pixels>=3*all.size() && 4*focus>=3*seen.size()) {
+            const auto detached=[&](float q){return bin(q)>last;};
+            std::erase_if(all,detached);
+            std::erase_if(seen,detached);
+            break;
+        }
+        pixels+=count[j]; focus+=weight[j]; last=j;
+    }
     return std::max(percentile(seen, .75f), percentile(all, .95f) / 1.65f);
 }
 

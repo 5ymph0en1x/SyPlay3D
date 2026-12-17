@@ -15,7 +15,18 @@ Texture2D<float> depth : register(t1);
 #endif
 Texture2D<float4> overlay : register(t2);
 RWStructuredBuffer<uint4> output : register(u0);
-cbuffer Probe : register(b0) { uint width, height, reversed, hasAlpha; }
+cbuffer Probe : register(b0) { uint width, height, reversed, hasAlpha, space; }
+// core/probe_colour.h: 1 = scRGB, 2 = HDR10, white at 203 cd/m2.
+float3 shown(float3 c) {
+    if(space==0) return saturate(c);
+    float3 l=c*80.0/203.0;
+    if(space==2) {
+        float3 p=pow(saturate(c),1/78.84375);
+        l=10000.0/203.0*pow(max(p-.8359375,0)/(18.8515625-18.6875*p),1/.1593017578125);
+    }
+    l=saturate(l);
+    return l<=.0031308 ? 12.92*l : 1.055*pow(l,1/2.4)-.055;
+}
 [numthreads(8,8,1)]
 void main(uint3 id : SV_DispatchThreadID) {
     uint2 grid=uint2(width,height), size,z;
@@ -38,7 +49,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 #else
     float d=depth[q];
 #endif
-    uint3 c=uint3(round(saturate(colour[p].rgb)*255));
+    uint3 c=uint3(round(shown(colour[p].rgb)*255));
     uint a=hasAlpha ? uint(round(saturate(overlay[p].a)*255)) : 0;
     output[id.y*width+id.x]=uint4(c.x|(c.y<<8)|(c.z<<16),a<<24,asuint(d),0);
 }
@@ -69,7 +80,7 @@ bool Survey12::init(ID3D12Device* device) {
     params[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     params[0].DescriptorTable={2,ranges};
     params[1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    params[1].Constants={0,0,4};
+    params[1].Constants={0,0,5};
     const D3D12_ROOT_SIGNATURE_DESC root={2,params,0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_NONE};
     Ptr<ID3DBlob> blob;
     if (FAILED(serialize(&root,D3D_ROOT_SIGNATURE_VERSION_1,&blob,nullptr)) ||
@@ -108,7 +119,8 @@ bool Survey12::init(ID3D12Device* device) {
 
 bool Survey12::record(ID3D12Device* device,ID3D12GraphicsCommandList* list,
                       const DepthProbe12& probe,ID3D12Resource* colour,
-                      ID3D12Resource* alpha,ID3D12Resource* ready_depth,bool separate_colour_copy) {
+                      ID3D12Resource* alpha,ID3D12Resource* ready_depth,bool separate_colour_copy,
+                      ColorSpace space) {
     if (pending_ || disabled_ || !probe.token || !probe.resource) return false;
     const auto d=probe.resource->GetDesc();
     const auto format=family_of(d.Format);
@@ -174,8 +186,8 @@ bool Survey12::record(ID3D12Device* device,ID3D12GraphicsCommandList* list,
     list->SetComputeRootSignature(root_.Get());
     list->SetPipelineState(d.SampleDesc.Count>1 ? msaa_.Get() : shader_.Get());
     list->SetComputeRootDescriptorTable(0,heap_->GetGPUDescriptorHandleForHeapStart());
-    const UINT params[]={kProbeWidth,kProbeHeight,UINT(probe.reversed),UINT(alpha!=nullptr)};
-    list->SetComputeRoot32BitConstants(1,4,params,0);
+    const UINT params[]={kProbeWidth,kProbeHeight,UINT(probe.reversed),UINT(alpha!=nullptr),UINT(space)};
+    list->SetComputeRoot32BitConstants(1,5,params,0);
     list->Dispatch((kProbeWidth+7)/8,(kProbeHeight+7)/8,1);
     transition(list,colour,read,D3D12_RESOURCE_STATE_COMMON);
     transition(list,alpha,read,D3D12_RESOURCE_STATE_COMMON);
@@ -183,13 +195,15 @@ bool Survey12::record(ID3D12Device* device,ID3D12GraphicsCommandList* list,
     transition(list,grid_.Get(),write,src);
     list->CopyBufferRegion(readback_.Get(),0,grid_.Get(),0,bytes);
     // Buffers decay to COMMON after submission. The next UAV use promotes it.
+    completed_=false;
     token_=probe.token;
     reversed_=probe.reversed;
     alpha_=alpha!=nullptr;
     return true;
 }
 
-std::optional<DepthResult12> Survey12::poll(ID3D12Fence* fence) {
+std::optional<DepthResult12> Survey12::poll(ID3D12Fence* fence,WitnessWorker* witnesses) {
+    completed_=false;
     if (!pending_ || !fence) return {};
     const auto completed=fence->GetCompletedValue();
     if (completed<pending_ || completed==UINT64_MAX) return {};
@@ -198,9 +212,44 @@ std::optional<DepthResult12> Survey12::poll(ID3D12Fence* fence) {
     void* data=nullptr;
     const D3D12_RANGE range={0,bytes},nothing={0,0};
     if (FAILED(readback_->Map(0,&range,&data))) return {};
-    const auto a=analyse_layers({static_cast<const LayerPoint*>(data),kProbeWidth*kProbeHeight},
-                               alpha_?LayerSource::Alpha:LayerSource::Composite,reversed_,false);
+    const std::span<const LayerPoint> grid{static_cast<const LayerPoint*>(data),kProbeWidth*kProbeHeight};
+    const auto a=analyse_layers(grid,alpha_?LayerSource::Alpha:LayerSource::Composite,reversed_,false);
+    if (witnesses) witnesses->submit(token_,grid,reversed_,alpha_);
     readback_->Unmap(0,&nothing);
+    completed_=true;
     return DepthResult12{token_,a};
+}
+
+// Only called after the real vote, while the same completed readback is
+// still owned by this probe. No second GPU copy, queue operation or wait.
+void Survey12::scout(ScoutChannel& output,ProbeTag tag) const {
+    if(!completed_ || pending_ || tag.token!=token_ || !output.requested(tag.generation)) return;
+    void* data=nullptr;
+    const D3D12_RANGE range={0,bytes},nothing={0,0};
+    if(FAILED(readback_->Map(0,&range,&data))) return;
+    tag.reversed=reversed_;
+    tag.alpha=alpha_;
+    output.push(tag,{static_cast<const LayerPoint*>(data),kProbeWidth*kProbeHeight});
+    readback_->Unmap(0,&nothing);
+}
+CornerSample Survey12::inspect_corner(CornerObserver& observer,const DepthSignals& s,bool blocked,
+                                      ProbeChannel* output,ProbeTag tag) {
+    const bool ready=completed_ && !pending_ && s.token==token_;
+    completed_=false;
+    void* data=nullptr;
+    const D3D12_RANGE range={0,bytes},nothing={0,0};
+    const bool copy=output && output->requested(s.generation) && tag.generation==s.generation &&
+                    tag.token==s.token && tag.picture==s.picture && tag.resource==s.resource && tag.tick==s.tick;
+    if (!ready || (blocked && !copy) || FAILED(readback_->Map(0,&range,&data)))
+        return observer.observe(s,{},reversed_,alpha_,true);
+    const std::span<const LayerPoint> grid{static_cast<const LayerPoint*>(data),kProbeWidth*kProbeHeight};
+    const auto row=observer.observe(s,grid,reversed_,alpha_,blocked);
+    if(copy) {
+        tag.reversed=reversed_;
+        tag.alpha=alpha_;
+        output->push(tag,grid);
+    }
+    readback_->Unmap(0,&nothing);
+    return row;
 }
 } // namespace sj3d

@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Web.Script.Serialization;
@@ -13,23 +15,30 @@ namespace SyPlay {
         public event PropertyChangedEventHandler PropertyChanged;
         public string Title { get; set; }
         public string Exe { get; set; }
-        public string Root, SteamId;
+        public string Root, SteamId, FolderId;
+        public bool Standalone { get { return FolderId!=null; } }
+        public string Key { get { return FolderId ?? SteamId; } }
+        // Keep preferences per installation, calibration and shortcuts per EXE.
+        public string ProfileName { get { return Standalone ? Games.LocalKey(Exe) : Path.GetFileName(Exe); } }
+        public string ShortcutId { get { return Standalone ? ProfileName : SteamId; } }
+        string source;
         public List<string> Choices;
         public bool Restricted;
         public bool Cyberpunk { get { return SteamId=="1091500" && Games.Same(Path.GetFileName(Exe),"Cyberpunk2077.exe"); } }
         public bool Official { get; private set; }
         public bool Local { get; private set; }
         public bool Eligible { get { return Choices.Contains(Exe) && !Restricted; } }
-        public string Origin { get { return Path.GetPathRoot(Root).TrimEnd('\\')+"   ·   "+(Path.GetFileName(Exe) ?? "Steam "+SteamId); } }
+        public string Origin { get { return source+Path.GetPathRoot(Root).TrimEnd('\\')+"   ·   "+(Path.GetFileName(Exe) ?? "Steam "+SteamId); } }
         public string Detail { get; set; }
         public string Tint { get; set; }
         public string Tip { get; private set; }
         public override string ToString() { return Title; }
         internal void ReadProfiles(string folder,bool unique) {
-            Official=Eligible && ProfileCatalog.IsOfficial(SteamId,Exe,AppFiles.Profiles);
-            Local=Eligible && unique && ProfileCatalog.HasLocal(Exe,folder);
+            Official=Eligible && !Standalone && ProfileCatalog.IsOfficial(SteamId,Exe,AppFiles.Profiles);
+            Local=Eligible && unique && ProfileCatalog.HasLocal(ProfileName,folder);
         }
         public void Describe(bool fr,bool useLocal) {
+            source=Standalone ? Locale.Text("Non-Steam",fr)+"   ·   " : "Steam   ·   ";
             bool official=Official;
             bool local=Eligible && Local;
             Detail=Restricted ? (Locale.Text("Listed only",fr)) :
@@ -48,23 +57,26 @@ namespace SyPlay {
         }
     }
 
-    // Keep preferences by Steam AppID. A stored path can only select one
+    // Keep Steam AppIDs intact and namespace manually scanned folders. A stored path can only select one
     // of the executables discovered again in that game's current directory.
     public sealed class LibrarySettings {
         public string Selected { get; set; }
         public string Language { get; set; }
         public List<string> Folders { get; set; }
+        // Never interpret a missing Steam library as permission to scan loose files.
+        public List<string> GameFolders { get; set; }
         public Dictionary<string,Preferences> Profiles { get; set; }
 
         public LibrarySettings() {
             Folders=new List<string>();
+            GameFolders=new List<string>();
             Profiles=new Dictionary<string,Preferences>();
         }
         public static LibrarySettings Load(string path,Preferences legacy) {
             try {
                 if(File.Exists(path)) {
                     var data=new JavaScriptSerializer().Deserialize<LibrarySettings>(File.ReadAllText(path));
-                    if(data!=null && data.Folders!=null && data.Profiles!=null &&
+                    if(data!=null && data.Folders!=null && data.GameFolders!=null && data.Profiles!=null &&
                        (data.Language=="fr" || data.Language=="en")) return data;
                 }
             } catch(ArgumentException) {} catch(InvalidOperationException) {}
@@ -75,15 +87,23 @@ namespace SyPlay {
             }
             return lib;
         }
+        internal bool RememberFolder(string path) {
+            var steam=Games.LibraryAt(path);
+            var root=steam ?? Games.LocalFolder(path);
+            if(root==null) return false;
+            var list=steam!=null ? Folders : GameFolders;
+            if(!list.Any(x=>Games.Same(x,root))) list.Add(root);
+            return true;
+        }
         internal Preferences For(Game game,Preferences previous) {
             Preferences p;
-            if(!Profiles.TryGetValue(game.SteamId,out p) || p==null || p.Strength<1 || p.Strength>40) {
-                p=new Preferences{Target=previous.Target,Format=previous.Format,AutoCalibrate=!game.Official};
-                Profiles[game.SteamId]=p;
+            if(!Profiles.TryGetValue(game.Key,out p) || p==null || p.Strength<1 || p.Strength>40) {
+                p=new Preferences{Target=previous.Target,TargetEdid=previous.TargetEdid,Format=previous.Format,AutoCalibrate=!game.Official};
+                Profiles[game.Key]=p;
             }
             p.Game=game.Exe;
             p.Language=Language;
-            Selected=game.SteamId;
+            Selected=game.Key;
             return p;
         }
         public void Save(string path) { Preferences.Write(path,this); }
@@ -94,6 +114,7 @@ namespace SyPlay {
         const string PreyPath=@"Binaries\Danielle\x64\Release\Prey.exe";
         readonly Dictionary<string,Game> entries=new Dictionary<string,Game>(StringComparer.OrdinalIgnoreCase);
         readonly HashSet<string> visited=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        readonly HashSet<string> discovered=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         readonly CancellationToken cancel;
         public Games(CancellationToken token=default(CancellationToken)) { cancel=token; }
         public List<Game> List() {
@@ -168,12 +189,12 @@ namespace SyPlay {
         }
 
         // Descend into game code, never through junctions or asset trees.
-        void Probe(string root,string title,string id) {
+        void Probe(string root,string title,string id,bool standalone=false,bool recursive=true) {
             cancel.ThrowIfCancellationRequested();
             if(String.IsNullOrEmpty(root) || !Directory.Exists(root) || !Plain(root) || entries.ContainsKey(id)) return;
             root=Path.GetFullPath(root).TrimEnd('\\');
             var candidates=new List<FileInfo>();
-            bool blocked=false;
+            bool blocked=standalone && root.Split('\\').Any(leaf=>Protected.IsMatch(leaf));
             var pending=new Stack<string>();
             pending.Push(root);
             while(pending.Count>0) {
@@ -182,11 +203,12 @@ namespace SyPlay {
                 foreach(string child in Paths(dir,"*",true)) {
                     var leaf=Path.GetFileName(child);
                     if(Protected.IsMatch(leaf)) { blocked=true; continue; }
-                    if(Excluded.IsMatch(leaf) || leaf.StartsWith(".") || !Plain(child)) continue;
+                    if(!Scannable(child)) continue;
                     if(Same(leaf,"Content") && Directory.Exists(Path.Combine(dir,"Binaries"))) continue;
-                    pending.Push(child);
+                    if(recursive) pending.Push(child);
                 }
                 foreach(var path in Paths(dir,"*.exe",false)) {
+                    cancel.ThrowIfCancellationRequested();
                     if(Protected.IsMatch(Path.GetFileName(path))) blocked=true;
                     if(Candidate(path) && Plain(path)) Try(()=>{var f=new FileInfo(path); if(f.Exists) candidates.Add(f);});
                 }
@@ -196,8 +218,65 @@ namespace SyPlay {
             var usable=files.Where(Is64).ToList();
             if(String.IsNullOrWhiteSpace(title)) title=Path.GetFileName(root);
             var exe=usable.FirstOrDefault() ?? files.FirstOrDefault();
-            entries.Add(id,new Game{Root=root,Title=Regex.Replace(title,@"\s+"," ").Trim(),SteamId=id,
+            if(standalone && (exe==null || discovered.Contains(exe) || usable.Any(discovered.Contains))) return;
+            discovered.UnionWith(files);
+            entries.Add(id,new Game{Root=root,Title=Regex.Replace(title,@"\s+"," ").Trim(),
+                SteamId=standalone ? null : id,FolderId=standalone ? id : null,
                 Exe=exe,Choices=usable,Restricted=blocked});
+        }
+
+        internal static string LocalKey(string path) {
+            var bytes=Encoding.UTF8.GetBytes(Path.GetFullPath(path).TrimEnd('\\').ToUpperInvariant());
+            using(var sha=SHA256.Create())
+                return "local-"+BitConverter.ToString(sha.ComputeHash(bytes),0,16).Replace("-","");
+        }
+        internal static string LocalFolder(string path) {
+            if(String.IsNullOrWhiteSpace(path) || !Regex.IsMatch(path,@"^[A-Za-z]:[\\/]")) return null;
+            string root=null;
+            Try(()=>{
+                var selected=new DirectoryInfo(Path.GetFullPath(path).TrimEnd('\\')+"\\");
+                if(!selected.Exists || selected.Parent==null || LibraryAt(path)!=null) return;
+                for(var p=selected;p.Parent!=null;p=p.Parent)
+                    if(!Plain(p.FullName) || Same(p.Name,"steamapps")) return;
+                root=selected.FullName.TrimEnd('\\');
+            });
+            return root;
+        }
+        static bool Scannable(string path) {
+            var leaf=Path.GetFileName(path);
+            return !leaf.StartsWith(".") && !Same(leaf,"steamapps") && !Excluded.IsMatch(leaf) && Plain(path);
+        }
+        static readonly Regex CodeDir=new Regex(
+            @"(?i)^(?:Binaries|bin|bin64|x64|win64|winGDK|retail|release)$");
+
+        // A selection may contain many installations. Stop at each game's
+        // boundary so its bootstrap and rendering EXEs share the same picker.
+        public void AddGames(string path) {
+            cancel.ThrowIfCancellationRequested();
+            string selected=LocalFolder(path);
+            if(selected==null) return;
+            var pending=new Stack<string>();
+            pending.Push(selected);
+            while(pending.Count>0) {
+                cancel.ThrowIfCancellationRequested();
+                string dir=pending.Pop();
+                if(!visited.Add(dir) || !Plain(dir)) continue;
+                var children=Paths(dir,"*",true);
+                var executables=Paths(dir,"*.exe",false);
+                bool direct=executables.Any(p=>Candidate(p) && Plain(p));
+                bool installation=children.Any(d=>Protected.IsMatch(Path.GetFileName(d))) ||
+                    executables.Any(p=>Protected.IsMatch(Path.GetFileName(p))) ||
+                    children.Any(d=>CodeDir.IsMatch(Path.GetFileName(d)) && Plain(d)) ||
+                    ((direct || children.Any(d=>Same(Path.GetFileName(d),"Engine"))) &&
+                     children.Any(d=>Scannable(d) && Directory.Exists(Path.Combine(d,"Binaries"))));
+                // A loose executable beside several game folders must not
+                // absorb all their renderers into its executable submenu.
+                if(direct || installation)
+                    Probe(dir,null,LocalKey(dir),standalone:true,recursive:installation);
+                if(installation) continue;
+                foreach(var child in children)
+                    if(Scannable(child)) pending.Push(child);
+            }
         }
 
         public void SteamIn(string root) {
@@ -235,18 +314,25 @@ namespace SyPlay {
         // Repeat detection after the confirmation dialog. A library may have
         // moved, been updated, or acquired a protection since the last scan.
         internal static bool StillEligible(Game game) {
-            if(game==null || !game.Eligible || !Regex.IsMatch(game.SteamId,@"^[1-9]\d*$")) return false;
-            string root=LibraryAt(game.Root);
-            if(root==null) return false;
+            if(game==null || !game.Eligible) return false;
             var fresh=new Games();
-            fresh.ReadLibrary(root,game.SteamId);
+            if(game.Standalone) {
+                var dir=LocalFolder(game.Root);
+                if(dir==null || !Same(LocalKey(dir),game.Key)) return false;
+                fresh.AddGames(dir);
+            } else {
+                if(game.SteamId==null || !Regex.IsMatch(game.SteamId,@"^[1-9]\d*$")) return false;
+                string root=LibraryAt(game.Root);
+                if(root==null) return false;
+                fresh.ReadLibrary(root,game.SteamId);
+            }
             Game match;
-            return fresh.entries.TryGetValue(game.SteamId,out match) && !match.Restricted &&
+            return fresh.entries.TryGetValue(game.Key,out match) && !match.Restricted &&
                 Same(match.Root,game.Root) && match.Choices.Contains(game.Exe);
         }
 
         // Accept a library, steamapps, common, or a folder inside a Steam
-        // installation. A manually added directory never authorises loose EXEs.
+        // installation. Steam registrations only ever read manifests.
         public static string LibraryAt(string path) {
             if(String.IsNullOrWhiteSpace(path) || !Directory.Exists(path)) return null;
             var selected=new DirectoryInfo(path);
@@ -263,7 +349,7 @@ namespace SyPlay {
                 if(root!=null) ReadLibrary(root);
             });
         }
-        public static List<Game> Discover(string[] folders,CancellationToken cancel) {
+        public static List<Game> Discover(string[] folders,CancellationToken cancel,string[] gameFolders=null) {
             var games=new Games(cancel);
             foreach(string key in new[]{@"HKEY_CURRENT_USER\Software\Valve\Steam",
                                        @"HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Valve\Steam"}) Try(()=>{
@@ -272,6 +358,10 @@ namespace SyPlay {
             });
             games.SteamIn(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),"Steam"));
             foreach(string folder in folders) games.AddFolder(folder);
+            // Parent registrations take priority over overlapping subfolders.
+            if(gameFolders!=null)
+                foreach(var folder in gameFolders.Where(f=>!String.IsNullOrWhiteSpace(f)).OrderBy(f=>f.Length))
+                    games.AddGames(folder);
             return games.List();
         }
     }

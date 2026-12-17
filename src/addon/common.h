@@ -8,12 +8,15 @@
 
 #include <reshade.hpp>
 
+#include "addon/capture_policy.h"
 #include "bridge/producer_base.h"
 #include "core/color_space.h"
 
 namespace sj3d {
 
-// Each thing is said once in ReShade's log: a game presents thousands of pictures.
+int window_rank(reshade::api::swapchain* chain);
+
+// Suppress bursts without silencing a late error.
 void say(reshade::log::level level, const std::string& text);
 
 double now_ms();
@@ -24,7 +27,7 @@ std::wstring bridge_name();
 // The game's program, without its path.
 std::string program_name();
 
-ColorSpace color_space_of(reshade::api::swapchain* chain);
+ColorSpace color_space_of(reshade::api::swapchain* chain,uint32_t* raw=nullptr);
 
 // What the capture did with each picture, and what it cost the game.
 class Ledger {

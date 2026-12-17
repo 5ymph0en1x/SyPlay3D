@@ -1,4 +1,4 @@
-# Building SyPlay3D 0.2.0 on Windows
+# Building SyPlay3D 0.3.0 on Windows
 
 [Player setup](../README.md#quick-start) · [Architecture](ARCHITECTURE.md) · [Contributing](../CONTRIBUTING.md)
 
@@ -42,6 +42,8 @@ For an external ReShade SDK use the additional CMake argument `-DSYPLAY_RESHADE_
 
 The add-on target retains its historical name `sylc_jeux3d.addon64`. The launcher installs it as `SyPlay3D.addon64`. Avoid duplicate copies. Rebuild the launcher after changing the add-on so its embedded hash matches. The exact strings in existing installation receipts and calibration file headers are compatibility data.
 
+The path of `pwsh` is stored at configuration. If PowerShell moved since, pass `-DSYPLAY_PWSH:FILEPATH=<path to pwsh.exe>` to CMake once.
+
 ## Tests
 
 ```powershell
@@ -60,32 +62,77 @@ With the capture add-on and both runtimes available, close other instances befor
 
 On a physical GPU, `sj3d_tests.exe autocorrect_bidirectional` checks a moving defect and a depth discontinuity. Check for an unavailable-backend message. `sj3d_tests.exe framegen_nvidia` checks the direction of hardware flow. The optional `sj3d_tests.exe addon` group uses ReShade with synthetic Direct3D applications. No game installation is needed for those tests.
 
+Run `sj3d_tests.exe addon12_depth_queue_early` on a graphics card with the debug layer. The two-plane case must produce a second measured candidate with `early 1`. The stencil-only case must stay excluded. Both cases verify the source markers, the selected depth and the absence of late flat pictures.
+
+See [the decision study](DECISION-STUDY.md) for the passive D3D12 observer, the adjacent-only control and the `--study` journal summary.
+
+Run `sj3d_tests.exe --warp decisions` for the low-contrast, fade, expiry, writer and replay regressions. Use `sj3d_decisions.exe --details engine.log` to compare the decisions at the same probe times. Check the join count and baseline differences. A dark probe accepted during the fade check fails the replay. A shorter retry interval is an opportunity to measure again. Only a new run can show how many displayed frames it saves.
+
+Run `sj3d_tests.exe bridge12_signals` without `--warp` to check the observer on the hardware adapter. The moving-stripe test deliberately matches only the following colour, even though that picture is flat. The paired test compares the geometry result and output pixels with and without observation. The CPU timing line measures grid history and arithmetic only.
+
+To test the incident log on a graphics card, run `sj3d_tests.exe addon12_depth_queue_lifecycle` from the build output directory. The synthetic D3D12 game keeps its texture alive while moving the writer to another thread for 45 pictures. The reader must report a loss and recovery on the same resource.
+
+Run `sj3d_tests.exe conviction`, `witness`, `steady` and `learned_game` for continuity, depth placement, steady planes and the memory of a game. They need no game and no capture.
+
+For a targeted D3D12 check, run `sj3d_tests.exe addon12_depth_queue_competing` from the build output directory with the graphics debug layer installed. The fixture checks the colour and depth markers against each other, even when the busier surface is a decoy. It also checks that automatic geometry records arrive before a pass diary is requested and contain separate scores for both eligible candidates. The saved-copy fixture deliberately misses every eleventh scene copy after warm-up while the decoy remains available. Set `SYPLAY_TEST_RESHADE` to `6.9` or `capture-only` to test the other two modes. A `NOT DONE` message means the fixture did not run.
+
 The optional `SJ3D_STAR_REPLAY` and `SJ3D_PLANET_REPLAY` groups refer to specific private regression fixtures. Leave them unset in a fresh checkout. The synthetic cases include moving text, changing depth, rejected repairs and a moving anomaly that must earn a measured improvement before it can count toward a local preference.
+
+### Reproduce a capture or GPU issue
+
+Start with the smallest test that exercises the failing rule.
+
+~~~powershell
+.\build\Release\sj3d_tests.exe --warp capture_guard
+.\build\Release\sj3d_tests.exe --warp depth_survey
+.\build\Release\sj3d_tests.exe --warp layers_regions
+.\build\Release\sj3d_tests.exe --warp bridge12_geometry_log
+.\build\Release\sj3d_tests.exe --warp bridge12_lifecycle
+.\build\Release\sj3d_tests.exe --warp bridge12_signals
+.\build\Release\sj3d_tests.exe --warp game_framegen
+.\build\Release\sj3d_tests.exe --warp auto_budget
+~~~
+
+For an off-screen 2560 × 1440 test on a physical GPU, run the following in a fresh shell. The bench alternates full and reduced edge processing on the same synthetic frame. It discards the first eight renders and reports the median of twelve valid timings per mode when all queries complete. The last number measures reconstruction alone. The bench waits for timestamp results. The live renderer never waits for them.
+
+~~~powershell
+$env:SJ3D_GPU_BENCH = '1'
+.\build\Release\sj3d_tests.exe auto_budget_pass_benchmark
+~~~
+
+For a live comparison, use the same scene, refresh rate and stereo settings with and without the renderer option `--full-quality`. Compare the `GPU passes` and missed-frame counts. A synthetic timing is not a game frame rate.
 
 ## Package the Windows release
 
 ```powershell
 pwsh -NoProfile -File .\tools\package.ps1
-Get-FileHash ..\SyPlay3D-Releases\0.2.0\SyPlay3D-0.2.0-win64.zip -Algorithm SHA256
+Get-FileHash ..\SyPlay3D-Releases\0.3.0\SyPlay3D-0.3.0-win64.zip -Algorithm SHA256
 ```
 
 The script builds Release, validates the launcher version, checks both official profiles against [their manifest](../profiles/official.txt), extracts the ZIP into a fresh path with spaces and non-ASCII characters, compares hashes and tests the extracted program. The ZIP contains the selected runtimes and notices. SDK installations, games, test programs, personal settings and recorded frames stay out.
 
-By default the script writes to `..\SyPlay3D-Releases\0.2.0\`, beside the checkout. Use `-Destination` to select another directory. Launcher previews remain in the temporary validation tree under `build`.
+By default the script writes to `..\SyPlay3D-Releases\0.3.0\`, beside the checkout. Use `-Destination` to select another directory. Launcher previews remain in the temporary validation tree under `build`.
 
 | Output | Use on GitHub Releases |
 | --- | --- |
-| `SyPlay3D-0.2.0-win64.zip` | Attach the tested Windows package. |
-| `SyPlay3D-0.2.0-win64.zip.sha256` | Attach the matching checksum. |
-| `SyPlay3D-0.2.0.md` | Paste the contents into the release description. |
+| `SyPlay3D-0.3.0-win64.zip` | Attach the tested Windows package. |
+| `SyPlay3D-0.3.0-win64.zip.sha256` | Attach the matching checksum. |
+| `SyPlay3D-0.3.0.md` | Paste the contents into the release description. |
 
 Keep the version section in [CHANGELOG.md](../CHANGELOG.md) self-contained. Packaging copies that section into the description and appends the archive’s SHA-256. Regenerate all three files together if the package changes. The script does not create a tag or publish a release.
+
+### Distribution checks
+
+The package verifies the hashes of both ReShade DLLs, the two NVIDIA Optical Flow headers and the reviewed LeiaSR SDK notice. The adapter links against the SDK import libraries. The allowlist excludes the Leia runtime and SDK libraries. Preserve the MIT notice and review the separate third-party terms when changing SDKs. Compare the actual SDK files and adapter dependencies before approving a new hash. A notice digest alone cannot establish the binary's provenance.
+
+For a signed build, sign the first-party native files in the release build directory through your signing process. The capture add-on must be signed **before** running the launcher build because its exact digest is embedded into the launcher. Rebuild the launcher with `pwsh -File .\tools\build_launcher.ps1 -Destination .\build\Release`, sign it last and run `pwsh -File .\tools\package.ps1 -SkipBuild -RequireSignature`. This opt-in gate requires a valid Authenticode signature with one common signer for all first-party executables, the adapter and the add-on. It never signs a file, uses a private key or changes ReShade. A signed capture has a different hash. Keep the exact released binary as a fixture for the next upgrade test.
 
 ## Developer tools
 
 | Program | Use |
 | --- | --- |
 | `sj3d_engine.exe --outputs` | Read the detected display inventory without changing display modes |
+| `sj3d_engine.exe --outputs --edid` | Append local SHA-256 fingerprints for [projector recovery](ARCHITECTURE.md#projector-recovery). Keep this output private. |
 | `sj3d_source.exe --hud --seconds 10 --fps 24` | Feed a short synthetic scene to the renderer |
 | `sj3d_engine.exe --signal anaglyph` | Preview a connected source in a desktop window |
 | `sj3d_record.exe --every 8 --max 4` | Record a small set of frames locally instead of displaying the game |
@@ -94,6 +141,30 @@ Keep the version section in [CHANGELOG.md](../CHANGELOG.md) self-contained. Pack
 The [frame generation lab](../tools/framegen_lab.ps1) writes its report and synthetic frames under `build\FrameGen`. Run the standalone `sj3d_framegen.exe` from the repository root for the same default path.
 
 The recorder and renderer are alternative consumers of the same stream. The recorder can take over from a running renderer. Keep recordings private. The optional Python utilities `tools/look.py` and `tools/zoom.py` use NumPy and OpenCV.
+
+### Replay depth decisions
+
+The CPU-only target needs no GPU, running game, ReShade installation or display change. From the project root after CMake configuration, run the following in PowerShell.
+
+```powershell
+cmake --build build --config Release --target sj3d_decisions
+$data = Join-Path $env:LOCALAPPDATA 'SyPlay3D'
+if (!(Test-Path -LiteralPath $data)) { $data = Join-Path $env:LOCALAPPDATA 'SyPlay 3D' }
+.\build\Release\sj3d_decisions.exe --details (Join-Path $data 'captures\engine.log')
+```
+
+The ZIP includes `tools\sj3d_decisions.exe`. Supply one or more local engine logs. Omit `--details` for one summary per scored session. Redirect output to a text file if needed. Output may include executable names and session timestamps.
+
+| Field | Reading |
+| --- | --- |
+| First 3/3, 3/4, 3/5 | First probe number reaching three votes in each window. A dash means no decision. |
+| Earlier / probes earlier | Count and sum of advances relative to three consecutive votes in sequences confirmed by the recorded sensor. |
+| Without confirmation | A simulated quorum in a sequence that ended without recorded validation. Inspect before considering a rule change. |
+| Contradicted | A negative vote or orientation switch followed the simulated decision within that sequence. |
+| No quorum by recorded confirmation | The rule did not reach three votes before the recorded decision ended the comparison. |
+| Early | A V2 probe of an early GPU copy. V1 logs cannot identify these copies. |
+
+Exit codes are 0 for a clean comparison, 1 for no probes and 2 for invalid input, lost measurements or I/O errors. An old log without scores cannot measure the effect of this change. See [the decision contract](ARCHITECTURE.md#replaying-a-decision) before interpreting results.
 
 ### Replay your own marker captures
 

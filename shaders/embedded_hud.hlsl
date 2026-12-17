@@ -7,6 +7,9 @@ cbuffer HudParams : register(b0) {
     int reversed;
     int first;
     int countPixels;
+    int blind;          // no depth with this picture: every surface is as far
+    uint tick;              // pictures seen
+    int2 spare;
 };
 Texture2D<float4> Whole : register(t0);
 Texture2D<float> Z : register(t1);
@@ -20,6 +23,7 @@ float light(float3 rgb) {
 }
 float value(int2 p) { return light(Whole[clamp(p,0,size-1)].rgb); }
 float q(int2 p) {
+    if (blind) return 1;
     uint2 z = uint2((2*clamp(p,0,size-1)+1)*zSize)/uint2(2*size);
     float d = Z[z];
     return reversed ? d : 1-d;
@@ -92,6 +96,7 @@ RWTexture2D<uint4> EvidenceOut : register(u0);
 // store, never read another lane's history while it is being replaced.
 RWTexture2D<uint> Positions : register(u2);
 Texture2D<uint> FixedInk : register(t5);
+Texture2D<uint> Solid : register(t6);     // see Shape
 groupshared uint travelVotes[16];
 groupshared uint moving;
 
@@ -222,6 +227,263 @@ void Scan(uint3 tid : SV_DispatchThreadID, uint3 group : SV_GroupID, uint i : SV
                  (uint(((accents[0]>>7)&127)>=2)<<23) | (uint((accents[0]&127)>=3)<<31);
         EvidenceOut[group.xy] = now;
     }
+}
+
+// What the eye does with an interface: its colour stays while the surface
+// behind it comes nearer or goes away. Solid shapes qualify as well as strokes.
+// Ink holds the colour a pixel has kept, Behind the distance last seen there:
+//   bits 0-9   log2 of the depth, 63 steps to an octave
+//   bits 10-12 changes of depth since the pixel took this colour
+//   bits 13-15 those where it also stood out against its neighbours
+//   bit 16     a depth has been seen
+//   bits 17-26 the same as bits 0-9, but it outlives the colour: it tells
+//              that the scene moves, not that the pixel is an interface
+RWTexture2D<uint> Ink : register(u0);
+RWTexture2D<uint> Behind : register(u1);
+// Of each tile: recognised pixels, bits 0-6. Fully proven ones, 7-13. Those
+// whose background changed, 14-20.
+RWTexture2D<uint> AnchorsOut : register(u2);
+Texture2D<uint> BehindIn : register(t2);
+Texture2D<uint> Anchors : register(t3);
+Texture2D<uint> Near : register(t4);
+// Straight ahead of someone who walks, detail grows without leaving its place.
+// Elsewhere it slides away long before the third change of depth.
+//
+// The map remembers, tile by tile, where an interface was recognised:
+//   bits 0-7 trust (64 worth a look, 128 sure)   bits 8-23 its lightest ink
+//   bit 24 a neighbour is worth a look: its next digit may come here
+// A tile worth a look asks for one change only of what wears about that ink,
+// except straight ahead.
+Texture2D<uint> Map : register(t7);
+static const uint kLook = 64, kSure = 128;
+uint proof(int2 p, uint trust) {
+    float2 d=float2(p)-.5*float2(size);
+    float off=dot(d,d)/(float(size.y)*size.y);
+    return off<.0022 ? 7 : trust>=kLook && off>.01 ? 1 : 3;
+}
+uint proof(int2 p) { uint m=Map[p>>3]; return proof(p,(m>>24) ? kLook : m&255); }
+uint pack565(float3 c) {
+    uint3 v=uint3(round(saturate(c)*float3(31,63,31)));
+    return (v.x<<11)|(v.y<<5)|v.z;
+}
+float3 unpack565(uint v) { return float3(v>>11,(v>>5)&63,v&31)/float3(31,63,31); }
+
+int distance_code(int2 p) { return int(clamp((log2(max(q(p),1.6e-5))+16)*63,0,1008)); }
+// More than 12 %, here and all around. The jitter of temporal antialiasing
+// moves a contour by one sample: one of these taps then still reads the old
+// surface.
+bool went_away(int2 p, int now, int before) {
+    bool away=abs(now-before)>=10;
+    [branch] if (away) {
+        int2 r=int2(max(uint2(3,3),uint2(2*size+zSize-1)/uint2(max(zSize,1))+1));
+        [unroll] for (int i=0;i<4;++i)
+            away=away && abs(distance_code(p+(i&1 ? -1:1)*(i&2 ? int2(0,r.y):int2(r.x,0)))-before)>=10;
+    }
+    return away;
+}
+// Black ink cannot be told from a dark wall or from the bars of a film.
+// Black all the way to the side of the screen: a bar beside the picture.
+bool bar(int2 p, int2 axis) {
+    int2 side=axis.x ? int2(axis.x>0 ? size.x-1:0,p.y) : int2(p.x,axis.y>0 ? size.y-1:0);
+    [unroll] for (int i=0;i<5;++i) {
+        float3 c=Whole[p+(side-p)*i/4.0].rgb;
+        if (max(c.r,max(c.g,c.b))>.02) return false;
+    }
+    return true;
+}
+bool stands_out(int2 p, float3 c) {
+    if (max(c.r,max(c.g,c.b))<.15) return false;
+    [unroll] for (int i=0;i<8;++i) {
+        int2 axis=(i&1 ? -1:1)*(i&2 ? int2(0,1):int2(1,0)), u=p+axis*(i&4 ? 2:1);
+        if (all(u>=0) && all(u<size) && distanceRGB(c,Whole[u].rgb)>.1 && !bar(u,axis)) return true;
+    }
+    return false;
+}
+
+// One pixel in 64 tells whether the whole picture changed depth without moving:
+// another buffer, or another near plane, for someone who stands still.
+Texture2D<uint> InkIn : register(t3);
+// 0: changed in place, 1: all that stand out, 2: changed in place, dark ones
+// included, 3: tiles where Gather finds a proven interface.
+RWTexture2D<uint> ShiftOut : register(u0);
+[numthreads(8,8,1)]
+void Compare(uint3 tid : SV_DispatchThreadID) {
+    int2 p=8*tid.xy+4;
+    if (any(p>=size)) return;
+    float3 c=Whole[p].rgb;
+    uint prior, before=BehindIn[p], ink=InkIn[p];
+    bool clear=stands_out(p,c);
+    if (clear) InterlockedAdd(ShiftOut[int2(1,0)],1,prior);
+    if (((before>>16)&1) && distanceRGB(c,float3((ink>>uint3(0,8,16))&255)/255)<=.016 &&
+        went_away(p,distance_code(p),int(before&1023))) {
+        InterlockedAdd(ShiftOut[int2(2,0)],1,prior);
+        if (clear) InterlockedAdd(ShiftOut[int2(0,0)],1,prior);
+    }
+}
+// An interface is a small part of what stands out, the scene is nearly all.
+// In the dark hardly anything does: there, a fifth of the picture decides.
+Texture2D<uint> Shift : register(t4);
+bool another_depth() {
+    uint changed=Shift[int2(0,0)], all=uint(size.x>>3)*uint(size.y>>3);
+    return (changed*3>=Shift[int2(1,0)] && changed*100>=all) || Shift[int2(2,0)]*5>=all;
+}
+
+groupshared uint anchorCount;
+[numthreads(8,8,1)]
+void Learn(uint3 tid : SV_DispatchThreadID, uint3 group : SV_GroupID, uint i : SV_GroupIndex) {
+    int2 p=tid.xy;
+    if (!i) anchorCount=0;
+    GroupMemoryBarrierWithGroupSync();
+    [branch] if (all(p<size)) {
+        float3 c=Whole[p].rgb;
+        uint3 rgb=uint3(round(saturate(c)*255));
+        bool lost=false;
+        uint ink=first ? 0 : Ink[p], before=first ? 0 : Behind[p], past=before, prior;
+        if (first || distanceRGB(c,float3((ink>>uint3(0,8,16))&255)/255)>.016) {
+            Ink[p]=rgb.x|(rgb.y<<8)|(rgb.z<<16);
+            past=0;
+            lost=true;
+        }
+        [branch] if (!blind) {
+            int now=distance_code(p);
+            uint here=(1u<<16)|uint(now);
+            bool unknown=!((before>>16)&1) || another_depth();
+            if (unknown) past=(past&0xfc00)|here;
+            else if (lost) past=here;
+            else [branch] if (went_away(p,now,int(before&1023))) {
+                uint changes=min(7u,((past>>10)&7)+1), seen=(past>>13)&7;
+                // A wall passing by bright details has a contrast now and then.
+                seen=stands_out(p,c) ? min(7u,seen+1) : seen-min(seen,1u);
+                past=(seen<<13)|(changes<<10)|here;
+            }
+            uint scene=before>>17;
+            if (unknown) scene=here&1023;
+            else [branch] if (went_away(p,now,int(scene))) {
+                InterlockedAdd(anchorCount,1u<<14,prior);
+                scene=here&1023;
+            }
+            past=(past&0x1ffff)|(scene<<17);
+        } else past&=0xffff;     // the next depth may be of another scene
+        Behind[p]=past;
+        uint seen_=(past>>13)&7;
+        if (seen_>=proof(p)) InterlockedAdd(anchorCount,seen_>=proof(p,0) ? 129u:1u,prior);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (!i) AnchorsOut[group.xy]=anchorCount;
+}
+
+// 1: enough proven pixels around this tile. 2: something to fill between.
+// 4: enough of those that changed once only, where the map says to look.
+RWTexture2D<uint> NearOut : register(u0);
+RWTexture2D<uint> SeenOut : register(u1);       // see ShiftOut
+[numthreads(8,8,1)]
+void Gather(uint3 tid : SV_DispatchThreadID) {
+    int2 t=tid.xy, tiles=(size+7)>>3;
+    if (any(t>=tiles)) return;
+    uint2 around=0;
+    [unroll] for (int j=-1;j<=1;++j) [unroll] for (int i=-1;i<=1;++i)
+        around+=(Anchors[t+int2(i,j)]>>uint2(7,0))&127;
+    uint sides=0;
+    int reach=radius+2;
+    [loop] for (int k=0;k<=reach;++k) {
+        sides|=uint((Anchors[t-int2(k,0)]&127)>0) | (uint((Anchors[t+int2(k,0)]&127)>0)<<1) |
+               (uint((Anchors[t-int2(0,k)]&127)>0)<<2) | (uint((Anchors[t+int2(0,k)]&127)>0)<<3);
+    }
+    NearOut[t]=uint(around.x>=6) | (uint((sides&3)==3 || (sides&12)==12)<<1) |
+             (uint(around.y>=32)<<2);
+    uint prior;
+    if (((Anchors[t]>>7)&127)>=3 && around.x>=6) InterlockedAdd(SeenOut[int2(3,0)],1,prior);
+}
+
+bool recognised(int2 p) {
+    if (any(p<0) || any(p>=size)) return false;
+    uint seen=(BehindIn[p]>>13)&7;
+    if (seen>=proof(p,0)) return (Near[p>>3]&5)!=0;
+    if (seen<proof(p) || !(Near[p>>3]&4)) return false;
+    // One change only: a speck may have kept its colour by chance, not a shape.
+    uint with=0;
+    [unroll] for (int i=0;i<9;++i) if (i!=4) with+=uint(((BehindIn[p+int2(i%3,i/3)-1]>>13)&7)>0);
+    return with>=2 && distanceRGB(Whole[p].rgb,unpack565((Map[p>>3]>>8)&65535))<.2;
+}
+// A digit that has just changed: a stroke, in the ink this place is known for,
+// without a silhouette of its own. Letters may cross into the next tile.
+bool familiar(int2 p) {
+    if (any(p<2*radius) || any(p>=size-2*radius)) return false;
+    float3 c=Whole[p].rgb;
+    if (light(c)<.3) return false;
+    int2 t=p>>3, side=int2((p.x&7)<4 ? -1:1,(p.y&7)<4 ? -1:1);
+    bool known=false;
+    [unroll] for (int i=0;i<3;++i) {
+        uint m=Map[t+(i==0 ? int2(0,0) : i==1 ? int2(side.x,0) : int2(0,side.y))];
+        if ((m&255)>=kSure && distanceRGB(c,unpack565((m>>8)&65535))<.09) known=true;
+    }
+    return known && (slim(p,int2(radius,0),c) || slim(p,int2(0,radius),c));
+}
+// Recognised pixels, what they enclose, and their antialiased border.
+RWTexture2D<uint> SolidOut : register(u0);
+RWTexture2D<uint> MapOut : register(u1);
+Texture2D<uint> Seen : register(t5);
+groupshared uint lightest, inked;
+[numthreads(8,8,1)]
+void Shape(uint3 tid : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
+    int2 p=tid.xy;
+    if (!lane) lightest=inked=0;
+    GroupMemoryBarrierWithGroupSync();
+    uint cell=Map[group.xy], trust=cell&255;
+    [branch] if (all(p<size)) {
+    bool sure=trust>=kSure || (Map[group.xy+uint2(1,0)]&255)>=kSure || (Map[group.xy+uint2(0,1)]&255)>=kSure ||
+        (Map[int2(group.xy)-int2(1,0)]&255)>=kSure || (Map[int2(group.xy)-int2(0,1)]&255)>=kSure;
+    uint near=0, prior;
+    [unroll] for (int n=0;n<9;++n) near|=Near[int2(group.xy)+int2(n%3,n/3)-1];
+    [branch] if (!near && !sure) SolidOut[p]=0;
+    else {
+    uint solid=uint(recognised(p));
+    float3 own=Whole[p].rgb;
+    if (solid && ((BehindIn[p]>>13)&7)>=proof(p,0))
+        InterlockedMax(lightest,(uint(round(255*light(own)))<<16)|pack565(own),prior);
+    [branch] if (!solid) {
+        [unroll] for (int i=0;i<9;++i) if (recognised(p+int2(i%3,i/3)-1)) solid=1;
+    }
+    [branch] if (!solid && sure) {
+        [loop] for (int i=0;i<9 && !solid;++i) solid=uint(familiar(p+int2(uint(i)%3u,uint(i)/3u)-1));
+    }
+    if (solid && distanceRGB(own,unpack565((cell>>8)&65535))<.1) InterlockedAdd(inked,1,prior);
+    [branch] if (!solid && (Near[p>>3]&2) && ((BehindIn[p]>>10)&7)>=proof(p)) {
+        uint sides=0;
+        [loop] for (int k=0;k<4;++k) {
+            int2 axis=(k&2 ? int2(0,1):int2(1,0))*(k&1 ? -1:1);
+            [loop] for (int r=1;r<=8*radius+16;++r) {
+                int2 u=p+axis*r;
+                if (any(u<0) || any(u>=size)) break;
+                uint b=BehindIn[u];
+                if (recognised(u)) { sides|=1u<<k; break; }
+                if (!((b>>10)&7)) break;
+            }
+        }
+        solid=uint((sides&3)==3 || (sides&12)==12);
+    }
+    SolidOut[p]=solid;
+    }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (lane) return;
+    // Trust only moves with the background: a still picture teaches nothing.
+    uint tile=Anchors[group.xy], strong=(tile>>7)&127, moved=(tile>>14)&127;
+    uint2 inside=min(uint2(8,8),uint2(size)-8*min(group.xy,uint2(size-1)>>3));
+    if (moved*4>=inside.x*inside.y) {
+        if (strong>=3 && (Near[group.xy]&1)) cell=min(255u,trust+43)|((lightest&65535)<<8);
+        // Nothing there while it shows elsewhere. A film or a menu in three
+        // dimensions has no interface at all and says nothing about its place.
+        else if (!inked && !(tick&7) && Seen[int2(3,0)]>=2) cell=(trust ? trust-1 : 0)|(cell&0xffff00);
+    }
+    cell&=0xffffff;
+    [unroll] for (int side=0;side<4;++side) {
+        uint other=Map[int2(group.xy)+(side&1 ? -1:1)*(side&2 ? int2(0,1):int2(1,0))];
+        if ((other&255)<kLook) continue;
+        if (!(cell&255)) cell=other&0xffff00;
+        cell|=1u<<24;
+    }
+    MapOut[group.xy]=cell;
 }
 
 RWTexture2D<uint> RegionOut : register(u0);
@@ -483,6 +745,29 @@ void Remove(uint3 tid : SV_DispatchThreadID) {
     int2 p = tid.xy;
     if (any(p>=size)) return;
     float3 c = Whole[p].rgb;
+    [branch] if (Solid[p]) {
+        // Deep inside an icon the scene is a guess from its four borders.
+        float here=q(p), total=0;
+        float3 scene=0;
+        [loop] for (int side=0;side<4;++side) {
+            int2 way=(side&2 ? int2(0,1):int2(1,0))*(side&1 ? -1:1);
+            [loop] for (int n=1;n<=radius*24;n+=max(1,n>>2)) {
+                int2 u=p+way*n;
+                if (any(u<0) || any(u>=size)) break;
+                if (Solid[u]) continue;
+                float w=1.0/(n*(1+60*relative(here,q(u))));
+                total+=w;
+                scene+=w*Whole[u].rgb;
+                break;
+            }
+        }
+        SceneOut[p]=float4(total>0 ? scene/total : c,1);
+        if (countPixels) {
+            InterlockedAdd(PixelCount[int2(0,0)],1);
+            InterlockedAdd(PixelCount[int2(2,0)],1);
+        }
+        return;
+    }
     uint tag = Region[p>>3], kind = tag&255;
     if (kind!=3 && kind!=4 && tag>255) {
         int2 centre=8*(p>>3)+4;
@@ -524,6 +809,7 @@ void Remove(uint3 tid : SV_DispatchThreadID) {
             [loop] for (int r=1;r<=reach;++r) {
                 int2 u = p+axis*r;
                 if (any(u<0) || any(u>=size)) break;
+                if (Solid[u]) continue;
                 float3 other = Whole[u].rgb;
                 float l = light(other);
                 [branch] if (kind==9) {

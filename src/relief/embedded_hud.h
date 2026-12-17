@@ -1,6 +1,8 @@
 #pragma once
 
+#include "core/hud_map.h"
 #include "relief/relief.h"
+#include <initializer_list>
 #include <optional>
 
 namespace sj3d {
@@ -13,22 +15,43 @@ public:
     ID3D11ShaderResourceView* separate(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* whole,
                                      ID3D11ShaderResourceView* depth, bool reversed, uint64_t id);
     void restore(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* whole, const ReliefRenderer& eyes);
-    void reset() { ready_ = pending_ = false; }
-    // At most one asynchronous 8-byte sample per journal interval.
+    // A picture shown flat. Only follow what stays still: nothing is removed.
+    void observe(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* whole, uint64_t id);
+    void reset() { ready_ = pending_ = known_ = false; }
+    // Applied to the next picture. Kept until the size of the picture changes.
+    void load_map(const HudMap& map);
+    // Asks for a copy, then returns it when it is there. Never waits.
+    std::optional<HudMap> take_map(ID3D11DeviceContext* ctx);
+    // At most one asynchronous 16-byte sample per journal interval.
     std::optional<UINT> sample(ID3D11DeviceContext* ctx);
     UINT stationary_sample() const { return stationary_count_; }
+    // Recognised because the depth behind them changed and they did not.
+    UINT solid_sample() const { return solid_count_; }
     uint64_t sample_id() const { return sample_id_; }
     const Texture& scene() const { return scene_; }
 
 private:
+    size_t cell(UINT tile_x, UINT tile_y) const;
+    void fit(ID3D11ShaderResourceView* whole, uint64_t id);
+    void scan(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* whole, ID3D11ShaderResourceView* depth);
+    static void pass(ID3D11DeviceContext* ctx, ID3D11ComputeShader* cs, UINT x, UINT y,
+                     std::initializer_list<ID3D11ShaderResourceView*> inputs,
+                     std::initializer_list<ID3D11UnorderedAccessView*> outputs);
     ComPtr<ID3D11Device> device_;
-    ComPtr<ID3D11ComputeShader> scan_, regions_, join_, remove_, restore_;
+    ComPtr<ID3D11ComputeShader> scan_, regions_, join_, remove_, restore_,
+        compare_, learn_, gather_, shape_;
     ComPtr<ID3D11Buffer> params_;
-    Texture evidence_[2], region_, labels_, scene_, count_, positions_;
-    UINT stationary_count_ = 0;
+    Texture evidence_[2], region_, labels_, scene_, count_, positions_,
+        ink_, behind_, anchors_, near_, solid_, shift_, map_[2];
+    ComPtr<ID3D11Texture2D> map_copy_;
+    std::optional<HudMap> loaded_;      // to send to the card
+    UINT mapped_ = 0;
+    bool copying_ = false;
+    UINT stationary_count_ = 0, solid_count_ = 0, tick_ = 0;
     ComPtr<ID3D11Texture2D> staging_;
     UINT width_ = 0, height_ = 0, zw_ = 0, zh_ = 0, previous_ = 0;
-    bool ready_ = false, reversed_ = false, pending_ = false;
+    // ready: the scene of picture id_ was rebuilt. known: there is a past to compare with.
+    bool ready_ = false, reversed_ = false, pending_ = false, known_ = false;
     uint64_t id_ = 0, sample_id_ = 0;
 };
 

@@ -112,6 +112,80 @@ TEST(bridge_newest_wins) {
     CHECK(!b.consumer.acquire(b.engine.ctx.Get(), f));
 }
 
+TEST(bridge_regional_engine_prefers_a_recent_verified_original) {
+    Pair b(L"test_verified");
+    LARGE_INTEGER hz;
+    QueryPerformanceFrequency(&hz);
+    const auto ms = [&](double t) { return int64_t(t * double(hz.QuadPart) / 1000.0); };
+    const Picture live = picture(b.game, 64, 36, 5), flat = picture(b.game, 64, 36, 80);
+    const int64_t start = ms(1000);
+    // Every picture keeps its own colour, depth and time, whichever is taken.
+    const auto send = [&](uint64_t id, bool depth, double at) {
+        const Picture& p = depth ? live : flat;
+        const auto sent = b.producer.publish(b.game.ctx.Get(), p.color.tex.Get(),
+                                             depth ? p.depth.srv.Get() : nullptr,
+                                             {id, start + ms(at), true});
+        CHECK_MSG(sent == Publish::Done, "picture %d: %d %s", int(id), int(sent),
+                  b.producer.last_error().c_str());
+    };
+    const auto take = [&](uint64_t id, bool depth) {
+        finish(b.game);
+        BridgeFrame f;
+        CHECK(b.consumer.acquire(b.engine.ctx.Get(), f, kWait));
+        CHECK_MSG(f.info.frame_id == id && f.info.flat == !depth, "wanted %d, got %d flat %d",
+                  int(id), int(f.info.frame_id), int(f.info.flat));
+        if (f.info.frame_id == id && depth) CHECK(same(b.engine, f, live));
+        // The slots handed back in this burst stay protected until the engine's
+        // card has read them: without this, the game rightly skips a picture.
+        finish(b.engine);
+    };
+    // Without the opt-in, the newest one, as always.
+    send(1, true, 0); send(2, false, 9);
+    take(2, false);
+    b.consumer.regional_depth(true);
+    // While flat is shown, a lone verified picture would only be a flash.
+    send(3, true, 12); send(4, false, 18);
+    take(4, false);
+    // Relief starts on the newest original only.
+    send(5, true, 20);
+    take(5, true);
+    // It is then carried on by the newest verified one, not the first; then
+    // never by one older than it.
+    send(6, true, 25); send(7, true, 30); send(8, false, 40); send(9, false, 50);
+    take(7, true);
+    take(9, false);
+    BridgeFrame none;
+    CHECK(!b.consumer.acquire(b.engine.ctx.Get(), none));
+    // The flat one shown ended the relief: what follows has to start again.
+    send(10, true, 55); send(11, false, 60);
+    take(11, false);
+    // A verified newest one is still the best, and carries on over and over.
+    send(12, true, 65); send(13, true, 70);
+    take(13, true);
+    send(14, true, 80); send(15, false, 85);
+    take(14, true);
+    send(16, true, 90); send(17, false, 95);
+    take(16, true);
+    // Too old, or dated after the flat one: the past is not shown for the present.
+    send(18, true, 100); send(19, false, 131);
+    take(19, false);
+    send(20, true, 140);
+    take(20, true);
+    send(21, true, 160); send(22, false, 150);
+    take(22, false);
+    // Verified and already presented: it cannot come back.
+    send(23, true, 200);
+    take(23, true);
+    send(24, false, 210);
+    take(24, false);
+    // The opt-in is withdrawn with the engine's regional reader.
+    b.consumer.regional_depth(false);
+    send(25, true, 220);
+    take(25, true);
+    send(26, true, 225); send(27, false, 230);
+    take(27, false);
+}
+
 TEST(bridge_a_held_picture_never_stalls_the_game) {
     Pair b(L"test_held");
     const Picture held = picture(b.game, 256, 144, 9);

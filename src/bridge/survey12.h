@@ -2,7 +2,11 @@
 
 #include <d3d12.h>
 #include <wrl/client.h>
+#include "bridge/corner_observer.h"
+#include "bridge/scout_channel.h"
+#include "bridge/witness_worker.h"
 #include "core/layer_analysis.h"
+#include "core/depth_signals.h"
 
 namespace sj3d {
 
@@ -38,6 +42,7 @@ struct DepthProbe12 {
 struct DepthResult12 {
     uint64_t token=0;
     LayerAnalysis geometry;
+    std::optional<DepthSignals> signals;
 };
 
 // A single asynchronous measurement at a time. Never expose a trial depth to
@@ -46,13 +51,19 @@ class Survey12 {
 public:
     bool record(ID3D12Device* device, ID3D12GraphicsCommandList* list, const DepthProbe12& probe,
                 ID3D12Resource* colour, ID3D12Resource* alpha, ID3D12Resource* ready_depth,
-                bool separate_colour_copy=false);
+                bool separate_colour_copy=false, ColorSpace space=ColorSpace::Sdr);
     void submitted(uint64_t fence) { pending_=fence; }
     void discard_completed(uint64_t fence) {
         if (pending_==fence) { pending_=0; source_.Reset(); }
     }
     bool pending() const { return pending_!=0; }
-    std::optional<DepthResult12> poll(ID3D12Fence* fence);
+    uint64_t pending_fence() const { return pending_; }
+    // The same grid also goes to `witnesses`, when it has nothing else to do.
+    std::optional<DepthResult12> poll(ID3D12Fence* fence,WitnessWorker* witnesses=nullptr);
+    CornerSample inspect_corner(CornerObserver& observer,const DepthSignals& signal,bool blocked,
+                                ProbeChannel* output,ProbeTag tag);
+    // The grid of the last poll, for whoever asks. Before inspect_corner.
+    void scout(ScoutChannel& output,ProbeTag tag) const;
 
 private:
     template<class T> using Ptr=Microsoft::WRL::ComPtr<T>;
@@ -62,6 +73,7 @@ private:
     Ptr<ID3D12DescriptorHeap> heap_;
     Ptr<ID3D12Resource> grid_,readback_,scratch_,source_;
     uint64_t pending_=0,token_=0;
+    bool completed_=false;
     bool disabled_=false,reversed_=false,alpha_=false;
 };
 } // namespace sj3d

@@ -87,7 +87,15 @@ bool BridgeConsumer::connect(ID3D11Device5* device, const std::wstring& name,
     }
 }
 
+void BridgeConsumer::regional_depth(bool enable) {
+    regional_=enable && in_charge();
+    if(!shared_ || !engine_)return;
+    if(regional_)InterlockedExchange(&shared_->regional_engine,LONG(engine_generation()));
+    else InterlockedCompareExchange(&shared_->regional_engine,0,LONG(engine_generation()));
+}
+
 void BridgeConsumer::disconnect() {
+    if(regional_)regional_depth(false);
     drop_textures();
     if (shared_) {
         // Only if the place is still ours.
@@ -157,6 +165,7 @@ void BridgeConsumer::drop_textures() {
     generation_ = 0;
     held_ = -1;
     last_ = read_value_ = 0;
+    last_live_ = false;
 }
 
 // Our slot goes back to the game, once our card is done reading it.
@@ -227,6 +236,36 @@ bool BridgeConsumer::open_textures(uint32_t generation) {
     return true;
 }
 
+// The game makes several pictures for one that is shown: the newest may be flat
+// when another, finished since the last one shown, has its own verified depth.
+// That one is shown whole, with its own colour, but only to carry on the relief
+// already on the screen: alone between flat ones, it would be a flash. Taking the slot afterwards fails
+// if the game has written over it since `word` was read.
+void BridgeConsumer::prefer_verified(int& chosen, SlotWord& chosen_word,
+                                     uint64_t finished) const {
+    const auto live = [&](const SlotState& slot) {
+        return !slot.flat || excluded_tile(slot.flat, true, true);
+    };
+    const SlotState& last = shared_->slot[chosen];
+    if (live(last)) return;
+    const int64_t shown_at = last.qpc;
+    LARGE_INTEGER f;
+    QueryPerformanceFrequency(&f);
+    uint64_t written = last_;
+    for (int i = 0; i < kSlots; ++i) {
+        SlotState& slot = shared_->slot[i];
+        const SlotWord word = peek(slot);
+        if (word.owner != Owner::Nobody || word.written <= written ||
+            word.written > finished || word.generation != (generation_ & 0xFFFF) || !live(slot))
+            continue;
+        const int64_t age = shown_at - slot.qpc;
+        if (age < 0 || age * 1000 > int64_t(kVerifiedAgeMs) * f.QuadPart) continue;
+        chosen = i;
+        chosen_word = word;
+        written = word.written;
+    }
+}
+
 bool BridgeConsumer::acquire(ID3D11DeviceContext4* ctx, BridgeFrame& out,
                              uint32_t timeout_ms) {
     if (!in_charge()) return false;
@@ -255,6 +294,7 @@ bool BridgeConsumer::acquire(ID3D11DeviceContext4* ctx, BridgeFrame& out,
                 newest_word = word;
             }
         }
+        if (newest >= 0 && regional_ && last_live_) prefer_verified(newest, newest_word, finished);
         if (newest >= 0) {
             if (!swap_owner(shared_->slot[newest], newest_word,
                             {newest_word.written, Owner::Engine, generation_}))
@@ -273,7 +313,10 @@ bool BridgeConsumer::acquire(ID3D11DeviceContext4* ctx, BridgeFrame& out,
             out.info.frame_id = slot.frame_id;
             out.info.qpc = slot.qpc;
             out.info.reversed_depth = slot.reversed_depth != 0;
-            out.info.flat = slot.flat != 0;
+            out.info.excluded_region = excluded_tile(slot.flat,regional_,true);
+            out.info.double_exclusion = two_regions(out.info.excluded_region);
+            out.info.flat = slot.flat != 0 && !out.info.excluded_region;
+            last_live_ = !out.info.flat;
             out.info.own_from = slot.own_from;
             out.info.own_to = slot.own_to;
             out.info.color_space = ColorSpace(slot.color_space);

@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 470" width="1200" height="470" role="img" aria-labelledby="t d" font-family="'Segoe UI',Helvetica,Arial,sans-serif">
+<title id="t">Stereo strength and convergence, seen from above</title>
+<desc id="d">Two eyes look at a screen. A blue ball appears behind it and an orange ball in front of it. Strength stretches the distance between them. Convergence moves both together towards or away from the viewer.</desc>
+<defs>
+<linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1a2268"/><stop offset="1" stop-color="#4a3fae"/></linearGradient>
+<radialGradient id="ora" cx=".35" cy=".3" r=".8"><stop offset="0" stop-color="#ffc27a"/><stop offset=".55" stop-color="#ff7a1a"/><stop offset="1" stop-color="#c93a08"/></radialGradient>
+<radialGradient id="blu" cx=".35" cy=".3" r=".8"><stop offset="0" stop-color="#a6dcff"/><stop offset=".55" stop-color="#2a9df4"/><stop offset="1" stop-color="#1258b8"/></radialGradient>
+<marker id="at" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#67f0d2"/></marker>
+<marker id="ad" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#a9b6d6"/></marker>
+</defs>
+<rect width="1200" height="470" rx="22" fill="#0b1226"/>
+<text x="290" y="50" font-size="22" fill="#67f0d2" text-anchor="middle" font-weight="600">Seen from above</text>
+<line x1="70" y1="230" x2="510" y2="230" stroke="#eef3ff" stroke-width="6"/>
+<text x="86" y="218" font-size="17" fill="#eef3ff" text-anchor="start" font-weight="400">your screen</text>
+<line x1="245" y1="408" x2="380" y2="110" stroke="#39a8ff" stroke-width="1.8" stroke-dasharray="6 5"/><circle cx="325.6" cy="230" r="5" fill="#39a8ff"/><line x1="335" y1="408" x2="380" y2="110" stroke="#39a8ff" stroke-width="1.8" stroke-dasharray="6 5"/><circle cx="361.9" cy="230" r="5" fill="#39a8ff"/>
+<line x1="245" y1="408" x2="254.9" y2="230" stroke="#ff8a2b" stroke-width="1.8" stroke-dasharray="6 5"/><circle cx="254.9" cy="230" r="5" fill="#ff8a2b"/><line x1="335" y1="408" x2="166.9" y2="230" stroke="#ff8a2b" stroke-width="1.8" stroke-dasharray="6 5"/><circle cx="166.9" cy="230" r="5" fill="#ff8a2b"/>
+<circle cx="380" cy="110" r="20" fill="url(#blu)"/>
+<circle cx="250" cy="318" r="24" fill="url(#ora)"/>
+<ellipse cx="245" cy="408" rx="17" ry="11" fill="#eef3ff"/><circle cx="245" cy="405" r="6.5" fill="#e0252f"/>
+<ellipse cx="335" cy="408" rx="17" ry="11" fill="#eef3ff"/><circle cx="335" cy="405" r="6.5" fill="#19c3e6"/>
+<text x="412" y="104" font-size="17" fill="#39a8ff" text-anchor="start" font-weight="400">behind the screen</text>
+<text x="412" y="126" font-size="15" fill="#a9b6d6" text-anchor="start" font-weight="400">like a window</text>
+<text x="70" y="322" font-size="17" fill="#ff8a2b" text-anchor="start" font-weight="400">in front of it</text>
+<text x="70" y="344" font-size="15" fill="#a9b6d6" text-anchor="start" font-weight="400">in the room</text>
+<text x="290" y="446" font-size="16" fill="#a9b6d6" text-anchor="middle" font-weight="400">Dots: where each eye must see the ball on the screen</text>
+<line x1="590" y1="40" x2="590" y2="440" stroke="#2c3a66" stroke-width="2"/>
+<text x="895" y="50" font-size="20" fill="#67f0d2" text-anchor="middle" font-weight="600">Stereo strength: how deep the world is</text>
+<rect x="630" y="66" width="240" height="128" rx="14" fill="#131c38" stroke="#2c3a66" stroke-width="1.5"/><line x1="648" y1="130" x2="852" y2="130" stroke="#eef3ff" stroke-width="4"/><circle cx="712" cy="144" r="13" fill="url(#ora)"/><circle cx="790" cy="116" r="9" fill="url(#blu)"/><text x="750" y="218" font-size="16" fill="#a9b6d6" text-anchor="middle" font-weight="400">low: a shallow box</text>
+<rect x="920" y="66" width="240" height="128" rx="14" fill="#131c38" stroke="#2c3a66" stroke-width="1.5"/><line x1="938" y1="130" x2="1142" y2="130" stroke="#eef3ff" stroke-width="4"/><circle cx="1002" cy="170" r="13" fill="url(#ora)"/><circle cx="1080" cy="88" r="9" fill="url(#blu)"/><text x="1040" y="218" font-size="16" fill="#a9b6d6" text-anchor="middle" font-weight="400">high: near is nearer, far is farther</text>
+<text x="895" y="266" font-size="20" fill="#67f0d2" text-anchor="middle" font-weight="600">Convergence: which distance sits on the screen</text>
+<rect x="630" y="282" width="240" height="128" rx="14" fill="#131c38" stroke="#2c3a66" stroke-width="1.5"/><line x1="648" y1="346" x2="852" y2="346" stroke="#eef3ff" stroke-width="4"/><circle cx="712" cy="344" r="13" fill="url(#ora)"/><circle cx="790" cy="310" r="9" fill="url(#blu)"/><text x="750" y="434" font-size="16" fill="#a9b6d6" text-anchor="middle" font-weight="400">near: the world goes behind the screen</text>
+<rect x="920" y="282" width="240" height="128" rx="14" fill="#131c38" stroke="#2c3a66" stroke-width="1.5"/><line x1="938" y1="346" x2="1142" y2="346" stroke="#eef3ff" stroke-width="4"/><circle cx="1002" cy="390" r="13" fill="url(#ora)"/><circle cx="1080" cy="346" r="9" fill="url(#blu)"/><text x="1040" y="434" font-size="16" fill="#a9b6d6" text-anchor="middle" font-weight="400">far: the world comes into the room</text>
+</svg>

@@ -8,6 +8,57 @@ using System.Text.RegularExpressions;
 using System.Windows.Threading;
 
 namespace SyPlay {
+    // A preference is evidence of configuration only. Some games store
+    // several vendor switches, even when only one can run on this adapter.
+    internal static class GameFrameGen {
+        static readonly Regex Shipping=new Regex(@"^([\p{L}\d_][\p{L}\d_ -]*)-Win64-Shipping\.exe$",
+            RegexOptions.IgnoreCase|RegexOptions.CultureInvariant);
+        static readonly Regex Flag=new Regex(
+            @"^\s*b(DLSS|FSR|XeSS)FrameGeneration\s*=\s*(True|False|1|0)\s*(?:[;#].*)?$",
+            RegexOptions.IgnoreCase|RegexOptions.CultureInvariant);
+        internal static bool Configured(string exe,string local) {
+            var match=Shipping.Match(Path.GetFileName(exe)??"");
+            if(!match.Success || String.IsNullOrEmpty(local)) return false;
+            foreach(var platform in new[]{"Windows","WindowsNoEditor"}) try {
+                string dir=local;
+                foreach(var part in new[]{match.Groups[1].Value,"Saved","Config",platform}) {
+                    dir=Path.Combine(dir,part);
+                    if(!Directory.Exists(dir)) break;
+                    if((File.GetAttributes(dir)&FileAttributes.ReparsePoint)!=0) return false;
+                }
+                if(!Directory.Exists(dir)) continue;
+                var file=new FileInfo(Path.Combine(dir,"GameUserSettings.ini"));
+                if(!file.Exists) continue;
+                if(file.Length>1024*1024 || (file.Attributes&FileAttributes.ReparsePoint)!=0) return false;
+                var enabled=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                bool settings=false;
+                foreach(string line in File.ReadLines(file.FullName)) {
+                    string text=line.Trim();
+                    if(text.StartsWith("[")) {
+                        settings=text.EndsWith("UserSettings]",StringComparison.OrdinalIgnoreCase);
+                        continue;
+                    }
+                    if(!settings) continue;
+                    var m=Flag.Match(text);
+                    if(!m.Success) continue;
+                    string value=m.Groups[2].Value;
+                    if(value=="1" || Games.Same(value,"True")) enabled.Add(m.Groups[1].Value);
+                    else enabled.Remove(m.Groups[1].Value);
+                }
+                return enabled.Count!=0;
+            } catch(IOException) {} catch(UnauthorizedAccessException) {} catch(System.Security.SecurityException) {}
+            return false;
+        }
+        internal static string Phase(string message) {
+            switch(message) {
+                case "SYPLAY GAME_FG LIKELY": return "game-fg-likely";
+                case "SYPLAY GAME_FG DEPTH_LOSS": return "game-fg-loss";
+                case "SYPLAY GAME_FG CLEAR": return "game-fg-clear";
+                default: return null;
+            }
+        }
+    }
+
     // A normal process exit can follow a fatal dialog. Describe only what
     // the bridge observed, without treating a menu or a quick exit as a crash.
     internal sealed class StartupHistory {
@@ -78,7 +129,7 @@ namespace SyPlay {
                 if(!text.Contains(@"\") && !text.Contains("/") &&
                    (text.StartsWith("shown ",StringComparison.Ordinal) || text.Contains("screen at ") ||
                     text.Contains("DXGI:") || text.Contains("LeiaSR") || text.Contains("AutoCalibrate") ||
-                    text.Contains("FrameGen") || text.Contains("Embedded HUD") || text.Contains("Native HUD") ||
+                    text.Contains("Game FG:") || text.Contains("FrameGen") || text.Contains("Embedded HUD") || text.Contains("Native HUD") ||
                     text.Contains("Layer analysis") || text.Contains("Stable 3D:") || text.Contains("depth survey:"))) {
                     history.Recent.Enqueue(line);
                     if(history.Recent.Count>12) history.Recent.Dequeue();
@@ -120,6 +171,7 @@ namespace SyPlay {
         readonly Process engine = new Process();
         readonly DispatcherTimer watchdog;
         readonly Action startSource;
+        const string DepthPrefix="SYPLAY DEPTH STATUS ";
         const string StablePrefix="SYPLAY DEPTH STABLE ";
         readonly Action<string> stable;
         bool started, connected, reported, stopping, ended;
@@ -138,7 +190,8 @@ namespace SyPlay {
             engine.StartInfo.RedirectStandardError=true;
             engine.OutputDataReceived+=(s,e)=> {
                 if (e.Data=="SYPLAY READY" || e.Data=="SYPLAY CONNECTED" ||
-                    e.Data=="SYPLAY FRAMEGEN UNAVAILABLE" ||
+                    e.Data=="SYPLAY FRAMEGEN UNAVAILABLE" || GameFrameGen.Phase(e.Data)!=null ||
+                    (e.Data!=null && e.Data.StartsWith(DepthPrefix,StringComparison.Ordinal)) ||
                     (e.Data!=null && e.Data.StartsWith(StablePrefix,StringComparison.Ordinal)) ||
                     (e.Data!=null && e.Data.StartsWith(CalibrationUpdate.Prefix,StringComparison.Ordinal)))
                     ui.BeginInvoke(new Action(()=>Receive(e.Data)));
@@ -172,6 +225,8 @@ namespace SyPlay {
                 connected=true;
                 update("connected");
             }
+            else if(connected && line.StartsWith(DepthPrefix,StringComparison.Ordinal))
+                update("depth:"+line.Substring(DepthPrefix.Length));
             else if(connected && line.StartsWith(StablePrefix,StringComparison.Ordinal)) {
                 int pid;
                 if(!reported && stable!=null && Int32.TryParse(line.Substring(StablePrefix.Length),
@@ -189,6 +244,7 @@ namespace SyPlay {
                     stable(path);
                 }
             }
+            else if(connected && GameFrameGen.Phase(line)!=null) update(GameFrameGen.Phase(line));
             else if (line=="SYPLAY FRAMEGEN UNAVAILABLE") update("framegen-unavailable");
             else if(started && calibration!=null) {
                 var p=CalibrationUpdate.Parse(line);
@@ -236,6 +292,12 @@ namespace SyPlay {
 
         public static ProcessStartInfo GameStart(Game game) {
             if(game==null || !game.Eligible || !Games.IsGame(game.Exe)) throw new FileNotFoundException();
+            if(game.Standalone) {
+                if(!Games.StillEligible(game)) throw new InvalidOperationException();
+                return new ProcessStartInfo(game.Exe) {
+                    UseShellExecute=false,WorkingDirectory=Path.GetDirectoryName(game.Exe)
+                };
+            }
             uint id;
             if(!UInt32.TryParse(game.SteamId,out id) || id==0) throw new InvalidOperationException();
             return new ProcessStartInfo("steam://rungameid/"+id) {

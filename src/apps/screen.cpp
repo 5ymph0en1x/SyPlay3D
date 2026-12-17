@@ -1,6 +1,9 @@
 #include "apps/screen.h"
 
 #include "apps/nvidia_mode.h"
+#include "apps/edid.h"
+
+#include <bcrypt.h>
 #include "core/paths.h"
 
 #include <algorithm>
@@ -19,16 +22,47 @@ const wchar_t* note_path() {
     return file.c_str();
 }
 
-unsigned long long monitor_id(const wchar_t* device) {
+unsigned long long monitor_id(const wchar_t* device, DISPLAY_DEVICEW* info = nullptr) {
     DISPLAY_DEVICEW monitor = {};
     monitor.cb = sizeof monitor;
     if (!EnumDisplayDevicesW(device, 0, &monitor, EDD_GET_DEVICE_INTERFACE_NAME) ||
         !monitor.DeviceID[0]) return 0;
+    if (info) *info = monitor;
     // Keep hardware paths out of settings and the command line.
     unsigned long long id = 14695981039346656037ull;
     for (const wchar_t* p = monitor.DeviceID; *p; ++p) id = (id ^ *p) * 1099511628211ull;
     return id;
 }
+
+// Bind the registry read to the exact active interface, never the first device
+// with this manufacturer/model. Disconnected instances can remain for years.
+std::string fingerprint(const Screen& s) {
+    DISPLAY_DEVICEW monitor{};
+    if (!s.identity || monitor_id(s.device,&monitor) != s.identity ||
+        !(monitor.StateFlags & DISPLAY_DEVICE_ACTIVE)) return {};
+    std::wstring name = monitor.DeviceID;
+    const auto suffix = name.find(L"#{");
+    if (!name.starts_with(L"\\\\?\\DISPLAY#") || suffix == std::wstring::npos) return {};
+    name = name.substr(4,suffix-4);
+    std::replace(name.begin(),name.end(),L'#',L'\\');
+    const auto path = L"SYSTEM\\CurrentControlSet\\Enum\\" + name + L"\\Device Parameters";
+    unsigned char bytes[128*256], digest[32];
+    DWORD size = sizeof bytes;
+    if (RegGetValueW(HKEY_LOCAL_MACHINE,path.c_str(),L"EDID",RRF_RT_REG_BINARY,
+                     nullptr,bytes,&size) != ERROR_SUCCESS || !valid_edid({bytes,size}) ||
+        !BCRYPT_SUCCESS(BCryptHash(BCRYPT_SHA256_ALG_HANDLE,nullptr,0,bytes,size,digest,sizeof digest)))
+        return {};
+    constexpr char hex[] = "0123456789ABCDEF";
+    std::string key;
+    for (auto b : digest) {
+        key += hex[b >> 4];
+        key += hex[b & 15];
+    }
+    return key;
+}
+
+constexpr wchar_t repair_lock[] = L"Local\\SyPlay3D.packing";
+constexpr wchar_t engine_lock[] = L"Local\\SyLCJeux3D.engine";
 
 bool same_timing(const DEVMODEW& a, const DEVMODEW& b) {
     return a.dmPelsWidth == b.dmPelsWidth && a.dmPelsHeight == b.dmPelsHeight &&
@@ -97,6 +131,36 @@ std::vector<Screen> screens() {
     return all;
 }
 
+std::vector<std::string> display_keys(const std::vector<Screen>& all) {
+    std::vector<std::string> keys(all.size());
+    // GDI enumerates a cloned desktop once. Count physical paths as well.
+    UINT32 n = 0, m = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS,&n,&m) != ERROR_SUCCESS) return keys;
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(n);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(m);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS,&n,paths.data(),&m,modes.data(),nullptr)
+        != ERROR_SUCCESS || n != all.size()) return keys;
+    for (UINT32 i = 0; i < n; ++i) {
+        if (!paths[i].targetInfo.targetAvailable) return keys;
+        const auto& a = paths[i].sourceInfo;
+        for (UINT32 j = 0; j < i; ++j) {
+            const auto& b = paths[j].sourceInfo;
+            if (a.id == b.id && a.adapterId.HighPart == b.adapterId.HighPart &&
+                a.adapterId.LowPart == b.adapterId.LowPart) return keys;
+        }
+    }
+    std::vector<std::string> hashes;
+    for (const auto& screen : all) hashes.push_back(fingerprint(screen));
+    for (size_t i = 0; i < all.size(); ++i) {
+        if (std::count(hashes.begin(),hashes.end(),hashes[i]) != 1 ||
+            std::count_if(all.begin(),all.end(),[&](const Screen& s) {
+                return s.identity == all[i].identity;
+            }) != 1) continue;
+        keys[i] = hashes[i];
+    }
+    return keys;
+}
+
 double true_rate(int hz) {
     return hz > 1 && ((hz + 1) % 24 == 0 || (hz + 1) % 30 == 0) ? (hz + 1) * 1000.0 / 1001.0
                                                               : double(hz);
@@ -127,12 +191,26 @@ bool set_mode(Screen& screen, DEVMODEW mode) {
     mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY |
                     DM_DISPLAYFLAGS;
     LONG r = ChangeDisplaySettingsExW(screen.device, &mode, nullptr, CDS_TEST, nullptr);
+    if (r == DISP_CHANGE_SUCCESSFUL && !screen.look()) return false;
     if (r == DISP_CHANGE_SUCCESSFUL)
         r = ChangeDisplaySettingsExW(screen.device, &mode, nullptr, CDS_UPDATEREGISTRY, nullptr);
     journal("%ls to %lux%lu at %lu Hz: %ld", screen.device, mode.dmPelsWidth, mode.dmPelsHeight,
             mode.dmDisplayFrequency, r);
     screen.look();
     return r == DISP_CHANGE_SUCCESSFUL;
+}
+
+// Reserve the journal before the first actual display change. Exclusive
+// creation protects an outstanding loan, including a partially written note.
+bool write_note(const Screen& screen, const DEVMODEW& desktop) {
+    std::filesystem::create_directories(captures());
+    std::FILE* note = _wfopen(note_path(), L"wbx");
+    if (!note) return false;
+    const int chars = std::fwprintf(note, L"%ls %lu %lu %lu %llu\n", screen.device,
+        desktop.dmPelsWidth, desktop.dmPelsHeight, desktop.dmDisplayFrequency, screen.identity);
+    if (!std::fclose(note) && chars > 0) return true;
+    DeleteFileW(note_path());
+    return false;
 }
 
 // What was borrowed, and from which screen.
@@ -150,7 +228,7 @@ bool read_note(wchar_t (&device)[32], int& w, int& h, int& hz, unsigned long lon
 void return_forgotten_mode() {
     // Held as long as this program runs: it says that an engine is at work.
     static HANDLE at_work = nullptr;
-    at_work = CreateMutexW(nullptr, FALSE, L"Local\\SyLCJeux3D.engine");
+    at_work = CreateMutexW(nullptr, FALSE, engine_lock);
     if (!at_work || GetLastError() == ERROR_ALREADY_EXISTS) return;
     wchar_t device[32] = L"";
     int w = 0, h = 0, hz = 0;
@@ -193,21 +271,7 @@ bool BorrowedMode::want(int width, int height, int hz) {
     wanted_ = mode;
     again_ = 0;
     if (same_timing(mode, screen_.mode)) return true;
-    if (!borrowed_) {
-        wchar_t device[32];
-        int w, h, at;
-        unsigned long long id;
-        if (read_note(device, w, h, at, id)) return false;
-        std::filesystem::create_directories(captures());
-        std::FILE* note = _wfopen(note_path(), L"wbx");
-        if (!note) return false;
-        const int chars = std::fwprintf(note, L"%ls %lu %lu %lu %llu\n", screen_.device,
-            before_.dmPelsWidth, before_.dmPelsHeight, before_.dmDisplayFrequency, screen_.identity);
-        if (std::fclose(note) || chars <= 0) {
-            DeleteFileW(note_path());
-            return false;
-        }
-    }
+    if (!borrowed_ && !write_note(screen_,before_)) return false;
     if (!set_mode(screen_, mode)) {
         std::printf("the screen refused %dx%d at %d Hz\n", width, height, hz);
         if (!borrowed_) DeleteFileW(note_path());
@@ -224,6 +288,7 @@ bool BorrowedMode::has(int width, int height, int hz) const {
 }
 
 bool BorrowedMode::create(int width, int height, int hz) {
+    if (screen_.main || !screen_.identity || !screen_.look()) return false;
     if (has(width, height, hz)) return true;
     const PackedTiming* timing = packed_timing(width, height, hz);
     std::string err = "not an HDMI frame-packing format";
@@ -232,9 +297,49 @@ bool BorrowedMode::create(int width, int height, int hz) {
             made ? "created" : "not created: ", made ? "" : err.c_str());
     if (!made) std::printf("the mode could not be created: %s\n", err.c_str());
     // The driver leaves the screen as it likes.
-    screen_.look();
-    if (!same_timing(screen_.mode, before_)) set_mode(screen_, before_);
-    return made && has(width, height, hz);
+    if (!screen_.look()) return false;
+    if (!same_timing(screen_.mode, before_) && !set_mode(screen_, before_)) return false;
+    return made && same_timing(screen_.mode, before_) && has(width, height, hz);
+}
+
+bool packing_in_progress() {
+    HANDLE other = OpenMutexW(SYNCHRONIZE,FALSE,repair_lock);
+    if (!other) return GetLastError() != ERROR_FILE_NOT_FOUND;
+    CloseHandle(other);
+    return true;
+}
+
+int restore_packing(const std::string& id, const std::string& key, const std::string& rates) {
+    if (key.size() != 64 || (rates != "24" && rates != "50" && rates != "both")) return 2;
+    // Dedicated, short-lived process. Hold both locks through driver rollback
+    // and verification. Never recover an unrelated session during discovery.
+    if (!CreateMutexW(nullptr,FALSE,repair_lock) || GetLastError() == ERROR_ALREADY_EXISTS ||
+        !CreateMutexW(nullptr,FALSE,engine_lock) || GetLastError() == ERROR_ALREADY_EXISTS ||
+        std::filesystem::exists(note_path())) return 3;
+    DEVMODEW desktop{};
+    for (int hz : {24,50}) {
+        if (rates != "both" && rates != std::to_string(hz)) continue;
+        auto all = screens();
+        const auto keys = display_keys(all);
+        auto it = std::find(keys.begin(),keys.end(),key);
+        if (it == keys.end()) return 3;
+        auto& s = all[size_t(it-keys.begin())];
+        if (s.main || !s.identity || id != std::to_string(s.identity) || !s.look() ||
+            s.height() > s.width() || s.mode.dmBitsPerPel != 32) return 3;
+        if (!desktop.dmSize) desktop = s.mode;
+        if (!same_timing(s.mode,desktop)) return 3;
+        const int w = hz == 24 ? 1920 : 1280, h = hz == 24 ? 2205 : 1470;
+        BorrowedMode mode(s);
+        if (mode.has(w,h,hz)) continue;
+        if (!write_note(s,desktop)) return 3;
+        const bool ok = mode.create(w,h,hz);
+        if (!s.look() || !same_timing(s.mode,desktop)) return 9;
+        if (!DeleteFileW(note_path())) return 9;
+        if (!ok) return 4;
+        std::printf("verified %dx%d at %d Hz, desktop %dx%d at %d Hz\n",
+                    w,h,hz,s.width(),s.height(),s.hz());
+    }
+    return 0;
 }
 
 bool BorrowedMode::watch(bool* available) {

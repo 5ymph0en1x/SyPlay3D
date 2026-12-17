@@ -33,6 +33,13 @@ public:
     // Is an engine there to take the next picture? Everything the capture costs
     // the game can be spared when not.
     bool wanted();
+    LONG64 producer_id() const { return id_; }
+    uint32_t engine_generation() const { return seen_engines_; }
+    bool regional_requested() const {
+        return shared_ && seen_engines_ && uint32_t(InterlockedCompareExchange(
+            &shared_->regional_engine,0,0))==seen_engines_ &&
+            engine_count(read_word(shared_->engine))==seen_engines_;
+    }
 
     // The engine wants to know how the next picture is made (see protocol.h).
     bool diary_asked() const;

@@ -4,6 +4,8 @@
 // engine reads the newest picture that is FINISHED: a demanding game runs its
 // processor several pictures ahead of its graphics card, so the newest picture
 // published is usually not finished, and may never be at the moment one looks.
+// (An engine that reads regional depths may take a slightly older one instead,
+// see BridgeConsumer::kVerifiedAgeMs.)
 // The game writes over the oldest picture, but never over one the engine reads,
 // one the card has not finished, or the newest finished one: when nothing else
 // is left, it skips the picture. Neither side ever waits for the other.
@@ -17,6 +19,7 @@
 #include <windows.h>
 
 #include <cstdint>
+#include <cstddef>
 #include <string>
 
 #include "core/color_space.h"
@@ -39,6 +42,8 @@ struct FrameInfo {
     float own_from = 0.0f, own_to = 0.0f;
     bool flat = false;             // no scene in it (menu, film): no depth came
     ColorSpace color_space = ColorSpace::Sdr;
+    uint32_t excluded_region = 0; // current 4x3 mask only
+    bool double_exclusion = false; // only the separate checked encoding may set this
 };
 
 // What comes with a picture to tell its interface from its scene.
@@ -75,6 +80,9 @@ struct CaptureStats {
 struct BridgeShared {
     uint32_t magic, version;       // first in every version
     uint32_t producer_pid;
+    // Previously unused alignment word in v9. Opt-in belongs to exactly
+    // one engine generation. An old consumer reads any masked slot as flat.
+    volatile LONG regional_engine;
     // Which of the game's captures feeds the bridge: a game may make a new device
     // before it lets the old one go. The last one to open wins.
     volatile LONG64 producer;
@@ -101,6 +109,29 @@ struct BridgeShared {
     uint32_t diary_size;
     char diary[kDiaryBytes];
 };
+
+static_assert(offsetof(BridgeShared,producer)==16 && sizeof(SlotState)==56);
+inline bool single_region(uint32_t mask) {
+    return mask && mask<=0xfff && !(mask&(mask-1));
+}
+inline bool two_regions(uint32_t mask) {
+    return mask && mask<=0xfff && single_region(mask&(mask-1));
+}
+// Only 0 means unconditionally valid. All other encodings fail closed
+// unless an opted-in reader verifies the marker, mask and its complement.
+inline uint32_t depth_status(bool flat,uint32_t mask,bool two=false) {
+    if(flat)return 1;
+    // The slot layout stays unchanged. An older reader sees flat.
+    if(two)return two_regions(mask)?0x6a000000u | ((mask^0xfffu)<<12) | mask:1;
+    if(mask && !single_region(mask))return 1;
+    return mask ? 0xb7000000u | ((mask^0xfffu)<<12) | mask : 0;
+}
+inline uint32_t excluded_tile(uint32_t status,bool opted_in,bool allow_two=false) {
+    const auto mask=status&0xfffu;
+    if(opted_in && allow_two && two_regions(mask) && status==depth_status(false,mask,true))
+        return mask;
+    return opted_in && single_region(mask) && status==depth_status(false,mask) ? mask : 0;
+}
 
 enum class Owner : uint32_t { Nobody, Game, Engine };
 

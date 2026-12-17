@@ -4,6 +4,7 @@
 
 #include <windows.h>
 
+#include <string>
 #include <vector>
 
 namespace sj3d {
@@ -28,6 +29,11 @@ struct Screen {
 
 // The main one first, then from left to right: the numbers stay the same.
 std::vector<Screen> screens();
+
+// Aligned with the inventory. No fingerprint for clones or ambiguous devices.
+std::vector<std::string> display_keys(const std::vector<Screen>& all);
+int restore_packing(const std::string& id, const std::string& key, const std::string& rates);
+bool packing_in_progress();
 
 // What a rate that Windows rounds down stands for: 23 is 24000/1001.
 double true_rate(int hz);
@@ -58,7 +64,7 @@ public:
     bool has(int width, int height, int hz) const;
 
     // Asks the NVIDIA driver for a frame-packing mode the screen lacks: it blinks for
-    // some seconds and is put back as it was. Only on the player's own order.
+    // some seconds and is put back as it was. Requires an explicit request or a saved approval.
     bool create(int width, int height, int hz);
 
     // Something else may have changed it since: put back, at most three times.

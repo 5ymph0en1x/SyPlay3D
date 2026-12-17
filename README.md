@@ -2,9 +2,11 @@
 
 ![Illustration of a projector casting a midnight skyline, with an orange sphere floating into the room and a blue one in the distance](docs/images/syplay3d-cinema.png)
 
-**Give a Steam game a second eye.** SyPlay3D uses the depth your game already renders to build a view for each eye. Play on a 3D projector, TV or compatible glasses-free display. Got red/cyan glasses? [Try a real frame right here](#try-it-in-3d).
+**Give your game a second eye.** SyPlay3D uses the depth your game already renders to build a view for each eye. Play on a 3D projector, TV or compatible glasses-free display. Got red/cyan glasses? [Try a real frame right here](#try-it-in-3d).
 
-[Releases](https://github.com/5ymph0en1x/SyPlay3D/releases) · [Quick start](#quick-start) · [Game support](#what-can-i-play) · [War stories](#war-stories) · [Under the hood](docs/ARCHITECTURE.md) · [Build](docs/BUILDING.md) · [What’s new in 0.2.0](CHANGELOG.md)
+[Releases](https://github.com/5ymph0en1x/SyPlay3D/releases) · [Quick start](#quick-start) · [How it works, in pictures](#how-it-works-in-pictures) · [Game support](#what-can-i-play) · [War stories](#war-stories) · [Under the hood](docs/ARCHITECTURE.md) · [Build](docs/BUILDING.md) · [Release notes](CHANGELOG.md)
+
+> **New in 0.3.0.** Relief survives doorways, dark corridors and quick turns. Thin bars and contours stop shimmering. The interface is recognised the way your eye does it, and SyPlay3D remembers what it learned about each game. [Release notes](CHANGELOG.md)
 
 ## Why this exists
 
@@ -22,19 +24,72 @@ Try walking through a doorway. The frame should pass close by, the corridor shou
 
 ## Quick start
 
-**Windows 10 or 11 x64 · .NET Framework 4.8 · Steam · Direct3D 11 or 12 x64.** Use single-player games without anti-cheat. The launcher can detect some protected installations. It cannot certify every game.
+**Windows 10 or 11 x64 · .NET Framework 4.8 · single-player Direct3D 11 or 12 x64 games without anti-cheat.**
 
-1. Find `SyPlay3D-0.2.0-win64.zip` and its matching checksum under [Releases](https://github.com/5ymph0en1x/SyPlay3D/releases) when available. Extract the whole folder and open **SyPlay3D.exe**. The build is unsigned. GitHub’s source archives need a [local build](docs/BUILDING.md).
-2. Select your display and **Test 3D · 10 s**. For a projector or TV, extend the desktop and leave your monitor primary. The test works before you change a single game file.
-3. Pick an installed Steam game. Search by title or AppID, or select **Add Steam library** for a missing folder. **Official** means the SyPlay3D author verified this profile. **Local** means this PC learned it. A listing alone says nothing about compatibility.
-4. Close the game, choose **Prepare game for 3D** if offered and check the path. The Windows package includes both tested ReShade builds. Setup works offline and can reuse a compatible installation. Stop if a conflict is reported.
-5. Turn off in-game frame generation. Select **Play in 3D**. If another launcher appears, start the game there too. **Stop 3D** leaves the game running.
+1. **Unzip and test.** Download the Windows x64 ZIP from [Releases](https://github.com/5ymph0en1x/SyPlay3D/releases), extract the whole folder and open **SyPlay3D.exe**. Pick your display and press **Test 3D · 10 s**. No game file is touched.
+2. **Prepare your game once.** Steam games appear by themselves. Use **Add folder** for the others. With the game closed, choose **Prepare game for 3D** and check the path.
+3. **Play in 3D.** Turn off frame generation in the game, press **Play in 3D** and walk around. SyPlay3D finds the depth, sets the convergence and learns the interface while you play.
 
-**3D can start on the first usable scene.** AutoCalibrate learns in the background. Move through different rooms or look outdoors. It looks for 16 distinct usable views in up to 60 samples. Looking at the same wall for a minute makes you an expert on the wall. It still counts as one view.
+That is all. There is no shader to pick, no depth buffer to hunt for and no slider you have to understand first.
 
-![SyPlay3D 0.2.0 in English, with Steam game selection, display format and stereo depth controls](docs/images/launcher.png)
+![SyPlay3D 0.3.0 in English, with game selection, display format and stereo depth controls](docs/images/launcher.png)
+
+<details>
+<summary><b>Good to know before the first game</b></summary>
+
+- **The display.** For a projector or TV, extend the desktop and leave your monitor primary.
+- **The download.** The build is unsigned. Compare its SHA-256 with the checksum next to it. GitHub’s source archives need a [local build](docs/BUILDING.md).
+- **The setup.** It works offline, includes both tested ReShade builds and can reuse a compatible installation. The launcher can detect some protected games. It cannot certify every one. Stop if a conflict is reported.
+- **Updating.** With the game closed, choose **Manage → Update capture add-on** when offered. ReShade, its mode and your learned profile stay in place.
+- **Outside Steam.** SyPlay3D launches the selected EXE directly. If a game has several, check **Manage → Game executable**. Some games still need their store client. **Manage → Forget** removes a folder from the list and keeps its files.
+- **Badges.** **Official** means the SyPlay3D author verified this profile. **Local** means this PC learned it. A listing alone says nothing about compatibility.
+- **Frame generation warning.** A saved option can be dormant and a repeated frame can have another cause. If depth drops, switch frame generation off in the game and retry the same scene. You can keep upscaling on. SyPlay3D leaves the game’s configuration alone.
+
+</details>
 
 [Player guide](docs/beta/README.txt) · [Report a problem](CONTRIBUTING.md)
+
+## How it works, in pictures
+
+Stereo 3D has a reputation for being complicated. Most of it fits in four drawings.
+
+### One picture becomes two
+
+![Diagram. The game gives a picture and its depth. SyPlay3D builds a left and a right view, lays the interface back on top and sends both to the display](docs/images/how-it-works.svg)
+
+Your eyes sit a few centimetres apart, so each sees near things in a slightly different place. The game already knows how far away everything is. SyPlay3D uses that depth to move each surface by the right amount for each eye. **The game draws its picture once**, as usual.
+
+### Strength and convergence are two different things
+
+![Diagram seen from above. One ball floats in front of the screen, another sits behind it. Strength stretches the distance between them, convergence moves both together](docs/images/strength-and-convergence.svg)
+
+- **Stereo strength** decides how deep the world is. More is not better. Start low and raise it until it feels natural.
+- **Convergence** decides which distance sits exactly on the screen. Nearer things come into the room, the rest goes behind the glass. SyPlay3D follows the scene for you. Use **Ctrl + Alt + ← / →** if you prefer to steer.
+
+### It knows your interface from the world
+
+![Diagram. A gauge keeps its colour while the scene behind it comes closer. SyPlay3D concludes that it belongs to the interface and remembers its place](docs/images/learning-the-interface.svg)
+
+A health bar cut in two by a passing wall is the fastest way to ruin 3D. So SyPlay3D watches what an eye would watch. When the scene behind something comes closer and that thing keeps its colour, it is the interface. Text, gauges and icons are then kept in one piece. Elements that let a lot of the scene show through can still escape.
+
+**What is learned stays learned.** With **AutoCalibrate** ticked, each game keeps a map of its interface and a note of where its depth was found. The next session starts from them, and every picture still has to confirm them. **Retrain** forgets them. It all stays on your PC, and no image is saved.
+
+### Sometimes flat is the right answer
+
+![Diagram. Depth contours that fit the picture give 3D. Shifted, upside-down or missing depth leaves the picture flat](docs/images/why-flat.svg)
+
+A game holds many depth buffers: shadows, mirrors, yesterday’s camera. SyPlay3D compares their contours with the picture and only trusts the one that fits. A menu, a film or a loading screen often has none. If you see **No depth**, walk into a real scene first. Nothing needs to be retrained.
+
+### What people often get wrong
+
+| You may have heard | What actually happens |
+| --- | --- |
+| “The game must support 3D.” | It only has to give a usable depth buffer. Many Direct3D 11 and 12 games do. |
+| “3D means things flying at my face.” | Most of the pleasure is behind the glass. Your screen becomes a window. |
+| “Both views are drawn by the game.” | The game draws one. SyPlay3D builds the pair and estimates what a near object was hiding. |
+| “I need to learn the settings.” | Walk around. AutoCalibrate looks for 16 different views. Staring at one wall counts as one. |
+| “Flat means it is broken.” | A flat picture beats a wrong pair. Depth comes back when it can be trusted. |
+| “Frame generation helps.” | Invented pictures have no depth of their own. Turn it off in the game. Upscaling is fine. |
 
 ## What can I play?
 
@@ -43,11 +98,19 @@ Try walking through a doorway. The frame should pass close by, the corridor shou
 | [Prey (2017)](profiles/Prey.ini) | **Official** · D3D11. Measured crosshair position. |
 | [Cyberpunk 2077](profiles/Cyberpunk2077.ini) | **Official** · D3D12. Dynamic convergence, curved HUD, objective markers and HDR-to-SDR settings. |
 | The Planet Crafter | Tested locally. The capture add-on can find a clean scene on an intermediate texture. |
-| StarRupture | Stereo observed in play. Depth continuity and foreground edges remain regression cases. |
+| Clive Barker’s Hellraiser: Revival | Played in stereo through doorways and dark corridors. Our toughest teacher for D3D12 depth. |
+| Valor Mortis | Played in stereo. Its interface was learned and saved in play. |
+| StarRupture | Played in stereo. Depth continuity and foreground edges remain regression cases. |
 | Hogwarts Legacy | Outdoor stereo observed. Some interiors lost depth. A command-list replay explains one case. A full in-game retest is still needed. |
 | Resident Evil Requiem | **Startup crash on the tested build**, including Capture only. If available, use **Manage → Startup diagnostics → Pause ReShade and SyPlay3D**, then launch from Steam. |
 
 Unverified games may work, render flat or fail to start. The three per-game modes are **Standard** (ReShade 6.8.0), **Compatibility** (6.9.0) and **Capture only** (6.9.0, effects runtime disabled). SyPlay3D remembers a mode after at least 60 original frames with depth over at least five seconds. A splash screen has yet to earn a passing grade.
+
+### When a game stays flat
+
+A menu can be perfectly flat. Walk into a detailed scene. If it stays flat, the launcher explains whether it found no usable scene, cannot safely copy depth, is still checking a candidate or saw the image and depth disagree. Wait for alignment before retraining. A new profile cannot create missing depth.
+
+**Capture limits.** A game that keeps its only scene depth in a compute-written texture without a usable depth-stencil view is outside the current capture path. Direct3D 12 also needs a single 2D slice and mip level with 1, 2, 4 or 8 samples. A flat frame alone cannot identify which limitation applies. [Read the diagnostic codes](docs/ARCHITECTURE.md#reading-a-depth-loss).
 
 ## Try it in 3D
 
@@ -59,6 +122,10 @@ This is a frame from the [synthetic test scene](shaders/scene.hlsl), rendered th
 
 ## Display formats
 
+![Diagram. Frame packing carries two full pictures. Side by side and top and bottom share one picture. Red and cyan mix both in the colours. LeiaSR weaves them into the panel](docs/images/display-formats.svg)
+
+Not sure which one to pick? On a 3D projector or TV, try frame packing first. If the picture appears doubled, your TV is waiting for you to choose its 3D mode in its own menu.
+
 | Output | Signal |
 | --- | --- |
 | HDMI frame packing | 1080p per eye at 24 Hz, or 720p per eye at 60 Hz with a 50 Hz fallback |
@@ -66,9 +133,27 @@ This is a frame from the [synthetic test scene](shaders/scene.hlsl), rendered th
 | Red/cyan anaglyph | Desktop window |
 | LeiaSR · experimental | Compatible glasses-free display at native resolution, vendor software and eye tracking required |
 
-The launcher offers existing modes. Selecting 60 Hz is explicit. Check the entire HDMI path, including any wireless link. Start with low stereo strength. Stop if viewing feels uncomfortable. The LeiaSR adapter ships in the same archive. Physical panel validation is still pending.
+The launcher lists the modes the driver actually exposes. Selecting 60 Hz is explicit. Check the entire HDMI path, including any wireless link. Start with low stereo strength. Stop if viewing feels uncomfortable. The LeiaSR adapter ships in the same archive. Physical panel validation is still pending.
+
+### When Windows gives your projector a new name
+
+Our Sony came back from a reconnect with a new Windows ID, the same EDID and precisely zero custom timings. Seven game profiles were pointing at a perfectly good projector that Windows insisted it had never met.
+
+SyPlay3D now remembers a fingerprint of the display’s EDID with the game’s format. A unique match can follow the projector to a new port. For [an explicitly registered NVIDIA output](docs/ARCHITECTURE.md#projector-recovery), the launcher also checks for missing frame-packing modes at startup, on **Refresh** and after an idle reconnect. The projector may blink as each approved timing is tested. The desktop returns to its previous mode. A side-by-side profile stays side by side.
 
 ## War stories
+
+### Hellraiser and the art of walking through a door
+
+A dark corridor, a doorway, and the world went flat for seconds. We blamed the depth. The depth was fine. The corridor was so dark that the colours had nothing left to say about it, and our sensor took silence for a no.
+
+You do not stop believing in a room because you blinked. So each new picture now has to be explained by **one single movement of the eye**. What it uncovers must have been hidden before: behind something nearer, or outside the frame. That is all that ever happens at a door. Agreement adds up, silence fades slowly, and [a contradiction ends it](src/core/conviction.h). We replayed the moments where it used to give up. Strict proof alone kept 6% of those pictures in relief. With this rule, 99%.
+
+Black is the exception we like best. During a fade, one depth map stayed 99.5% stable behind an image nobody could see. Even a monster that stands perfectly still needs to be visible.
+
+### The bar that could not decide where it was
+
+Railings, grids and wires used to flicker. Games that smooth their edges tremble by a fraction of a pixel in every picture. Where a bar covers half a pixel, the depth was the bar’s in one picture and the wall’s in the next, under a colour that never changed. The [cure](shaders/steady.hlsl) came from the eye, which trembles too and still sees a steady world.
 
 ### Prey put the crosshair where we weren’t looking
 
@@ -96,11 +181,13 @@ A direct draw with zero work and an indirect draw whose count lives on the GPU a
 
 Windows offered 60 Hz. The projector accepted it. The Sony IFU-WH1 wireless link on the test setup heated up and dropped the picture. The driver had been asked a very precise question about a display mode. Nobody had interviewed the box in the middle. That rig stays at **1080p frame packing, 24 Hz**.
 
-## What 0.2.0 watches while you play
+## What SyPlay3D watches while you play
+
+[AutoBudget](docs/ARCHITECTURE.md#autobudget) times the work of reconstructing both eyes. If it repeatedly strains the frame budget, edge filtering gets simpler while stereo strength and convergence stay the same. Full filtering returns once the GPU has room again.
 
 A camera pan gives us two different clues. **HUD text stays on the glass. A reconstruction error can travel with the scenery.**
 
-The [HUD detector](shaders/embedded_hud.hlsl) looks for stationary coloured strokes through three local background movements, checks their shape and tests the surrounding depth. [AutoCorrect](src/relief/autocorrect.cpp) can follow an anomaly with bidirectional NVIDIA Optical Flow even with interpolation off. It tests two repairs on uncovered pixels, checks the rendered result and backs out if the improvement disappears. Without compatible flow it evaluates fixed regions. [Technical notes and test recipes](docs/ARCHITECTURE.md)
+The [HUD detector](shaders/embedded_hud.hlsl) looks for colours that stay while the depth behind them changes, and for thin strokes that hold still over a moving background. [AutoCorrect](src/relief/autocorrect.cpp) can follow an anomaly with bidirectional NVIDIA Optical Flow even with interpolation off. It tests two repairs on uncovered pixels, checks the rendered result and backs out if the improvement disappears. Without compatible flow it evaluates fixed regions. [Technical notes and test recipes](docs/ARCHITECTURE.md)
 
 | During play | Action |
 | --- | --- |
@@ -110,6 +197,8 @@ The [HUD detector](shaders/embedded_hud.hlsl) looks for stationary coloured stro
 | **Ctrl + Alt + ↑ / ↓** | Adjust stereo strength |
 | **Ctrl + Alt + ← / →** or **Ctrl + Alt + F** | Adjust convergence or toggle automatic convergence |
 | **Ctrl + Alt + M** | Switch supported Cyberpunk objectives between scene and HUD |
+
+**Did the game just go flat?** Every depth measurement goes to `engine.log` by itself. Search for `Depth geometry` to see [how the candidates scored](docs/ARCHITECTURE.md#competing-depth-surfaces). **Ctrl + Alt + C** on a flat picture also saves what the capture saw, with the picture as a PNG. Look at it before you share it.
 
 A single camera cannot see behind a foreground object. Fine edges can still ghost, text can escape detection and menus can remain flat. If you find a good failure, [tell us how to reproduce it](CONTRIBUTING.md). Share a redacted text excerpt. Keep game captures, binaries and personal paths private.
 

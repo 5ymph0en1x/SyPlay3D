@@ -4,16 +4,27 @@
 // Needs third_party/reshade/ReShade64.dll (never in the repository, see
 // README.md) and a graphics card, ReShade ignoring the software one: without them
 // these tests say so and check nothing.
+#include "bridge/depth_lifecycle_log.h"
+#include "apps/flat_capture.h"
+#include "apps/grid_diagnostics.h"
+#include "bridge/route_trace.h"
+#include "bridge/recipe_channel.h"
+#include "bridge/surface_channel.h"
+#include <memory>
 #include <windows.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <sstream>
 
 #include "bridge_for_tests.h"
 #include "core/frame_file.h"
+#include "relief/packer.h"
+#include "relief/relief.h"
 
 using namespace sj3d;
 using namespace sj3d::test;
@@ -64,7 +75,7 @@ public:
             << "[ADDON]\nDisabledAddons=Generic Depth,Effect Runtime Sync\n\n"
                "[GENERAL]\nNoReloadOnInit=1\n\n[OVERLAY]\nTutorialProgress=4\n\n[SJ3D]\nBridge=test_addon\n";
         std::ofstream(dir_ / "SyPlay3D.install", std::ios::binary)
-            << (mode == Runtime::CaptureOnly ? "SyPlay3D v3 CaptureOnly\n" : "SyPlay3D v2\n");
+            << (mode == Runtime::CaptureOnly ? "SyPlay 3D v3 CaptureOnly\n" : "SyPlay 3D v2\n");
 
         SECURITY_ATTRIBUTES inherit = {sizeof inherit, nullptr, TRUE};
         HANDLE out = CreateFileW((dir_ / "game.txt").c_str(), GENERIC_WRITE, FILE_SHARE_READ,
@@ -117,6 +128,10 @@ struct Seen {
     float own_from = 0, own_to = 0;
     int pairs = 0, torn = 0;       // pictures whose colour and depth were compared
     int late_flat = 0;
+    uint64_t validated_score=0, first_score=0, second_score=0;
+    bool scored_before_diary=false, early_score=false;
+    bool measured=false,neighbours=false;
+    bool two_lifetimes=false,dated_copy=false,refusal=false,trace_early=false;
     std::string diary;
     CaptureStats stats;
     DWORD exit_code = 99;
@@ -152,7 +167,10 @@ Seen play(const std::string& trick, const std::string& more = "--frames 150",
           Runtime mode = test_runtime()) {
     const bool late_command=trick=="12:indirect_queue" || trick=="12:zero_count_queue" ||
                             trick=="12:empty_queue";
-    const bool surveying=late_command || trick=="12:cleared" || trick=="12:decoy" || trick=="12:checkpoint" ||
+    const bool competing=trick=="12:early_queue" || trick=="12:early_partial_queue" ||
+                         trick=="12:multi_queue" || trick=="12:multi_stamp_queue" ||
+                         trick=="12:missing_stamp_queue";
+    const bool surveying=late_command || competing || trick=="12:cleared" || trick=="12:decoy" || trick=="12:checkpoint" ||
                          trick=="12:latewrite" || trick=="12:readonly" || trick=="12:indoor" ||
                          trick=="12:planes" || trick=="12:orphan" ||
                          trick=="12:other_queue" || trick=="12:worker_queue" ||
@@ -162,6 +180,9 @@ Seen play(const std::string& trick, const std::string& more = "--frames 150",
     GameRun game(trick, more, mode);
     Gpu engine = new_gpu();
     BridgeConsumer bridge;
+    GeometryLog scores;
+    SignalLog signals;
+    DepthLifecycleLog life;
     BridgeFrame frame;
     FrameData truth;
     std::string err;
@@ -174,18 +195,60 @@ Seen play(const std::string& trick, const std::string& more = "--frames 150",
             bridge.connect(engine.device.Get(), kBridge, err);
             continue;
         }
+        if (competing && signals.attach(bridge.producer_id())) {
+            const auto missed=signals.drain(bridge.engine_generation(),[&](const DepthSignals& m) {
+                CHECK(m.picture && m.resource && m.token && m.occupied>=0 && m.occupied<=1);
+                if (!seen.measured) std::printf("    %s\n",m.report().c_str());
+                seen.measured=true;
+                if (m.before>=0 && m.current>=0 && m.after>=0) seen.neighbours=true;
+            });
+            CHECK(!missed);
+        }
+        if (competing && life.attach(bridge.producer_id())) {
+            const auto lost=life.drain(bridge.engine_generation(),[&](const DepthFrame& f) {
+                if (f.count>=2 && f.surfaces[0].id && f.surfaces[1].id &&
+                    f.surfaces[0].id!=f.surfaces[1].id) seen.two_lifetimes=true;
+                for (uint32_t j=0;j<f.count;++j) {
+                    const auto& b=f.surfaces[j];
+                    CHECK(b.id && b.born<=f.tick && b.width && b.height);
+                    if (b.copy && b.write==b.copy && b.writer && b.writer!=f.present &&
+                        b.cut && b.stamp && f.stamp==b.stamp) seen.dated_copy=true;
+                    if (b.mask && std::strstr(b.reason,"unconfirmed submission")) seen.refusal=true;
+                    if (b.early && b.stamp) seen.trace_early=true;
+                }
+            });
+            CHECK(!lost);
+        }
+        if (competing && scores.attach(bridge.producer_id())) {
+            const auto lost=scores.drain(bridge.engine_generation(),[&](const GeometrySample& g) {
+                CHECK(g.token && g.width && g.height && g.picture && across_queues(g.site));
+                if (!asked) seen.scored_before_diary=true;
+                if (g.early) seen.early_score=true;
+                if (g.state==GeometryState::Validated) CHECK(g.floor>=.14f && g.floor<=.22f);
+                if (g.state==GeometryState::Validated && g.score>.6f) seen.validated_score=g.token;
+                if (g.selected && seen.validated_score) CHECK(g.selected==seen.validated_score);
+                // The decoy also gets positive votes, but with much poorer alignment.
+                if (g.token!=seen.first_score && !seen.second_score) {
+                    if (!seen.first_score) seen.first_score=g.token;
+                    else seen.second_score=g.token;
+                    std::printf("    %s\n",g.report(GetTickCount64()).c_str());
+                }
+            });
+            CHECK(!lost);
+        }
         if (!asked && !surveying) { bridge.ask_diary(); asked=true; }
         if (seen.diary.empty()) bridge.read_diary(seen.diary);
         if (!bridge.acquire(engine.ctx.Get(), frame, 100)) continue;
-        if (late_command && frame.info.flat && frame.info.frame_id>=90) ++seen.late_flat;
+        if ((late_command || competing) && frame.info.flat && frame.info.frame_id>=90) ++seen.late_flat;
         // While the two similar buffers compete, even the very first stereo
         // frame has to carry the scene marker, never the decoy.
-        if (trick=="12:gap_queue" && seen.truth && frame.info.frame_id>=truth_at+60) {
+        const bool gaps=trick=="12:gap_queue" || trick=="12:multi_stamp_queue";
+        if (gaps && seen.truth && frame.info.frame_id>=truth_at+60) {
             CHECK(!frame.info.flat);
             if (!asked) { bridge.ask_diary(); asked=true; }
         }
         if (surveying && !frame.info.flat && (!seen.truth || frame.info.frame_id<truth_at+75)) {
-            if (!asked && trick!="12:gap_queue") { bridge.ask_diary(); asked=true; }
+            if (!asked && !gaps) { bridge.ask_diary(); asked=true; }
             CHECK(marker_matches(engine,frame,bytes_of(engine,frame.depth.Get())));
         }
         if (!seen.truth) {
@@ -393,6 +456,7 @@ TEST(addon_menu_is_flat) {
     const Seen seen = play("menu");
     CHECK(seen.same_color && seen.flat);
     CHECK(said(seen, "scene: none"));
+    CHECK_MSG(said(seen,"depth status: NO_SCENE"),"%.600s",seen.diary.c_str());
 }
 
 TEST(addon_msaa_depth_reaches_the_engine) {
@@ -426,6 +490,10 @@ void exact12(const std::string& trick, const char* also = "") {
 
 }  // namespace
 
+TEST(addon12_bundle_mixed_state_preserves_writer_counts) {
+    exact12("bundle", "scene: depth 640x360, 11 draws, 120003 vertices, reversed");
+}
+
 TEST(addon12_plain_game) {
     // Ten draws of 12000 vertices and the square, recorded by two threads.
     exact12("plain", "scene: depth 640x360, 11 draws, 120003 vertices, reversed, state 0xE0");
@@ -456,6 +524,432 @@ TEST(addon12_depth_queue_last_graphics_command_without_cpu_vertices) {
     }
 }
 
+namespace {
+struct PoolSeen {
+    unsigned pictures=0,stereo=0,torn=0,sent=0;
+    double first=-1,share=0;    // ms to the first relief, then its share
+    unsigned measures=0;        // pictures before it
+    DepthRecipe learned;        // what the sensor would keep for the next play
+    std::string diary;
+};
+PoolSeen play_pool(const std::string& trick,int frames,const char* debug=" --debug",
+                   const DepthRecipe& known={}) {
+    PoolSeen seen;
+    GameRun game("12:"+trick,"--frames "+std::to_string(frames)+debug);
+    Gpu engine=new_gpu();
+    BridgeConsumer bridge;
+    RouteLog routes;
+    RecipeChannel recipes;
+    std::string err;
+    uint64_t from=0;
+    unsigned after=0,opened=0;
+    while (game.running()) {
+        if (bridge.connected() && !bridge.producer_alive()) break;
+        if (!bridge.connected() && !bridge.connect(engine.device.Get(),kBridge,err)) { Sleep(5); continue; }
+        if (routes.attach(bridge.producer_id()))
+            routes.drain(bridge.engine_generation(),[&](const RouteEvent& e) {
+                if (!std::strncmp(e.action,"lineage-",8) && ++opened<=4) std::printf("    %s\n",e.report().c_str());
+            });
+        if (recipes.attach(bridge.producer_id())) {
+            if (known.valid() && !from) recipes.offer(known,bridge.engine_generation());
+            if (const auto r=recipes.reported(bridge.engine_generation()); r.valid()) seen.learned=r;
+        }
+        if (seen.diary.empty()) bridge.read_diary(seen.diary);
+        BridgeFrame frame;
+        if (!bridge.acquire(engine.ctx.Get(),frame,100)) { Sleep(1); continue; }
+        const auto now=GetTickCount64();
+        if (!from) from=now;
+        if (++seen.pictures==300) bridge.ask_diary();
+        if (!frame.info.flat) {
+            ++seen.stereo;
+            if (seen.first<0) { seen.first=double(now-from); seen.measures=seen.pictures; }
+            seen.torn+=!marker_matches(engine,frame,bytes_of(engine,frame.depth.Get()));
+        }
+        after+=seen.first>=0;
+    }
+    bridge.disconnect();
+    CHECK(game.wait()==0);
+    if (after) seen.share=double(seen.stereo)/after;
+    std::printf("    %s: %u pictures, %u with relief, first after %.0f ms, then %.1f%%, %u mismatches\n",
+                trick.c_str(),seen.pictures,seen.stereo,seen.first,seen.share*100,seen.torn);
+    return seen;
+}
+} // namespace
+
+TEST(addon12_pool_of_depths_keeps_relief) {
+    if (!ready()) return;
+    const auto s=play_pool("pool",900);
+    CHECK_MSG(s.first>=0 && s.first<3000 && s.share>=.7 && s.stereo>=100 && !s.torn,"%.2500s",s.diary.c_str());
+}
+
+// What one play learned helps the next, and a false memory changes nothing.
+TEST(addon12_recipe_shortens_the_next_play) {
+    if (!ready()) return;
+    const auto a=play_pool("pool",1200);
+    CHECK(a.first>=0);
+    const auto& r=a.learned;
+    std::printf("    learned: site %u, queues %u, format %u, %u samples, reversed %u, flipped %u, %u x %u\n",
+                r.site,r.two_queues+1,r.format,r.samples,r.reversed,r.flipped,r.width_ratio,r.height_ratio);
+    CHECK(r.valid() && r.two_queues==1 && !r.flipped);
+    const auto b=play_pool("pool",900," --debug",r);
+    CHECK_MSG(b.first>=0 && b.first<=a.first+150 && b.share>=.7 && !b.torn,"%.0f ms, then %.0f ms",a.first,b.first);
+    auto wrong=r;
+    wrong.format=20;
+    wrong.reversed^=1;
+    const auto c=play_pool("pool",900," --debug",wrong);
+    CHECK_MSG(c.first>=0 && c.first<3000 && c.share>=.7 && !c.torn,"%.2500s",c.diary.c_str());
+    // A depth that is not in its place stays refused, remembered or not.
+    const auto d=play_pool("pool_wrong",900," --debug",r);
+    CHECK(d.pictures>=300 && !d.stereo);
+}
+
+TEST(addon12_pool_with_shifted_depth_stays_flat) {
+    if (!ready()) return;
+    const auto s=play_pool("pool_wrong",900);
+    CHECK_MSG(s.pictures>=300 && !s.stereo,"%.2500s",s.diary.c_str());
+}
+
+// Key C in a game that stays flat, with the real sensor.
+TEST(addon12_flat_capture_receives_grids) {
+    if (!ready()) return;
+    GameRun game("12:pool_wrong","--frames 900");
+    Gpu engine=new_gpu();
+    BridgeConsumer bridge;
+    FlatCapture capture;
+    std::string err;
+    const auto stem=here()/"addon_test"/"capture_flat";
+    fs::remove_all(stem);
+    unsigned pictures=0;
+    std::optional<unsigned> grids;
+    while (game.running() && !grids) {
+        if (!bridge.connected() && !bridge.connect(engine.device.Get(),kBridge,err)) { Sleep(5); continue; }
+        BridgeFrame frame;
+        if (bridge.acquire(engine.ctx.Get(),frame,100) && ++pictures==60)
+            CHECK(capture.start(bridge.producer_id(),bridge.engine_generation(),stem,double(GetTickCount64())));
+        grids=capture.tick(double(GetTickCount64()));
+    }
+    std::printf("    %s\n",capture.report().c_str());
+    CHECK(grids && *grids>=10 && capture.report().find("against (left")!=std::string::npos);
+    bridge.disconnect();
+}
+
+TEST(addon12_pool_hdr_keeps_relief) {
+    if (!ready()) return;
+    const auto s=play_pool("pool_hdr",900,"");
+    CHECK_MSG(s.first>=0 && s.first<3000 && s.share>=.7 && s.stereo>=100 && !s.torn,"%.2500s",s.diary.c_str());
+}
+
+TEST(addon12_depth_queue_lifecycle_same_texture_loses_its_route) {
+    if (!ready()) return;
+    GameRun game("12:lifecycle_queue","--frames 265 --debug");
+    RouteLog route_log;
+    std::vector<RouteEvent> transitions;
+    ProbeChannel probes;
+    bool attached=false;
+    unsigned compared=0;
+    auto scratch=std::make_unique<ProbeGrid>();
+    Gpu engine=new_gpu();
+    BridgeConsumer bridge;
+    DepthLifecycleLog life;
+    ContinuityLog passive;
+    CornerLog corners;
+    unsigned inspected=0;
+    GeometryLog scores;
+    unsigned matched=0,usable=0;
+    std::map<uint64_t,GeometrySample> votes;
+    DepthHistory history;
+    std::string err,log;
+    const auto write=[&](const std::string& line){
+        log+=line+"\n";
+        if (line.starts_with("loss ") || line.starts_with("recovery ") ||
+            (line.find("mixed depth submissions")!=line.npos && log.find("mixed depth submissions")==log.rfind("mixed depth submissions")))
+            std::printf("    Depth lifecycle: %s\n",line.c_str());
+    };
+    uint64_t before=0,during=0,after=0;
+    for (int i=0;i<2000 && game.running();++i,Sleep(5)) {
+        if (!bridge.connected()) { bridge.connect(engine.device.Get(),kBridge,err); continue; }
+        if (!life.attach(bridge.producer_id())) continue;
+        if(route_log.attach(bridge.producer_id())) {
+            CHECK(!route_log.drain(bridge.engine_generation(),[&](const RouteEvent& e) {
+                transitions.push_back(e);
+            }));
+        }
+        if(!attached) attached=probes.attach(bridge.producer_id(),bridge.engine_generation());
+        if (passive.attach(bridge.producer_id()) && scores.attach(bridge.producer_id()) &&
+            corners.attach(bridge.producer_id())) {
+            std::vector<ProbeTag> tags;
+            CHECK(!probes.drain(*scratch,[&](const ProbeGrid& g){
+                CHECK(g.tag.valid() && g.tag.generation==bridge.engine_generation());
+                const auto c=compare_grid(g);
+                CHECK(c.matches(g.tag));
+                if(!compared) std::printf("    %s\n",grid_report(g.tag,c).c_str());
+                tags.push_back(g.tag);
+                ++compared;
+            },[]{}));
+            std::vector<CornerSample> cells;
+            CHECK(!corners.drain(bridge.engine_generation(),[&](const CornerSample& c) {
+                cells.push_back(c);
+            }));
+            // The producer publishes the real vote before the passive row.
+            std::vector<ContinuitySample> rows;
+            const auto misses=passive.drain(bridge.engine_generation(),[&](const ContinuitySample& s) {
+                rows.push_back(s);
+            });
+            const auto gaps=scores.drain(bridge.engine_generation(),[&](const GeometrySample& s) {
+                votes[s.picture]=s;
+            });
+            CHECK(!misses && !gaps);
+            for(const auto& t:tags) {
+                const auto& g=votes[t.picture];
+                CHECK(t.token==g.token && t.tick==g.tick && t.generation==g.generation);
+                CHECK(t.edges==uint32_t(g.edges) && t.upright==g.upright && t.flipped==g.flipped);
+                CHECK(t.state==uint32_t(g.state) && t.evidence==uint32_t(g.evidence));
+                CHECK(t.dw==g.width && t.dh==g.height && t.site==uint32_t(g.site));
+            }
+            for (const auto& c:cells) {
+                const auto& g=votes[c.picture];
+                CHECK(c.tick==g.tick && c.token==g.token && c.resource && c.generation==g.generation);
+                CHECK(!c.alpha && c.fixed+c.follow<=c.changed && c.matched<=c.edges);
+                if (!inspected) std::printf("    %s\n",c.report().c_str());
+                ++inspected;
+            }
+            for (const auto& s:rows) {
+                const auto& g=votes[s.picture];
+                CHECK(s.token==g.token && s.tick==g.tick && s.picture==g.picture);
+                CHECK(s.live==(g.state==GeometryState::Validated || g.state==GeometryState::Uncertain));
+                CHECK(!(s.live && s.extra) && (!s.strict || (s.extra && s.direct)));
+                if (!matched) std::printf("    %s\n",s.report().c_str());
+                ++matched;
+                usable+=s.check!=ContinuityCheck::Unavailable;
+            }
+        }
+        BridgeFrame frame;
+        if (!bridge.acquire(engine.ctx.Get(),frame,100)) continue;
+        const auto lost=life.drain(bridge.engine_generation(),[&](const DepthFrame& f) {
+            history.record(f);
+            if (!f.count) return;
+            const auto& b=f.surfaces[0];
+            if (f.delivery==DepthDelivery::Depth && !during) before=b.id;
+            if (before && f.delivery==DepthDelivery::Flat && b.mixed) during=b.id;
+            if (during && f.delivery==DepthDelivery::Depth) after=b.id;
+        });
+        CHECK(!lost);
+        history.shown(frame.info.frame_id,GetTickCount64(),!frame.info.flat,write);
+        if (after && log.find("recovery")!=log.npos) break;
+    }
+    history.finish(write);
+    std::printf("    passive rows %u, with current signals %u\n",matched,usable);
+    CHECK(matched && usable && inspected && compared);
+    uint64_t old_token=0,new_token=0;
+    unsigned observations=0;
+    for(const auto& e:transitions) {
+        if(e.decision>=0 && e.probe) {
+            CHECK(e.submitted>=0 && e.decision>=e.submitted && e.picture>=e.probe);
+            CHECK(e.token && e.generation);
+            ++observations;
+        }
+        std::printf("    %s\n",e.report().c_str());
+        if(e.resource!=before) continue;
+        if(!std::strcmp(e.detail,"mixed depth submissions") && e.proof_picture && e.proof_stamp)
+            old_token=e.token;
+        if(old_token && !std::strcmp(e.action,"first-verified") && e.proof_picture && e.proof_stamp)
+            new_token=e.token;
+    }
+    CHECK(observations>0);
+    CHECK(old_token && new_token && old_token!=new_token);
+    bridge.disconnect();
+    CHECK(game.wait()==0);
+    std::printf("    depth lifetime before/during/after %llu/%llu/%llu\n",before,during,after);
+    CHECK_MSG(before && before==during && after==before && log.find("mixed depth submissions")!=log.npos &&
+              log.find("loss 1 shown")!=log.npos && log.find("recovery 1 shown")!=log.npos,
+              "%.3500s",log.c_str());
+}
+
+
+// Dedicated offscreen DXGI chain. Real Present, no mode switch or window.
+static void receipt_to_packed_present(bool bubbles,bool surfaces=false) {
+    if (!ready()) return;
+    auto gpu=new_gpu();
+    ShaderLibrary shaders;
+    ReliefRenderer renderer(gpu.device.Get(),shaders);
+    if(bubbles) renderer.prepare_bubbles();
+    Packer packer(gpu.device.Get(),shaders);
+    ComPtr<IDXGIFactory2> factory;
+    check(CreateDXGIFactory2(0,IID_PPV_ARGS(&factory)),"factory");
+    DXGI_SWAP_CHAIN_DESC1 desc{};
+    desc.Width=1920;desc.Height=2205;desc.BufferCount=2;
+    desc.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count=1;
+    desc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    desc.SwapEffect=DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+    desc.Scaling=DXGI_SCALING_STRETCH;
+    desc.AlphaMode=DXGI_ALPHA_MODE_IGNORE;
+    ComPtr<IDXGISwapChain1> chain;
+    check(factory->CreateSwapChainForComposition(gpu.device.Get(),&desc,nullptr,&chain),"composition");
+    D3D11_RENDER_TARGET_VIEW_DESC view{};
+    view.Format=DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    view.ViewDimension=D3D11_RTV_DIMENSION_TEXTURE2D;
+    GameRun game("12:gap_queue","--frames 480 --debug");
+    auto memory=surfaces?std::make_unique<SurfaceReader>():nullptr;
+    unsigned packets=0;
+    BridgeConsumer bridge;
+    std::string err;
+    unsigned presented=0,stereo=0,checked=0,relapses=0,post_gap=0;
+    uint64_t previous=0,skipped=0;
+    LARGE_INTEGER hz{},last_draw{};
+    QueryPerformanceFrequency(&hz);
+    std::vector<double> ages;
+    const auto deadline=GetTickCount64()+30000;
+    // gap_queue starts varying writer submissions and removing saved
+    // copies after picture 90. Cross several such events before stopping.
+    while(game.running() && (stereo<24 || previous<140) && GetTickCount64()<deadline) {
+        if(!bridge.connected() && !bridge.connect(gpu.device.Get(),kBridge,err)){Sleep(5);continue;}
+        if(memory) {
+            bridge.regional_depth(true);
+            memory->attach(bridge.producer_id(),bridge.engine_generation());
+        }
+        BridgeFrame frame;
+        // Before the first bridge texture exists, acquire returns immediately.
+        if(!bridge.acquire(gpu.ctx.Get(),frame,100)){Sleep(3);continue;}
+        CHECK(frame.info.frame_id>previous);
+        if(previous && frame.info.frame_id>previous)
+            skipped+=frame.info.frame_id-previous-1;
+        previous=frame.info.frame_id;
+        const bool flat=frame.info.flat;
+        if(stereo && flat)++relapses;
+        if(!flat) {
+            CHECK(marker_matches(gpu,frame,bytes_of(gpu,frame.depth.Get())));
+            ++stereo;
+            if(previous>100)++post_gap;
+        }
+        ReliefSettings rs;rs.follow=true;rs.bubbles=bubbles;
+        if(memory) {
+            rs.regional=true;
+            rs.excluded_region=frame.info.excluded_region;
+            rs.surfaces=memory->find(frame.info.frame_id);
+            if(rs.surfaces) {
+                CHECK(rs.surfaces->tag.generation==bridge.engine_generation() &&
+                      rs.surfaces->tag.picture==frame.info.frame_id);
+                ++packets;
+            }
+        }
+        const DepthLayout layout(frame.info.reversed_depth,frame.info.own_from,frame.info.own_to);
+        LARGE_INTEGER now{};
+        QueryPerformanceCounter(&now);
+        const float ms=last_draw.QuadPart?float(1000.*(now.QuadPart-last_draw.QuadPart)/hz.QuadPart):0.f;
+        last_draw=now;
+        renderer.render(gpu.ctx.Get(),frame.color.Get(),flat?nullptr:frame.depth.Get(),layout,rs,ms,nullptr,
+                        {frame.info.frame_id,1000.*frame.info.qpc/hz.QuadPart,1,true});
+        if(bubbles) CHECK((renderer.bubble_tracks()!=nullptr)==!flat);
+        ComPtr<ID3D11Texture2D> texture;
+        ComPtr<ID3D11RenderTargetView> target;
+        check(chain->GetBuffer(0,IID_PPV_ARGS(&texture)),"packed back buffer");
+        check(gpu.device->CreateRenderTargetView(texture.Get(),&view,&target),"packed RTV");
+        packer.render(gpu.ctx.Get(),target.Get(),Signal::Fp1080,renderer.eye_linear(0),renderer.eye_linear(1));
+        if(!presented || (!flat && (stereo==1 || stereo%6==0))){
+            const auto pixels=read_back(gpu.device.Get(),gpu.ctx.Get(),texture.Get());
+            constexpr size_t row=1920*4;
+            CHECK(pixels.size()==row*2205);
+            CHECK((std::memcmp(pixels.data(),pixels.data()+1125*row,1080*row)==0)==flat);
+            bool gap=true;
+            for(size_t p=1080*row;p<1125*row;p+=4)gap&=(pixels[p]|pixels[p+1]|pixels[p+2])==0;
+            CHECK(gap);
+            ++checked;
+        }
+        const HRESULT hr=chain->Present(0,0);
+        CHECK(hr==S_OK);
+        if(hr==S_OK)++presented;
+        QueryPerformanceCounter(&now);
+        ages.push_back(1000.*(now.QuadPart-frame.info.qpc)/hz.QuadPart);
+    }
+    const auto stats=bridge.take_stats();
+    std::printf("    ReShade to DXGI: %u presents, %u stereo markers, %u packed readbacks, %u capture failures\n",
+                presented,stereo,checked,stats.failed);
+    CHECK(previous>=140 && stereo>=24 && presented>=24 && post_gap && checked>=5 && !stats.failed);
+    if(memory) {
+        std::printf("    current surface packets %u of %u presents\n",packets,presented);
+        CHECK(packets>0);
+    }
+    std::sort(ages.begin(),ages.end());
+    if(!ages.empty())std::printf("    DXGI sample: last %llu, skipped %llu, flat after stereo %u, "
+        "stereo after 100 %u, CPU age including readbacks p50 %.2f ms p95 %.2f ms\n",
+        previous,skipped,relapses,post_gap,ages[ages.size()/2],ages[ages.size()*95/100]);
+}
+
+TEST(addon12_continuity_receipt_to_packed_present) { receipt_to_packed_present(false); }
+TEST(addon12_bubble_receipt_to_packed_present) { receipt_to_packed_present(true); }
+TEST(addon12_landmarks_to_packed_present) { receipt_to_packed_present(true,true); }
+
+// The picture goes dark while the player walks on: the survey has nothing left to vote
+// with. What was proven before carries each new original, always with its own depth.
+TEST(addon12_depth_queue_walk_into_the_dark) {
+    if (!ready()) return;
+    GameRun game("12:dark_queue","--frames 520 --debug");
+    Gpu engine=new_gpu();
+    BridgeConsumer bridge;
+    RouteLog routes;
+    std::string err,last;
+    unsigned carried=0,lit=0,dark=0,flat=0,run=0,longest=0;
+    for (int i=0;i<4000 && game.running();++i) {
+        if (!bridge.connected()) { bridge.connect(engine.device.Get(),kBridge,err); Sleep(5); continue; }
+        bridge.regional_depth(true);
+        if (routes.attach(bridge.producer_id()))
+            routes.drain(bridge.engine_generation(),[&](const RouteEvent& e) {
+                if (std::strcmp(e.action,"belief")) return;
+                carried+=std::strstr(e.detail,"carried")!=nullptr;
+                last=e.detail;
+            });
+        BridgeFrame frame;
+        if (!bridge.acquire(engine.ctx.Get(),frame,50)) { Sleep(2); continue; }
+        if (!frame.info.flat) CHECK(marker_matches(engine,frame,bytes_of(engine,frame.depth.Get())));
+        if (frame.info.frame_id<150) { lit+=!frame.info.flat; continue; }
+        if (frame.info.frame_id<190) continue;
+        (frame.info.flat ? flat : dark)++;
+        run=frame.info.flat ? run+1 : 0;
+        longest=(std::max)(longest,run);
+    }
+    std::printf("    lit %u, in the dark %u in relief and %u flat (longest %u), %u carried, last %s\n",
+                lit,dark,flat,longest,carried,last.c_str());
+    CHECK(lit && carried && dark>8*flat);
+}
+
+// The same walk, and every now and then two originals come without any depth. In the dark
+// the survey has no means to start again. The relief has to come back with the depth.
+TEST(addon12_depth_queue_comes_back_after_a_gap_in_the_dark) {
+    if (!ready()) return;
+    GameRun game("12:lost_queue","--frames 520 --debug");
+    Gpu engine=new_gpu();
+    BridgeConsumer bridge;
+    RouteLog routes;
+    std::string err,story;
+    unsigned lit=0,before=0,after[5]{},flat[5]{};
+    for (int i=0;i<4000 && game.running();++i) {
+        if (!bridge.connected()) { bridge.connect(engine.device.Get(),kBridge,err); Sleep(5); continue; }
+        bridge.regional_depth(true);
+        if (routes.attach(bridge.producer_id()))
+            routes.drain(bridge.engine_generation(),[&](const RouteEvent& e) {
+                if (std::strcmp(e.action,"pair-output")) story+=std::string("      ")+e.action+" "+e.detail+"\n";
+            });
+        BridgeFrame frame;
+        if (!bridge.acquire(engine.ctx.Get(),frame,50)) { Sleep(2); continue; }
+        if (!frame.info.flat) CHECK(marker_matches(engine,frame,bytes_of(engine,frame.depth.Get())));
+        const auto id=frame.info.frame_id;
+        if (id<150) { lit+=!frame.info.flat; continue; }
+        if (id<190) continue;
+        if (id<240) { before+=!frame.info.flat; continue; }
+        const auto k=(std::min)(uint64_t(4),uint64_t(id-240)/60);
+        (frame.info.flat ? flat : after)[k]++;
+    }
+    std::printf("    lit %u, dark before the first gap %u\n",lit,before);
+    unsigned relief=0,lost=0;
+    for (int k=0;k<5;++k) {
+        std::printf("    after gap %d: %u in relief, %u flat\n",k+1,after[k],flat[k]);
+        relief+=after[k], lost+=flat[k];
+    }
+    if (std::getenv("SJ3D_STORY")) std::printf("%s",story.c_str());
+    CHECK(lit && before && relief>6*lost);
+}
+
 TEST(addon12_depth_queue_gaps_never_mix_old_depth_with_new_colour) {
     if (!ready()) return;
     const auto s=play("12:gap_queue","--frames 320 --debug");
@@ -479,6 +973,49 @@ TEST(addon12_depth_queue_alias_after_last_write) {
     CHECK(partial.same_color && partial.flat && !partial.pairs && partial.stats.failed==0);
     CHECK_MSG(said(partial,"partial clear") && !said(partial,"private GPU join"),
               "%.800s",partial.diary.c_str());
+}
+
+TEST(addon12_depth_queue_early_copies_require_both_depth_and_stencil) {
+    if (!ready()) return;
+    for (const bool complete:{false,true}) {
+        const auto s=play(complete?"12:early_queue":"12:early_partial_queue","--frames 360 --debug");
+        std::printf("    %s: %d pairs, torn %d, depth error %g, late flat %d\n",
+            complete?"both planes":"stencil only",s.pairs,s.torn,s.depth_error,s.late_flat);
+        CHECK(s.two_lifetimes && s.trace_early==complete);
+        CHECK_MSG(s.early_score==complete && s.scored_before_diary && s.validated_score && s.same_color && s.depth_error==0 &&
+            !s.flat && s.pairs>=12 && !s.torn && !s.late_flat && !s.stats.failed &&
+            said(s,"0 GPU mismatches") && (complete ?
+                (s.second_score && said(s,"early capture:") && said(s,"cross-queue candidates 2")) :
+                (!s.second_score && !said(s,"early capture:") && said(s,"unconfirmed submission"))),
+            "%.1800s",s.diary.c_str());
+    }
+}
+
+TEST(addon12_depth_queue_competing_buffers_choose_geometry) {
+    if (!ready()) return;
+    for (const std::string name:{"multi_queue","multi_stamp_queue","missing_stamp_queue"}) {
+        const auto s=play("12:"+name,"--frames 360 --debug");
+        std::printf("    %s: %d pairs, torn %d, depth error %g, late flat %d\n",
+            name.c_str(),s.pairs,s.torn,s.depth_error,s.late_flat);
+        const auto rival=s.first_score==s.validated_score ? s.second_score : s.first_score;
+        std::printf("    automatic geometry: validated #%llu, rival #%llu, before diary %d\n",
+            static_cast<unsigned long long>(s.validated_score),static_cast<unsigned long long>(rival),
+            int(s.scored_before_diary));
+        CHECK(s.two_lifetimes && s.measured && s.neighbours);
+        if (name=="missing_stamp_queue") CHECK(s.refusal);
+        if (name=="multi_stamp_queue") CHECK(s.dated_copy);
+        CHECK(s.scored_before_diary && s.validated_score);
+        if (name!="missing_stamp_queue") {
+            CHECK(s.first_score && s.second_score && rival && rival!=s.validated_score);
+            CHECK(s.first_score==s.validated_score || s.second_score==s.validated_score);
+        }
+        CHECK_MSG(!s.flat && s.same_color && s.depth_error==0 && s.pairs>=12 && s.torn==0 && s.late_flat==0 &&
+            s.stats.failed==0 && said(s,"validated") &&
+            (name=="missing_stamp_queue" ? said(s,"unconfirmed submission") : said(s,"cross-queue candidates 2")) &&
+            said(s,"0 GPU mismatches") && (name!="multi_stamp_queue" ||
+                (said(s,"GPU stamp ") && said(s,"stereo continuity:") && !said(s,"stereo continuity: 0 missed"))),
+            "%.1600s",s.diary.c_str());
+    }
 }
 
 TEST(addon12_depth_queue_and_texture_exclusions) {
@@ -506,6 +1043,7 @@ TEST(addon12_depth_queue_and_texture_exclusions) {
         if (other) CHECK(said(seen,"mixed depth submissions"));
         const char* cause=other?"depth skipped: other-queue":"depth skipped: mips";
         CHECK(seen.flat && said(seen,"0 candidates, 0 uncertain, 1 skipped, selected flat"));
+        CHECK(said(seen,"depth status: INACCESSIBLE"));
         CHECK_MSG(said(seen,cause),"%s",seen.diary.c_str());
         CHECK(said(seen,other?"writer vs present different":"writer vs present same"));
         CHECK(said(seen,other?"mips 1":"mips 2"));
@@ -545,6 +1083,7 @@ TEST(addon12_state_that_cannot_be_told_is_flat) {
     if (!ready()) return;
     const Seen seen = play("12:orphan", "--frames 220 --debug");
     CHECK(seen.same_color && seen.flat && !seen.pairs);
+    CHECK(said(seen,"depth status: UNSAFE_STATE"));
     CHECK_MSG(said(seen,"0 candidates, 1 uncertain") && said(seen,"invalidated"),
               "%s",seen.diary.c_str());
 }
@@ -611,6 +1150,7 @@ TEST(addon12_menu_is_flat) {
     const Seen seen = play("12:menu");
     CHECK(seen.same_color && seen.flat);
     CHECK(said(seen, "scene: none"));
+    CHECK_MSG(said(seen,"depth status: NO_SCENE"),"%.600s",seen.diary.c_str());
 }
 
 TEST(addon12_survey_before_clear) {

@@ -1,5 +1,37 @@
 # Release notes
 
+## 0.3.0
+
+**Walk through the door. The relief comes with you.** 0.2.0 could open stereo in many games. This version keeps it there, steadier, and remembers what it learned.
+
+### What changes when you play
+
+- **Relief that lasts.** In Direct3D 12, doorways, dark corridors, quick turns and bare walls no longer send the picture back to flat as long as one movement of the eye explains what changed. Games that draw their depth into another texture almost every picture are followed too. When depth returns, relief returns with it.
+- **Textures and contours that stand still.** Grids, bars and wires stop flickering between near and far. In a moving picture, the edge of the relief follows the edge drawn by the colours.
+- **An interface kept in one piece.** What keeps its colour while the scene behind it comes closer is the interface. Gauges, icons, key hints and counters no longer need to look like thin text to be protected.
+- **A memory for each game.** With AutoCalibrate ticked, SyPlay3D keeps a map of the interface and a note of where the depth was found, per game and picture size. Both are checked again on every picture. **Retrain** forgets them. No image is saved.
+- **Games from anywhere.** Use **Add folder** for games outside Steam. Two games with the same EXE name learn separately.
+- **A projector that finds its way back.** SyPlay3D recognises your display after Windows gives it a new name, and keeps its format.
+- **Plain explanations.** The launcher says why a picture stays flat and warns about in-game frame generation. AutoBudget lightens edge filtering when the GPU is short of time.
+
+### Install or upgrade
+
+1. Use Windows 10 or 11 x64 with .NET Framework 4.8 and a single-player Direct3D 11 or 12 x64 game without anti-cheat.
+2. Download `SyPlay3D-0.3.0-win64.zip` from **Assets** and verify its SHA-256. The build is unsigned. Extract the entire folder and open **SyPlay3D.exe**.
+3. Press **Test 3D · 10 s**. The orange ball should appear closer than the blue one.
+4. New game: close it and choose **Prepare game for 3D**. Already prepared: choose **Manage → Update capture add-on**. Your settings, profiles and ReShade mode are kept.
+5. Turn off frame generation in the game and press **Play in 3D**. Recreate desktop shortcuts if you moved the launcher.
+
+### What was tested
+
+Stereo was played in Hellraiser: Revival, StarRupture and Valor Mortis. Learning and saving the interface were confirmed in Valor Mortis. Starting again from that memory was checked with the real renderer on a test game.
+
+### Known limits
+
+Interface elements that let a lot of the scene show through can escape detection. Wires thinner than half a pixel may still shimmer while moving. Menus and films can stay flat. **Resident Evil Requiem** crashed at startup on the tested build, **Hogwarts Legacy** still needs an indoor retest and **LeiaSR** awaits validation on a physical panel.
+
+**Ctrl + Alt + 0** compares with the flat image. **Ctrl + Alt + C** saves a local diagnostic that can contain the game picture. Keep it private.
+
 ## 0.2.0
 
 **Give your Steam library a second eye.** The first beta opened on Cyberpunk 2077. This one opens on the games you have installed. You can try the display test before touching a single game file, then let SyPlay3D learn as you play.

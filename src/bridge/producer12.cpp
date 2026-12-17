@@ -3,6 +3,7 @@
 
 #include <d3dcompiler.h>
 
+#include <bit>
 #include <cstdio>
 #include <cstring>
 
@@ -210,6 +211,16 @@ bool BridgeProducer12::open(ID3D12Device* device, const std::wstring& name, std:
     return true;
 }
 
+bool BridgeProducer12::start_signals(bool carry) {
+    if (signals_) return true;
+    if (!device_ || !producer_id()) return false;
+    std::unique_ptr<Signals12> tap(new(std::nothrow) Signals12);
+    if (!tap || !tap->open(device_.Get(),producer_id())) return false;
+    tap->carry(carry);
+    signals_=std::move(tap);
+    return true;
+}
+
 void BridgeProducer12::finish() {
     const auto deadline=GetTickCount64()+1000;
     const auto drain=[deadline](ID3D12Fence* fence,uint64_t value) {
@@ -227,6 +238,52 @@ void BridgeProducer12::finish() {
         drain(pair.colour.ready.Get(),pair.colour.submitted);
     }
     tidy();
+    if (signals_) signals_->flush();
+    // Both swap-chain release and device close can drain the same work.
+    // A mapped pair can also be counted as a hold. Only changes matter here.
+    const auto total=maintained_+denied_+watched_+searched_+recovered_+refused_+replayed_+map_checks_;
+    if (receipt_trace_ && receipt_trace_->enabled() && total!=reported_tracking_) {
+        char detail[56];
+        std::snprintf(detail,sizeof detail,"maintained %llu denied %llu watches %llu",maintained_,denied_,watched_);
+        receipt_trace_->tracking(0,"tracking-total",detail);
+        std::snprintf(detail,sizeof detail,"searched %llu recovered %llu refused %llu",searched_,recovered_,refused_);
+        receipt_trace_->tracking(0,"recovery-total",detail);
+        std::snprintf(detail,sizeof detail,"still %llu preserved %llu replayed %llu",still_,preserved_,replayed_);
+        receipt_trace_->tracking(0,"surface-total",detail);
+        if(map_checks_) {
+            std::snprintf(detail,sizeof detail,"checks %llu trials %llu kept %llu",map_checks_,map_trials_,mapped_);
+            receipt_trace_->tracking(0,"cloud-total",detail);
+        }
+        if(relative_tests_) {
+            std::snprintf(detail,sizeof detail,"checks %llu proofs %llu kept %llu",
+                relative_tests_,relative_proofs_,relative_kept_);
+            receipt_trace_->tracking(0,"relative-total",detail);
+        }
+        if(temporal_tests_) {
+            std::snprintf(detail,sizeof detail,"checks %llu proofs %llu kept %llu",
+                temporal_tests_,temporal_proofs_,temporal_kept_);
+            receipt_trace_->tracking(0,"temporal-total",detail);
+        }
+        if(dense_tests_) {
+            std::snprintf(detail,sizeof detail,"checks %llu rays %llu kept %llu",
+                dense_tests_,dense_rays_,dense_kept_);
+            receipt_trace_->tracking(0,"dense-total",detail);
+        }
+        if(aurea_blocks_) {
+            std::snprintf(detail,sizeof detail,"blocks %llu peaks %llu",aurea_blocks_,aurea_peaks_);
+            receipt_trace_->tracking(0,"aurea-total",detail);
+            std::snprintf(detail,sizeof detail,"pairs %llu sync %llu kept %llu",
+                aurea_pairs_,aurea_confirmed_,aurea_kept_);
+            receipt_trace_->tracking(0,"aurea-motion",detail);
+        }
+        if(regional_requests_ || regional_checks_) {
+            std::snprintf(detail,sizeof detail,"ask %llu local %llu",regional_requests_,independent_);
+            receipt_trace_->tracking(0,"region-requests",detail);
+            std::snprintf(detail,sizeof detail,"checks %llu kept %llu",regional_checks_,regional_kept_);
+            receipt_trace_->tracking(0,"region-total",detail);
+        }
+        reported_tracking_=total;
+    }
 }
 
 void BridgeProducer12::close() {
@@ -237,16 +294,32 @@ void BridgeProducer12::close() {
     list_.Reset();
     for (Turn& t : turns_) t = {};
     for (Pair& p : pairs_) p = {};
+    receipt_trace_=nullptr;
     join_.Reset();
     joining_=sync_failed_=false;
-    verified_=mismatches_=0;
-    forced_flat_=0;
+    verified_=mismatches_=last_bad_picture_=0;
+    written_stamp_=0;
+    still_=preserved_=replayed_=0;
+    mapped_=map_trials_=map_checks_=0;
+    relative_tests_=relative_proofs_=relative_kept_=0;
+    dense_tests_=dense_kept_=dense_rays_=0;
+    aurea_blocks_=aurea_pairs_=aurea_peaks_=aurea_confirmed_=aurea_kept_=0;
+    regional_requests_=regional_checks_=regional_kept_=independent_=0;
+    temporal_tests_=temporal_proofs_=temporal_kept_=0;
+    last_cloud_=CloudResult::Off;
+    maintained_=denied_=watched_=0;
+    searched_=recovered_=refused_=reported_tracking_=0;
+    last_trial_=FollowMode::Off;
+    last_keep_=search_blocked_=false;
+    forced_flat_=additional_=0;
     views_.Reset();
     copy_depth_.Reset();
     normal_ms_.Reset();
     reversed_ms_.Reset();
     copy_layer_.Reset();
+    signals_.reset();
     survey_={};
+    witnesses_.discard();
     signature_.Reset();
     done_.Reset();
     done_value_ = 0;
@@ -267,18 +340,256 @@ void BridgeProducer12::tidy() {
     const uint64_t done = done_->GetCompletedValue();
     // Until the two copies and their private join are complete the slot is
     // owned by the producer. A bad receipt can only deliver colour.
-    for (auto& p:pairs_) if (p.expected && p.done<=done) {
+    Pair* ordered[]={&pairs_[0],&pairs_[1]};
+    if (ordered[1]->done<ordered[0]->done) std::swap(ordered[0],ordered[1]);
+    for (auto* pair:ordered) {
+        auto& p=*pair;
+        if (!p.expected || p.done>done) continue;
         const bool current=p.slot>=0 && done!=UINT64_MAX;
-        const bool ok=current && matches_stamp(p.receipt.Get(),p.expected);
+        // A matching marker proves what arrived, not that it is new.
+        // Consume it once, in fence order, even during normal admission
+        // and private checks. Never advance on an unexecuted command list.
+        const bool replayed=current && p.expected<=written_stamp_;
+        if (replayed) ++replayed_;
+        const bool ok=current && !replayed && matches_stamp(p.receipt.Get(),p.expected);
+        if (ok) written_stamp_=p.expected;
         if (current) {
             if (ok) ++verified_;
-            else ++mismatches_;
-            if (!ok && !p.flat) ++forced_flat_;
-            // Only after GPU completion may a probe release its overwritten
-            // slot. Value zero makes it empty, including for a new reader.
-            hand_over(p.slot,p.probe_only ? 0 : p.value,p.info,p.flat || !ok,Extra::None);
+            else { ++mismatches_; last_bad_picture_=p.info.frame_id; }
+            if (!ok && !p.flat && !p.probe_only) ++forced_flat_;
         }
+        if (receipt_trace_ && p.receipt_token)
+            receipt_trace_->receipt(p.receipt_generation,p.receipt_token,p.info.frame_id,p.expected,ok,current);
+        if (!ok && signals_) signals_->reject(p.done);
         if (!ok && p.sampled) survey_.discard_completed(p.done);
+        p.verified=ok;
+    }
+    // Validate all receipts before consuming the grids in submission order.
+    // The matching completed grid, never an older positive, gates this slot.
+    if (signals_) signals_->collect(done);
+    for (auto* pair:ordered) {
+        auto& p=*pair;
+        if (!p.expected || p.done>done) continue;
+        if (p.slot>=0 && done!=UINT64_MAX) {
+            const bool trial=conditional(p.follow);
+            const auto proof=signals_ ? signals_->proof(p.done) : MotionProof{};
+            const bool two=proof.cloud.local_test==BubbleCheck::Partial && two_regions(proof.cloud.excluded);
+            const bool believed=proof.result==FollowResult::Believed;
+            const bool partial=!believed && p.regional && p.receipt_generation==engine_generation() &&
+                regional_requested() && p.snapshot_recorded && p.verified && !p.flat &&
+                p.follow==FollowMode::Map && (single_region(proof.cloud.excluded) || two);
+            const bool current_map=proof.cloud.wake!=WakeCheck::Restored ||
+                (p.regional && p.receipt_generation==engine_generation() && regional_requested() &&
+                 p.snapshot_recorded && !p.flat && p.follow==FollowMode::Map);
+            const bool rest=proof.rest==MotionProof::Rest::Held;
+            const bool current_rest=!rest || (p.regional && p.receipt_generation==engine_generation() &&
+                regional_requested() && p.snapshot_recorded && !p.flat && (p.follow==FollowMode::Continue ||
+                (p.follow==FollowMode::Map && proof.cold==MotionProof::Cold::Held)));
+            const bool current_belief=!believed || (p.regional && p.receipt_generation==engine_generation() &&
+                regional_requested() && p.snapshot_recorded && !p.flat);
+            const bool keep=trial && p.verified && current_map && current_rest && current_belief && (proof.maintained || partial);
+            if(proof.belief.tested && receipt_trace_ && receipt_trace_->enabled()) {
+                const auto& b=proof.belief;
+                char detail[56];
+                std::snprintf(detail,sizeof detail,"%llu %.1f %+.1f %.3f/%.2f/%.2f %s",p.info.frame_id,
+                    b.level,b.evidence,b.impossible,b.worst,b.likeness,
+                    b.denied?"denied":believed && keep?"carried":b.held?"held":"none");
+                receipt_trace_->publication(p.receipt_token,p.info.frame_id,p.expected,detail,"belief");
+            }
+            if(proof.rest!=MotionProof::Rest::Off && receipt_trace_ && receipt_trace_->enabled()) {
+                char detail[56];
+                std::snprintf(detail,sizeof detail,"%llu %u %u %x %u %s",p.info.frame_id,
+                    unsigned(proof.rest),proof.rest_cells,proof.cloud.opening,proof.period,
+                    rest && keep?"held":trial?"trial":"observe");
+                receipt_trace_->publication(p.receipt_token,p.info.frame_id,p.expected,detail,"bubble-still");
+                if(proof.cold!=MotionProof::Cold::None) {
+                    constexpr const char* steps[]={"off","asked","first","held","expired","refused"};
+                    static_assert(std::size(steps)==unsigned(MotionProof::Cold::Refused)+1);
+                    std::snprintf(detail,sizeof detail,"%llu %llu %s",p.info.frame_id,proof.cold_from,
+                        steps[unsigned(proof.cold)]);
+                    receipt_trace_->publication(p.receipt_token,p.info.frame_id,p.expected,detail,"bubble-cold");
+                }
+                // Keep the existing per-original record parseable. Detail
+                // the reasons for a phase refusal and the actual handoff.
+                if(proof.phase!=MotionProof::Phase::None &&
+                   (trial || proof.rest==MotionProof::Rest::Phase || proof.prediction_used)) {
+                    constexpr const char* names[]={
+                        "off","learning","invalid","loop","changed","depth","colour","ready","memory"
+                    };
+                    static_assert(std::size(names)==unsigned(MotionProof::Phase::Unavailable)+1);
+                    std::snprintf(detail,sizeof detail,"%llu %s %u %x/%x/%x %u/%u",p.info.frame_id,
+                        names[unsigned(proof.phase)],proof.period,proof.phase_mask,proof.predicted,
+                        proof.prediction_used,proof.fresh_cells,proof.joint_cells);
+                    receipt_trace_->publication(p.receipt_token,p.info.frame_id,p.expected,detail,"bubble-cycle");
+                }
+            }
+            p.info.double_exclusion=partial && two;
+            if(partial)p.info.excluded_region=proof.cloud.excluded;
+            const auto& cloud=proof.cloud;
+            const bool mapped=keep && proof.result==FollowResult::Mapped;
+            if(cloud.result!=CloudResult::Off)++map_checks_;
+            if(p.follow==FollowMode::Map || (trial && cloud.result!=CloudResult::Off))++map_trials_;
+            if(mapped)++mapped_;
+            const auto& fine=cloud.aurea;
+            aurea_blocks_+=fine.blocks;
+            aurea_peaks_+=std::popcount(fine.peaks);
+            aurea_pairs_+=fine.paired;
+            aurea_confirmed_+=std::popcount(fine.confirmed);
+            if((fine.used || cloud.restored) && mapped)++aurea_kept_;
+            if((cloud.crossing || cloud.carried) && receipt_trace_ && receipt_trace_->enabled()) {
+                char detail[56];
+                std::snprintf(detail,sizeof detail,"%llu %x/%x %s",p.info.frame_id,
+                    cloud.carried,cloud.handover,cloud.crossing?"seed":
+                    cloud.handover && mapped?"linked":"private");
+                receipt_trace_->tracking(p.receipt_token,"landmark-proof",detail);
+            }
+            if((cloud.isolated || cloud.witnesses3d || cloud.rebuilt) && receipt_trace_ && receipt_trace_->enabled()) {
+                char detail[56];
+                std::snprintf(detail,sizeof detail,"%llu %x/%x/%x %s",p.info.frame_id,
+                    cloud.isolated,cloud.witnesses3d,cloud.rebuilt,
+                    partial?"partial":cloud.rebuilt && mapped?"reacquired":"private");
+                receipt_trace_->tracking(p.receipt_token,"spatial-proof",detail);
+            }
+            if(cloud.review)++regional_requests_;
+            if(cloud.independent)++independent_;
+            if(cloud.rechecked)++regional_checks_;
+            if(cloud.restored && mapped)++regional_kept_;
+            if((cloud.review || cloud.rechecked) && receipt_trace_ && receipt_trace_->enabled()) {
+                char detail[56];
+                // Masks are in sensor order. The frame ID distinguishes an
+                // invitation from the subsequent, independently tested copy.
+                std::snprintf(detail,sizeof detail,"%llu %x/%x/%x/%x %s",p.info.frame_id,
+                    cloud.review|cloud.rechecked,cloud.persistent,fine.regions,cloud.independent,
+                    cloud.review?"ask":cloud.restored && mapped?"pass":"deny");
+                receipt_trace_->tracking(p.receipt_token,"region-proof",detail);
+            }
+            if(cloud.dense_tested && receipt_trace_ && receipt_trace_->enabled()) {
+                char detail[56];
+                std::snprintf(detail,sizeof detail,"%llu %u/%u/%x/%x %u %s",p.info.frame_id,
+                    fine.blocks,fine.paired,fine.peaks,fine.confirmed,fine.rays,
+                    fine.used && mapped?"pass":"unused");
+                receipt_trace_->tracking(p.receipt_token,"aurea-proof",detail);
+            }
+            if(cloud.dense_tested) {
+                ++dense_tests_;
+                dense_rays_+=cloud.rays;
+                if(cloud.dense && mapped)++dense_kept_;
+                if(receipt_trace_ && receipt_trace_->enabled()) {
+                    char detail[56];
+                    std::snprintf(detail,sizeof detail,"%llu %x/%x/%x %u %s",p.info.frame_id,
+                        cloud.dense_tested,cloud.blocks,cloud.supported,cloud.rays,
+                        cloud.dense && mapped?"pass":"deny");
+                    receipt_trace_->tracking(p.receipt_token,"dense-proof",detail);
+                }
+            }
+            if(cloud.temporal_tested) {
+                ++temporal_tests_;
+                if(cloud.temporal) {
+                    ++temporal_proofs_;
+                    if(mapped)++temporal_kept_;
+                }
+                if(receipt_trace_ && receipt_trace_->enabled()) {
+                    char detail[56];
+                    std::snprintf(detail,sizeof detail,"%llu %x/%x %s",p.info.frame_id,
+                        cloud.temporal_tested,cloud.persistent,cloud.temporal?(mapped?"pass":"private"):"deny");
+                    receipt_trace_->tracking(p.receipt_token,"temporal-proof",detail);
+                }
+            }
+            if(cloud.relative_tested)++relative_tests_;
+            if(cloud.relative) {
+                ++relative_proofs_;
+                if(mapped)++relative_kept_;
+            }
+            if(receipt_trace_ && cloud.result!=CloudResult::Off &&
+               (partial || (trial && (last_trial_!=p.follow || last_keep_!=keep)) ||
+                (cloud.result!=last_cloud_ && (cloud.result==CloudResult::Ready ||
+                 last_cloud_==CloudResult::Ready || last_cloud_==CloudResult::Accepted)))) {
+                char detail[56];
+                std::snprintf(detail,sizeof detail,"%llu %s%s %u/%x/%u/%u",p.info.frame_id,
+                    cloud_name(cloud.result),cloud.angular?"+rot":"",cloud.inliers,
+                    cloud.regions,cloud.revealed,cloud.witnesses);
+                receipt_trace_->tracking(p.receipt_token,"cloud-proof",detail);
+                // Hex masks in sensor order, keyed to the tested original.
+                // Keep the existing cloud-proof format and channel layout.
+                if(cloud.veto() || cloud.renewed) {
+                    std::snprintf(detail,sizeof detail,"%llu %x/%x/%x/%x/%x/%x %s",
+                        p.info.frame_id,cloud.geometry,cloud.opening,cloud.colour,
+                        cloud.offset,cloud.bracketed,cloud.persistent,
+                        cloud.renewed?"renew":partial?"partial":mapped?"pass":"deny");
+                    receipt_trace_->tracking(p.receipt_token,"cloud-zones",detail);
+                }
+                if(cloud.relative_tested) {
+                    std::snprintf(detail,sizeof detail,"%llu %x/%x %s",p.info.frame_id,
+                        cloud.opening,cloud.joint,cloud.relative?(mapped?"pass":"private"):"deny");
+                    receipt_trace_->tracking(p.receipt_token,"relative-proof",detail);
+                }
+            }
+            last_cloud_=cloud.result;
+            if (p.follow!=FollowMode::Search) search_blocked_=false;
+            const bool blocked=p.follow==FollowMode::Search && !search_blocked_ &&
+                proof.result!=FollowResult::Building && proof.result!=FollowResult::Ready &&
+                proof.result!=FollowResult::Still &&
+                (proof.result!=FollowResult::Gap || last_trial_==FollowMode::Search);
+            if (receipt_trace_ && (blocked || partial || (trial && (last_trial_!=p.follow || last_keep_!=keep)))) {
+                char detail[56];
+                std::snprintf(detail,sizeof detail,"pair %llu %s %u/%u/%x",p.info.frame_id,
+                    p.verified ? follow_name(proof.result) : "receipt",
+                    proof.matched,proof.supported,proof.regions);
+                receipt_trace_->tracking(p.receipt_token,
+                    blocked ? "search-blocked" :
+                    p.follow==FollowMode::Map ? (partial?"regional-pass":keep?"cloud-pass":"cloud-denied") :
+                    surface_trial(p.follow) ? (keep?"continuity-pass":"continuity-denied") :
+                    p.follow==FollowMode::Maintain ? (keep?"hold-pass":"hold-denied") :
+                    (keep?"recovery-pass":"recovery-denied"),detail);
+                if (proof.candidates) {
+                    std::snprintf(detail,sizeof detail,"%llu %u/%u/%u/%u/%u",
+                        p.info.frame_id,proof.candidates,proof.supported,proof.tracked,
+                        proof.moving,proof.persistent);
+                    receipt_trace_->tracking(p.receipt_token,"surface-proof",detail);
+                }
+            }
+            search_blocked_|=blocked;
+            last_trial_=p.follow;
+            last_keep_=keep;
+            if (trial) {
+                if (keep) {
+                    if (proof.result==FollowResult::Still) ++still_;
+                    if (proof.result==FollowResult::Preserved) ++preserved_;
+                    if (p.follow!=FollowMode::Reacquire) ++maintained_;
+                    else ++recovered_;
+                    if (p.probe_only) ++additional_;
+                }
+                else {
+                    if (p.follow!=FollowMode::Reacquire) ++denied_;
+                    else ++refused_;
+                    if (p.verified && !p.probe_only) ++forced_flat_;
+                }
+            }
+            if (p.verified && p.follow==FollowMode::Watch) ++watched_;
+            if (p.verified && p.follow==FollowMode::Search) ++searched_;
+            if(p.regional && receipt_trace_ && receipt_trace_->enabled() &&
+               p.receipt_generation==engine_generation()) {
+                const char* disposition=p.probe_only && !keep ? "private" :
+                    p.flat || !p.verified || (trial && !keep) ? "flat" : partial ? "regional" : "full";
+                char detail[56];
+                std::snprintf(detail,sizeof detail,"%s copy %u gpu %u veto %x region %x",
+                    disposition,unsigned(p.snapshot_recorded),unsigned(p.verified),cloud.veto(),p.info.excluded_region);
+                receipt_trace_->publication(p.receipt_token,p.info.frame_id,p.expected,detail);
+                if(cloud.wake!=WakeCheck::None) {
+                    std::snprintf(detail,sizeof detail,"%llu %llu %x %u",p.info.frame_id,
+                        cloud.wake_from,cloud.wake_support,unsigned(cloud.wake));
+                    receipt_trace_->tracking(p.receipt_token,"bubble-wake",detail);
+                }
+                if(cloud.local_test>=BubbleCheck::Expired) {
+                    std::snprintf(detail,sizeof detail,"%llu %x/%x/%x %u",p.info.frame_id,
+                        cloud.local_support,cloud.persistent,p.info.excluded_region,unsigned(cloud.local_test));
+                    receipt_trace_->tracking(p.receipt_token,"bubble-proof",detail);
+                }
+            }
+            // A failed private confirmation stays private. A watch is flat.
+            hand_over(p.slot,p.probe_only && !keep ? 0 : p.value,p.info,
+                      p.flat || !p.verified || (trial && !keep),Extra::None);
+        }
         p.marker.Reset();
         p.expected=0;
         p.slot=-1;
@@ -286,6 +597,10 @@ void BridgeProducer12::tidy() {
     std::erase_if(retired_, [&](const Retired& r) { return r.done <= done; });
     for (Turn& t : turns_)
         if (t.done <= done) {
+            if (t.private_slot>=0) {
+                if (done!=UINT64_MAX) hand_over(t.private_slot,0,{},true,Extra::None);
+                t.private_slot=-1;
+            }
             t.depth.Reset();
             t.layer.Reset();
         }
@@ -296,11 +611,16 @@ std::optional<DepthResult12> BridgeProducer12::poll_probe() {
     // The fence can advance between tidy and poll. A measurement is
     // unusable until its matching receipt has actually been checked.
     for (const auto& p:pairs_) if (p.expected && p.sampled) return {};
-    return survey_.poll(done_.Get());
+    const auto fence=survey_.pending_fence();
+    auto result=survey_.poll(done_.Get(),&witnesses_);
+    if (result && signals_) result->signals=signals_->observation(fence,result->token);
+    return result;
 }
 
 void BridgeProducer12::drop_textures() {
+    witnesses_.discard();
     for (auto& p:pairs_) p.slot=-1;
+    for (auto& t:turns_) t.private_slot=-1;
     handles_.close();
     for (int i = 0; i < kSlots; ++i) {
         retire(color_[i]);
@@ -389,7 +709,8 @@ bool BridgeProducer12::make_snapshot(const D3D12_RESOURCE_DESC& depth,
 }
 
 HRESULT BridgeProducer12::Copy::record(ID3D12Device* device,Picture source,ID3D12Resource* target,
-                                        ID3D12Resource* marker,ID3D12Resource* receipt) {
+                                        ID3D12Resource* marker,ID3D12Resource* receipt,
+                                        Signals12* writer,const SignalFrame* tracking) {
     constexpr auto direct=D3D12_COMMAND_LIST_TYPE_DIRECT;
     HRESULT hr=S_OK;
     if (!ready) hr=device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&ready));
@@ -403,6 +724,14 @@ HRESULT BridgeProducer12::Copy::record(ID3D12Device* device,Picture source,ID3D1
         hr=device->CreateCommandList(0,direct,allocator.Get(),nullptr,IID_PPV_ARGS(&list));
     }
     if (FAILED(hr)) return hr;
+    if (writer) {
+        if (!tracking || !writer->record(device,list.Get(),*tracking,nullptr,source.resource,nullptr,false,false)) {
+            list->Close();
+            return E_FAIL;
+        }
+        list->CopyBufferRegion(receipt,0,marker,0,kStampBytes);
+        return list->Close();
+    }
     Barriers barriers;
     barriers.add(source.resource,source.state,D3D12_RESOURCE_STATE_COPY_SOURCE);
     barriers.record(list.Get());
@@ -428,7 +757,8 @@ Publish BridgeProducer12::publish(ID3D12CommandQueue* queue, const Picture& colo
                                   const Picture& depth, const FrameInfo& info, Extra kind,
                                   const Picture& extra_picture, float empty_alpha,
                                   const DepthProbe12& probe,ID3D12CommandQueue* depth_queue,
-                                  Stamp12 stamp,bool probe_only) {
+                                  Stamp12 stamp,bool probe_only,SignalOrigin origin,uint64_t receipt_token,
+                                  FollowMode follow,const Picture& watch) {
     tidy();
     if (!is_open() || !queue || !color.resource) {
         error_ = "publish: not open, or no picture";
@@ -437,15 +767,37 @@ Publish BridgeProducer12::publish(ID3D12CommandQueue* queue, const Picture& colo
     if (!engine_present()) return Publish::Idle;
 
     const bool across=depth_queue && depth_queue!=queue;
+    const bool search_probe=follow==FollowMode::Search && probe.token;
+    const bool watching=follow==FollowMode::Watch || (follow==FollowMode::Search && !probe.token);
+    const bool maintaining=follow==FollowMode::Maintain || surface_trial(follow) || follow==FollowMode::Map;
+    if ((origin.writer && (!across || origin.writer!=uintptr_t(depth_queue) || !stamp.expected ||
+                           origin.token!=receipt_token)) || (follow==FollowMode::Map && !origin.writer)) {
+        error_="inconsistent cloud writer";
+        return Publish::Failed;
+    }
+    if (follow!=FollowMode::Off && (!across || !stamp.expected || !origin.epoch || !origin.resource ||
+        !info.frame_id || !engine_generation() ||
+        !origin.token || origin.token!=receipt_token || !signals_ ||
+        (probe.token && probe.token!=origin.token) ||
+        (follow==FollowMode::Reacquire && probe_only) ||
+        (search_probe ? (!probe.resource || depth.resource || watch.resource || probe_only ||
+                         probe.reversed!=origin.reversed) :
+         watching ? (!watch.resource || depth.resource || probe.resource || probe_only ||
+                     watch.state!=D3D12_RESOURCE_STATE_COPY_DEST) :
+                    (!depth.resource || origin.reversed!=info.reversed_depth || watch.resource)))) {
+        error_="inconsistent tracking source";
+        return Publish::Failed;
+    }
     if ((stamp.expected!=0)!=(stamp.buffer!=nullptr) || (stamp.expected && !across) ||
-        (probe_only && (!stamp.expected || depth.resource || !probe.token))) {
+        (probe_only && !maintaining && (depth.resource || !probe.token || !probe.resource))) {
         error_="incomplete depth submission stamp";
         return Publish::Failed;
     }
-    const Picture source=depth.resource ? depth : Picture{probe.resource,probe.state};
+    const Picture source=watching ? watch : depth.resource ? depth : Picture{probe.resource,probe.state};
     Pair* pair=nullptr;
     const auto completed=done_->GetCompletedValue();
     if (sync_failed_ || completed==UINT64_MAX) return Publish::Failed;
+    if (watching && !can_watch()) return Publish::Busy;
     // The shared timeline must never be signalled out of order when a menu,
     // a probe or a scene change switches the publishing queue.
     if (across!=joining_ && completed<done_value_) return Publish::Busy;
@@ -471,6 +823,13 @@ Publish BridgeProducer12::publish(ID3D12CommandQueue* queue, const Picture& colo
     D3D12_RESOURCE_DESC depth_desc = {};
     if (depth.resource || across) {
         depth_desc = source.resource->GetDesc();
+        if (watching && (depth_desc.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+            depth_desc.DepthOrArraySize!=1 || depth_desc.MipLevels!=1 ||
+            (depth_desc.Flags&D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) ||
+            family_of(depth_desc.Format).typeless!=depth_desc.Format)) {
+            error_="invalid private tracking surface";
+            return Publish::Failed;
+        }
     } else {
         // Whatever the last scene had: a menu must not cost new textures.
         depth_desc.SampleDesc.Count = 1;
@@ -493,7 +852,8 @@ Publish BridgeProducer12::publish(ID3D12CommandQueue* queue, const Picture& colo
     ID3D12Resource* const layer = kind == Extra::Layer ? extra.resource : nullptr;
     const Picture twin = layer ? Picture{} : extra;
     const Shape shape{uint32_t(color_desc.Width), color_desc.Height,
-                      uint32_t(depth_desc.Width), depth_desc.Height,
+                      ((probe_only && !maintaining) || watching) && shape_.depth_width ? shape_.depth_width : uint32_t(depth_desc.Width),
+                      ((probe_only && !maintaining) || watching) && shape_.depth_height ? shape_.depth_height : depth_desc.Height,
                       shareable(color_desc.Format), extra_format};
     if (shape.format == DXGI_FORMAT_UNKNOWN || color_desc.SampleDesc.Count != 1 ||
         !depth_samples(depth_desc.SampleDesc.Count) ||
@@ -515,25 +875,36 @@ Publish BridgeProducer12::publish(ID3D12CommandQueue* queue, const Picture& colo
         }
     }
     auto& snapshot=pair ? pair->snapshot : snapshot_;
-    if ((depth.resource || across) && !make_snapshot(depth_desc,snapshot,across))
+    // Watch used to read a sparse grid on the writer queue. For the
+    // regional consumer, keep the full current source private in this
+    // pair until the same fence and receipt have been checked. Watch
+    // never publishes it. Fall back to the sparse path under memory pressure.
+    const bool regional=pair && stamp.expected && regional_requested();
+    const bool split_depth=watching && (!regional || !make_snapshot(depth_desc,snapshot,true));
+    if (!watching && (depth.resource || across) && !make_snapshot(depth_desc,snapshot,across))
         return Publish::Failed;
 
     // The card may be several pictures late: then the oldest submission's memory is
     // not free yet either.
     Turn& turn = turns_[turn_];
-    if (done_->GetCompletedValue() < turn.done) return Publish::Busy;
+    if (done_->GetCompletedValue() < turn.done || turn.private_slot>=0) return Publish::Busy;
     const int index =
         take_slot(read_fence_->GetCompletedValue(), written_fence_->GetCompletedValue());
     if (index < 0) return Publish::Busy;
 
+    SignalFrame frame{origin,info.frame_id,GetTickCount64(),engine_generation(),
+                      shape.width,shape.height,uint32_t(shape.format),uint32_t(info.color_space),
+                      uint32_t(depth_desc.Width),depth_desc.Height,false,follow,stamp.expected};
     HRESULT hr=S_OK;
+    frame.regional=regional && !split_depth;
     if (pair) {
         if (stamp.expected && !pair->receipt)
             hr=make_buffer(device_.Get(),D3D12_HEAP_TYPE_READBACK,kStampBytes,
                            pair->receipt.GetAddressOf());
         if (SUCCEEDED(hr)) hr=pair->colour.record(device_.Get(),color,color_[index].Get());
-        if (SUCCEEDED(hr)) hr=pair->depth.record(device_.Get(),source,snapshot.Get(),
-                                                  stamp.buffer,pair->receipt.Get());
+        if (SUCCEEDED(hr)) hr=pair->depth.record(device_.Get(),source,split_depth?nullptr:snapshot.Get(),
+                                                  stamp.buffer,pair->receipt.Get(),
+                                                  split_depth?signals_.get():nullptr,&frame);
     }
     if (SUCCEEDED(hr)) hr = turn.allocator->Reset();
     if (SUCCEEDED(hr)) hr = list_->Reset(turn.allocator.Get(), copy_depth_.Get());
@@ -562,7 +933,7 @@ Publish BridgeProducer12::publish(ID3D12CommandQueue* queue, const Picture& colo
         barriers.add(depth.resource, D3D12_RESOURCE_STATE_COPY_SOURCE, depth.state);
         barriers.add(twin.resource, D3D12_RESOURCE_STATE_COPY_SOURCE, twin.state);
     }
-    if (depth.resource || pair)
+    if (!split_depth && (depth.resource || pair))
         barriers.add(snapshot.Get(), D3D12_RESOURCE_STATE_COPY_DEST, kRead);
     barriers.record(list_.Get());
     // One texture read into another by a shader; `pair` is which of the turn's views.
@@ -605,8 +976,21 @@ Publish BridgeProducer12::publish(ID3D12CommandQueue* queue, const Picture& colo
     }
     const bool sampled=survey_.record(device_.Get(),list_.Get(),probe,color_[index].Get(),
         layer ? extra_[index].Get() : nullptr,
-        pair || (depth.resource && probe.resource==depth.resource) ? snapshot.Get() : nullptr,across);
-    if (depth.resource || pair) {
+        pair || (depth.resource && probe.resource==depth.resource) ? snapshot.Get() : nullptr,across,
+        info.color_space);
+    bool observed=false;
+    if (signals_) {
+        // Only read the snapshot already joined by this submission. A
+        // different private local candidate has no readable copy here.
+        const bool same=origin.resource && origin.token && (pair ||
+            (depth.resource && (!probe.token || depth.resource==probe.resource)));
+        frame.sampled=sampled && same;
+        if (!same) frame.source.resource=frame.source.token=0;
+        observed=signals_->record(device_.Get(),list_.Get(),frame,color_[index].Get(),
+                                  same && !split_depth ? snapshot.Get() : nullptr,layer ? extra_[index].Get() : nullptr,
+                                  across || sampled,sampled);
+    }
+    if (!split_depth && (depth.resource || pair)) {
         barriers.add(snapshot.Get(), kRead, D3D12_RESOURCE_STATE_COPY_DEST);
         barriers.record(list_.Get());
     }
@@ -649,15 +1033,27 @@ Publish BridgeProducer12::publish(ID3D12CommandQueue* queue, const Picture& colo
     }
     joining_=across;
     if (sampled) survey_.submitted(turn.done);
+    if (observed) signals_->submitted(turn.done);
     turn_ = (turn_ + 1) % kTurns;
     if (stamp.expected) {
         pair->slot=index;
         pair->value=value;
         pair->expected=stamp.expected;
+        pair->receipt_token=receipt_token;
+        pair->receipt_generation=engine_generation();
         pair->info=info;
+        pair->info.excluded_region=0;
+        pair->info.double_exclusion=false;
+        pair->regional=regional;
+        pair->snapshot_recorded=!split_depth;
         pair->flat=!depth.resource;
         pair->probe_only=probe_only;
+        pair->follow=follow;
         pair->sampled=sampled;
+    } else if (probe_only) {
+        // A competing surface must never replace a good pair with a flat
+        // frame. Keep the staging slot private until the GPU has finished.
+        turn.private_slot=index;
     } else {
         hand_over(index,value,info,!depth.resource,extra.resource ? kind : Extra::None);
     }

@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 345" width="1200" height="345" role="img" aria-labelledby="t d" font-family="'Segoe UI',Helvetica,Arial,sans-serif">
+<title id="t">How each display format carries the two views</title>
+<desc id="d">Frame packing sends two full pictures. Side by side and top and bottom share one picture in halves. Red and cyan mix both in the colours. LeiaSR weaves them into a glasses-free panel.</desc>
+<defs>
+<linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1a2268"/><stop offset="1" stop-color="#4a3fae"/></linearGradient>
+<radialGradient id="ora" cx=".35" cy=".3" r=".8"><stop offset="0" stop-color="#ffc27a"/><stop offset=".55" stop-color="#ff7a1a"/><stop offset="1" stop-color="#c93a08"/></radialGradient>
+<radialGradient id="blu" cx=".35" cy=".3" r=".8"><stop offset="0" stop-color="#a6dcff"/><stop offset=".55" stop-color="#2a9df4"/><stop offset="1" stop-color="#1258b8"/></radialGradient>
+<marker id="at" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#67f0d2"/></marker>
+<marker id="ad" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#a9b6d6"/></marker>
+</defs>
+<rect width="1200" height="345" rx="22" fill="#0b1226"/>
+<text x="140" y="50" font-size="20" fill="#67f0d2" text-anchor="middle" font-weight="600">Frame packing</text>
+<rect x="60" y="74" width="160" height="86" fill="#ff5d6c" fill-opacity=".28" stroke="#ff5d6c" stroke-width="2"/><text x="140.0" y="125.0" font-size="22" fill="#eef3ff" text-anchor="middle" font-weight="600">L</text>
+<rect x="60" y="160" width="160" height="12" fill="#05070f"/>
+<rect x="60" y="172" width="160" height="86" fill="#19c3e6" fill-opacity=".28" stroke="#19c3e6" stroke-width="2"/><text x="140.0" y="223.0" font-size="22" fill="#eef3ff" text-anchor="middle" font-weight="600">R</text>
+<text x="140" y="290" font-size="15.5" fill="#a9b6d6" text-anchor="middle" font-weight="400">the full picture for each eye</text>
+<text x="140" y="314" font-size="15.5" fill="#eef3ff" text-anchor="middle" font-weight="400">TV or projector: automatic</text>
+<text x="370" y="50" font-size="20" fill="#67f0d2" text-anchor="middle" font-weight="600">Side by side</text>
+<rect x="280" y="110" width="90" height="101" fill="#ff5d6c" fill-opacity=".28" stroke="#ff5d6c" stroke-width="2"/><text x="325.0" y="168.5" font-size="22" fill="#eef3ff" text-anchor="middle" font-weight="600">L</text>
+<rect x="370" y="110" width="90" height="101" fill="#19c3e6" fill-opacity=".28" stroke="#19c3e6" stroke-width="2"/><text x="415.0" y="168.5" font-size="22" fill="#eef3ff" text-anchor="middle" font-weight="600">R</text>
+<text x="370" y="290" font-size="15.5" fill="#a9b6d6" text-anchor="middle" font-weight="400">half the width for each eye</text>
+<text x="370" y="314" font-size="15.5" fill="#eef3ff" text-anchor="middle" font-weight="400">TV: choose &#8220;side by side&#8221;</text>
+<text x="600" y="50" font-size="20" fill="#67f0d2" text-anchor="middle" font-weight="600">Top and bottom</text>
+<rect x="510" y="110" width="180" height="50" fill="#ff5d6c" fill-opacity=".28" stroke="#ff5d6c" stroke-width="2"/><text x="600.0" y="143.0" font-size="22" fill="#eef3ff" text-anchor="middle" font-weight="600">L</text>
+<rect x="510" y="160" width="180" height="51" fill="#19c3e6" fill-opacity=".28" stroke="#19c3e6" stroke-width="2"/><text x="600.0" y="193.5" font-size="22" fill="#eef3ff" text-anchor="middle" font-weight="600">R</text>
+<text x="600" y="290" font-size="15.5" fill="#a9b6d6" text-anchor="middle" font-weight="400">half the height for each eye</text>
+<text x="600" y="314" font-size="15.5" fill="#eef3ff" text-anchor="middle" font-weight="400">TV: choose &#8220;top and bottom&#8221;</text>
+<text x="830" y="50" font-size="20" fill="#67f0d2" text-anchor="middle" font-weight="600">Red / cyan</text>
+<rect x="740" y="110" width="180" height="101" fill="#0d1430" stroke="#2c3a66" stroke-width="2"/><g style="mix-blend-mode:screen"><circle cx="818" cy="160" r="34" fill="#ff5d6c" fill-opacity=".75"/><circle cx="842" cy="160" r="34" fill="#19c3e6" fill-opacity=".75"/></g>
+<text x="830" y="290" font-size="15.5" fill="#a9b6d6" text-anchor="middle" font-weight="400">both in the colours</text>
+<text x="830" y="314" font-size="15.5" fill="#eef3ff" text-anchor="middle" font-weight="400">any screen, paper glasses</text>
+<text x="1060" y="50" font-size="20" fill="#67f0d2" text-anchor="middle" font-weight="600">LeiaSR</text>
+<rect x="970" y="110" width="15" height="101" fill="#19c3e6" fill-opacity=".45"/><rect x="985" y="110" width="15" height="101" fill="#ff5d6c" fill-opacity=".45"/><rect x="1000" y="110" width="15" height="101" fill="#19c3e6" fill-opacity=".45"/><rect x="1015" y="110" width="15" height="101" fill="#ff5d6c" fill-opacity=".45"/><rect x="1030" y="110" width="15" height="101" fill="#19c3e6" fill-opacity=".45"/><rect x="1045" y="110" width="15" height="101" fill="#ff5d6c" fill-opacity=".45"/><rect x="1060" y="110" width="15" height="101" fill="#19c3e6" fill-opacity=".45"/><rect x="1075" y="110" width="15" height="101" fill="#ff5d6c" fill-opacity=".45"/><rect x="1090" y="110" width="15" height="101" fill="#19c3e6" fill-opacity=".45"/><rect x="1105" y="110" width="15" height="101" fill="#ff5d6c" fill-opacity=".45"/><rect x="1120" y="110" width="15" height="101" fill="#19c3e6" fill-opacity=".45"/><rect x="1135" y="110" width="15" height="101" fill="#ff5d6c" fill-opacity=".45"/>
+<rect x="970" y="110" width="180" height="101" fill="none" stroke="#2c3a66" stroke-width="2"/>
+<text x="1060" y="290" font-size="15.5" fill="#a9b6d6" text-anchor="middle" font-weight="400">woven into the panel</text>
+<text x="1060" y="314" font-size="15.5" fill="#eef3ff" text-anchor="middle" font-weight="400">no glasses, experimental</text>
+</svg>

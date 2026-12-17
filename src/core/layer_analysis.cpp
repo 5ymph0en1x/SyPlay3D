@@ -1,4 +1,5 @@
 #include "core/layer_analysis.h"
+#include "core/probe_colour.h"
 
 #include <algorithm>
 #include <array>
@@ -90,6 +91,8 @@ LayerAnalysis analyse_layers(std::span<const LayerPoint> grid,LayerSource source
         const int nearby=contrast(colour(i-step),colour(i))+contrast(colour(i+step),colour(i+2*step));
         return std::clamp((float(edge)-.375f*float(nearby)-6)/42,0.f,1.f);
     };
+    struct Region { float normal=0, inverted=0; int edges=0; };
+    std::array<Region,12> regions{};
     struct Tile { float difference=0; int n=0; };
     std::array<Tile,((w+15)/16)*((h+15)/16)> tiles{};
     for (int y=2;y<h-2;++y) for (int x=2;x<w-2;++x) {
@@ -104,6 +107,10 @@ LayerAnalysis analyse_layers(std::span<const LayerPoint> grid,LayerSource source
                                     grid[j].extra,grid[j+opposite].extra})>>24)>=40)
                 continue;
             const float u=score(i,step), f=score(j,opposite);
+            auto& region=regions[(y*3/h)*4+x*4/w];
+            region.normal+=u;
+            region.inverted+=f;
+            ++region.edges;
             r.upright+=u;
             r.flipped+=f;
             ++r.edges;
@@ -111,6 +118,16 @@ LayerAnalysis analyse_layers(std::span<const LayerPoint> grid,LayerSource source
             tile.difference+=u-f;
             ++tile.n;
         }
+    }
+    // Keep the original global decision for calibration. Only the live
+    // depth survey may use these independent local measurements.
+    for (unsigned i=0;i<regions.size();++i) {
+        const auto& z=regions[i];
+        if (z.edges<16 || std::max(z.normal,z.inverted)<.30f*z.edges ||
+            std::abs(z.normal-z.inverted)<.16f*z.edges) continue;
+        auto& side=z.normal>z.inverted ? r.normal_regions : r.inverted_regions;
+        side.mask|=1u<<i;
+        side.edges+=z.edges;
     }
     for (const auto& tile:tiles) {
         if (tile.n<3 || std::abs(tile.difference)<.12f*float(tile.n)) continue;
@@ -147,7 +164,7 @@ LayerAnalysis analyse_layers(const FrameData& f) {
         const auto sample=[&](const std::vector<uint8_t>& data,bool pq) {
             uint32_t v;
             std::memcpy(&v,&data[c],4);
-            return pq ? ((v>>2)&255u)|((v>>4)&0xff00u)|((v>>6)&0xff0000u) : v;
+            return pq ? probe_colour_pq10(v) : v;
         };
         const bool pq=f.color_space==ColorSpace::Pq;
         auto& p=grid[y*w+x];

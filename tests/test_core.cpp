@@ -3,8 +3,10 @@
 #include <filesystem>
 #include <fstream>
 
+#include "apps/edid.h"
 #include "apps/nvidia_mode.h"
 #include "apps/stable_depth.h"
+#include "apps/game_framegen.h"
 #include "check.h"
 #include "core/frame_file.h"
 #include "core/layout.h"
@@ -12,6 +14,61 @@
 
 using namespace sj3d;
 namespace fs = std::filesystem;
+
+TEST(edid_requires_complete_checked_blocks) {
+    std::array<unsigned char,256> e = {0,255,255,255,255,255,255,0,1,2};
+    e[18] = 1;
+    e[126] = 1;
+    e[127] = 1;
+    e[128] = 2;
+    e[255] = 254;
+    CHECK(valid_edid(e));
+    CHECK(!valid_edid(std::span(e).first(128)));
+    CHECK(!valid_edid(std::span(e).first(127)));
+    e[254] = 1;
+    CHECK(!valid_edid(e));
+    e[254] = e[128] = e[255] = 0;
+    CHECK(!valid_edid(e));
+    e[126] = 0;
+    e[127] = 2;
+    CHECK(!valid_edid(e));
+    CHECK(valid_edid(std::span(e).first(128)));
+    e[0] = e[127] = 1;
+    CHECK(!valid_edid(std::span(e).first(128)));
+}
+
+TEST(game_framegen_detects_recent_cadence_and_recovers) {
+    using State=GameFrameGen::State;
+    for (unsigned extra : {1u,2u,3u}) {
+        GameFrameGen m;
+        CHECK(m.sample(0,0,0,0)==State::Quiet);
+        for (unsigned i=1;i<=5;++i)
+            CHECK(m.sample(100*i,0,100*i,100*i*extra)==State::Quiet); // menu
+        for (unsigned i=6;i<=8;++i)
+            CHECK(m.sample(100*i,0,500,100*i*extra)==(i==8 ? State::Likely : State::Quiet));
+        CHECK(m.factor()==extra+1);
+        CHECK(m.sample(900,0,550,900*extra)==State::Likely);
+        CHECK(m.sample(1000,0,600,1000*extra)==State::DepthLoss);
+        CHECK(m.sample(1000,0,600,1000*extra)==State::DepthLoss);
+        CHECK(m.sample(1100,0,600,1100*extra)==State::Likely);
+        CHECK(m.sample(1200,0,600,1100*extra)==State::Likely);
+        CHECK(m.sample(1300,0,600,1100*extra)==State::Quiet);
+        CHECK(m.sample(0,0,0,0)==State::Quiet && m.factor()==0);
+    }
+}
+
+TEST(game_framegen_ignores_isolated_repeats_and_counter_resets) {
+    GameFrameGen m;
+    using State=GameFrameGen::State;
+    for (unsigned i=0;i<8;++i) CHECK(m.sample(100*i,0,i,25*i)==State::Quiet);
+    CHECK(m.sample(800,0,15,275)==State::Quiet);
+    CHECK(m.sample(900,0,16,375)==State::Quiet);
+    CHECK(m.sample(100,0,0,100)==State::Quiet);
+    CHECK(m.sample(200,0,0,200)==State::Quiet);
+    CHECK(m.sample(300,0,0,300)==State::Quiet);
+    CHECK(m.sample(400,0,0,400)==State::Likely);
+    CHECK(m.sample(0,0,0,0)==State::Quiet);
+}
 
 TEST(stable_depth_needs_continuous_real_frames) {
     StableDepth track;

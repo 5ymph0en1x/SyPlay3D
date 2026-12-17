@@ -40,8 +40,15 @@ public:
     bool connected() const { return shared_ != nullptr; }
     DWORD producer_pid() const { return shared_ ? shared_->producer_pid : 0; }
     bool producer_alive() const;
+    LONG64 producer_id() const { return shared_ ? read_word(shared_->producer) : 0; }
+    uint32_t engine_generation() const { return engine_count(engine_); }
     // False once another engine has connected: the pictures are its own now.
     bool in_charge() const;
+    void regional_depth(bool enable);
+
+    // How much older than the newest picture a verified one may be, when the
+    // newest has no depth and the engine reads regional depths.
+    static constexpr int kVerifiedAgeMs = 30;
 
     // The newest FINISHED picture, or false when none is newer than the last
     // one. Waits at most `timeout_ms` for a picture the game's card is still
@@ -66,9 +73,11 @@ public:
 private:
     template <class T> using ComPtr = Microsoft::WRL::ComPtr<T>;
 
+    bool regional_=false;
     bool open_textures(uint32_t generation);
     void hand_back(ID3D11DeviceContext4* ctx);
     void drop_textures();
+    void prefer_verified(int& chosen, SlotWord& chosen_word, uint64_t finished) const;
 
     ComPtr<ID3D11Device5> device_;
     HANDLE mapping_ = nullptr, producer_ = nullptr, event_ = nullptr;
@@ -80,6 +89,7 @@ private:
     double retry_at_ = 0;          // ... and when to try it again
     int held_ = -1;                // the slot we read
     uint64_t last_ = 0;            // the last picture's number in the fence
+    bool last_live_ = false;       // it had its own verified depth
     uint64_t read_value_ = 0;
     uint32_t width_ = 0, height_ = 0, depth_width_ = 0, depth_height_ = 0;
     ComPtr<ID3D11ShaderResourceView> color_[kSlots], depth_[kSlots], extra_[kSlots];

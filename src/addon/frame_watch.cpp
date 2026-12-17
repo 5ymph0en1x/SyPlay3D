@@ -59,9 +59,14 @@ void FrameWatch::draw(uint64_t vertices) {
 }
 
 void FrameWatch::draw_indirect(uint32_t count) {
-    if (!current_) return;
+    draw_bundle({0,count,count});
+}
+
+void FrameWatch::draw_bundle(const Work& work) {
+    if (!current_ || !work.draws) return;
     if (Content* c = find(current_)) {
-        c->work += {0, count, count};
+        c->work += work;
+        if (work.vertices) count(c->ranges,range_,work.vertices);
         c->last_draw = ++clock_;
         c->touched = true;
     }

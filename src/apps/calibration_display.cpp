@@ -3,29 +3,41 @@
 #include <algorithm>
 
 namespace sj3d {
-namespace {
 
-std::wstring caption(const CalibrationProgress& p, bool fr) {
+DepthHint depth_hint(const std::string& code, bool intermittent) {
+    return code == "CHECKING" || code == "MISALIGNED" ? DepthHint::Searching :
+           code == "INTERMITTENT" || intermittent ? DepthHint::Intermittent : DepthHint::None;
+}
+
+std::wstring calibration_caption(const CalibrationProgress& p, bool fr, DepthHint hint) {
     const auto count = [](int n) {
         return std::to_wstring(n) + L" / " + std::to_wstring(CalibrationProgress::goal);
     };
     switch (p.phase) {
         case CalibrationPhase::Scenes: return count(p.scenes) + (fr ? L" scènes" : L" scenes");
         case CalibrationPhase::Hud: return L"HUD  " + count(p.hud);
-        case CalibrationPhase::NoDepth: return fr ? L"Sans profondeur" : L"No depth";
-        case CalibrationPhase::Applied: return fr ? L"Profil appliqué" : L"Profile applied";
-        case CalibrationPhase::Loaded: return fr ? L"Profil chargé" : L"Profile loaded";
+        case CalibrationPhase::NoDepth:
+            if (hint == DepthHint::Searching) return fr ? L"Recherche de la profondeur" : L"Searching for depth";
+            return fr ? L"Sans profondeur" : L"No depth";
+        case CalibrationPhase::Applied:
+        case CalibrationPhase::Loaded:
+            if (hint == DepthHint::Intermittent)
+                return fr ? L"Profil enregistré, relief intermittent" : L"Profile saved, intermittent relief";
+            if (p.phase == CalibrationPhase::Applied) return fr ? L"Profil appliqué" : L"Profile applied";
+            return fr ? L"Profil chargé" : L"Profile loaded";
         case CalibrationPhase::Inconclusive: return fr ? L"Profil inchangé" : L"No change";
         case CalibrationPhase::Error: return fr ? L"Analyse arrêtée" : L"Analysis stopped";
         default: return fr ? L"En attente" : L"Waiting";
     }
 }
 
+namespace {
+
 // Rasterize only when the counters change. No window, screen DC or font installation.
 ComPtr<ID3D11Texture2D> make_card(ID3D11Device* device, const CalibrationProgress& p,
-                                 bool fr, int w, int h) {
-    const auto label = caption(p,fr);
-    const bool warning = p.phase == CalibrationPhase::NoDepth || p.phase == CalibrationPhase::Error ||
+                                 bool fr, DepthHint hint, int w, int h) {
+    const auto label = calibration_caption(p,fr,hint);
+    const bool warning = hint == DepthHint::Intermittent || p.phase == CalibrationPhase::NoDepth || p.phase == CalibrationPhase::Error ||
                          p.phase == CalibrationPhase::Inconclusive;
     const COLORREF accent = warning ? RGB(255,194,119) : RGB(101,238,209);
     const int edge = w/24, y = h*2/5;
@@ -40,7 +52,9 @@ ComPtr<ID3D11Texture2D> make_card(ID3D11Device* device, const CalibrationProgres
     if (!dc) return {};
     void* bits = nullptr;
     HBITMAP image = CreateDIBSection(dc,&info,DIB_RGB_COLORS,&bits,nullptr,0);
-    HFONT font = CreateFontW(-w/19,0,0,0,FW_SEMIBOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
+    // A long message takes two smaller rows, the title above it.
+    const bool tall = label.size() > 20;
+    HFONT font = CreateFontW(tall ? -w/25 : -w/19,0,0,0,FW_SEMIBOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
                              OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,ANTIALIASED_QUALITY,
                              DEFAULT_PITCH,L"Segoe UI");
     if (image && font) {
@@ -52,12 +66,13 @@ ComPtr<ID3D11Texture2D> make_card(ID3D11Device* device, const CalibrationProgres
         };
         fill({0,0,w,h},RGB(12,21,35));
         SetBkMode(dc,TRANSPARENT);
-        RECT row{edge,0,w-edge,2*y};
+        RECT row{edge,0,w-edge,tall ? y : 2*y};
         constexpr UINT format = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
         SetTextColor(dc,RGB(242,248,255));
         DrawTextW(dc,L"AutoCalibrate",-1,&row,format);
         SetTextColor(dc,accent);
-        DrawTextW(dc,label.c_str(),-1,&row,format | DT_RIGHT);
+        if (tall) OffsetRect(&row,0,y);
+        DrawTextW(dc,label.c_str(),-1,&row,tall ? format : format | DT_RIGHT);
         RECT bar{edge,2*y,w-edge,2*y+std::max(3,h/13)};
         fill(bar,RGB(51,72,97));
         int n = p.phase == CalibrationPhase::Hud ? p.hud : p.scenes;
@@ -90,10 +105,11 @@ ComPtr<ID3D11Texture2D> make_card(ID3D11Device* device, const CalibrationProgres
 
 }  // namespace
 
-void CalibrationDisplay::set(const CalibrationProgress& state,bool french) {
-    if (state_ == state && french_ == french) return;
+void CalibrationDisplay::set(const CalibrationProgress& state,bool french,DepthHint hint) {
+    if (state_ == state && french_ == french && hint_ == hint) return;
     clear();
     state_ = state;
+    hint_ = hint;
     french_ = french;
 }
 
@@ -115,7 +131,7 @@ void CalibrationDisplay::draw(const Gpu& gpu,const Texture& left,const Texture& 
     if (width_ != w) {
         width_ = w;
         height_ = w/6;
-        card_ = make_card(gpu.device.Get(),*state_,french_,width_,height_);
+        card_ = make_card(gpu.device.Get(),*state_,french_,hint_,width_,height_);
     }
     if (!card_) return;
     for (auto* eye : {left.tex.Get(),right.tex.Get()})

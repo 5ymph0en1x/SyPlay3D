@@ -1,5 +1,6 @@
 // The interface, laid over the relief like subtitles.
 #include <cmath>
+#include <optional>
 #include <random>
 
 #include "addon/interface_watch.h"
@@ -55,8 +56,9 @@ struct Stage {
     Laid lay(const InterfaceSettings& s, InterfaceLayer* kept = nullptr, float ms = 0.0f) {
         Gpu& g = gpu();
         static ReliefRenderer renderer(g.device.Get(), shaders());
-        InterfaceLayer own(g.device.Get(), shaders());
-        InterfaceLayer& layer = kept ? *kept : own;
+        std::optional<InterfaceLayer> own;
+        if (!kept) own.emplace(g.device.Get(), shaders());
+        InterfaceLayer& layer = kept ? *kept : *own;
         const auto upload = [&](const Image& i) {
             return make_texture(g.device.Get(), i.w, i.h, DXGI_FORMAT_R8G8B8A8_UNORM,
                                 D3D11_BIND_SHADER_RESOURCE, i.px.data(), i.w * 4);

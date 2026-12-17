@@ -3,8 +3,10 @@
 #include <fstream>
 
 #include "check.h"
+#include "addon/depth_survey.h"
 #include "core/autocalibrate.h"
 #include "core/capture.h"
+#include "core/probe_colour.h"
 #include "relief/layers.h"
 #include "relief_for_tests.h"
 
@@ -60,7 +62,125 @@ const auto replay_enabled=[] {
     if (std::getenv("SJ3D_PLANET_REPLAY")) Register("layers_planet_replay",replay_planet);
     return true;
 }();
+// The same light, sent as HDR10 with white at 203 cd/m2.
+FrameData as_hdr10(FrameData f) {
+    const auto code=[](uint8_t v) {
+        const double e=v/255., l=e<=.04045 ? e/12.92 : std::pow((e+.055)/1.055,2.4);
+        const double y=std::pow(l*203/10000,.1593017578125);
+        const double pq=std::pow((.8359375+18.8515625*y)/(1+18.6875*y),78.84375);
+        return uint32_t(std::lround(pq*1023));
+    };
+    for (auto* image:{&f.rgba,&f.clean}) for (size_t i=0;i<image->size();i+=4) {
+        auto* p=image->data()+i;
+        const uint32_t v=code(p[0])|code(p[1])<<10|code(p[2])<<20|3u<<30;
+        std::memcpy(p,&v,4);
+    }
+    f.color_space=ColorSpace::Pq;
+    return f;
+}
 } // namespace
+
+TEST(layers_pq_scene_scores_like_its_sdr_original) {
+    for (bool flipped:{false,true}) {
+        auto sdr=scene(flipped,false);
+        sdr.rgba=sdr.clean;
+        sdr.clean.clear();
+        const auto a=analyse_layers(sdr),b=analyse_layers(as_hdr10(sdr));
+        CHECK_MSG(a.flip_y==flipped && b.flip_y==a.flip_y && a.edges==b.edges &&
+                  std::abs(a.upright-b.upright)<.02f && std::abs(a.flipped-b.flipped)<.02f,
+                  "SDR %s, HDR10 %s",a.report().c_str(),b.report().c_str());
+    }
+}
+
+TEST(layers_probe_colour_references) {
+    CHECK(probe_colour(.5f,0,1,ColorSpace::Sdr)==(0xff0000u|128u));
+    CHECK(probe_colour(-1,2,.2f,ColorSpace::Sdr)==(0x330000u|0xff00u));
+    // 203 cd/m2 is white in both transports. Brighter light saturates.
+    CHECK(probe_colour(203/80.f,0,9,ColorSpace::ScRgb)==0xff00ffu);
+    CHECK((probe_colour(.5807f,.5807f,0,ColorSpace::Pq)&0xffffu)>=0xfefeu);
+    CHECK(probe_colour(0,-1,1,ColorSpace::Pq)==0xff0000u);
+    for (uint32_t v=0;v<1024;v+=31) {
+        const uint32_t code=v|(1023-v)<<10|(v/2)<<20;
+        CHECK(probe_colour_pq10(code)==probe_colour(v/1023.f,(1023-v)/1023.f,(v/2)/1023.f,ColorSpace::Pq));
+    }
+}
+
+TEST(layers_sdr_frame_is_unchanged) {
+    auto f=scene(false,true);
+    for (size_t i=0;i<f.rgba.size();++i) { f.rgba[i]=uint8_t(f.rgba[i]-i*7%11); f.clean[i]=uint8_t(f.clean[i]-i*7%11); }
+    std::vector<LayerPoint> grid(kProbeWidth*kProbeHeight);
+    for (int y=0;y<kProbeHeight;++y) for (int x=0;x<kProbeWidth;++x) {
+        auto& p=grid[y*kProbeWidth+x];
+        const size_t at=4*(size_t(2*y+1)*f.width+2*x+1);
+        std::memcpy(&p.whole,&f.rgba[at],4);
+        std::memcpy(&p.extra,&f.clean[at],4);
+        p.depth=f.depth[y*kProbeWidth+x];
+    }
+    const auto a=analyse_layers(f),b=analyse_layers(grid,LayerSource::Clean,true,true);
+    CHECK(a.edges>100 && a.upright==b.upright && a.flipped==b.flipped && a.signature==b.signature &&
+          a.linear_error==b.linear_error && a.white_samples==b.white_samples);
+}
+
+TEST(layers_regions_find_distributed_matches_in_a_diluted_scene) {
+    constexpr int w=kProbeWidth,h=kProbeHeight;
+    // Depth contours in twelve cells. Only three are visible in colour.
+    // The remaining nine dilute the whole-image match below the global gate.
+    const auto sample=[](unsigned visible,bool inverted,bool hidden,
+                         unsigned light=41,int shift=0) {
+        std::vector<LayerPoint> grid(w*h);
+        for (int y=0;y<h;++y) for (int x=0;x<w;++x) {
+            const unsigned region=(y/60)*4+x/80;
+            const int phase=(x+shift)%20;
+            const bool bar=y%60>=5 && y%60<28 && phase>=4 && phase<12;
+            const bool match=visible & (1u<<region);
+            grid[(inverted?h-1-y:y)*w+x].depth=bar?.25f:.001f;
+            grid[y*w+x].whole=bar && match ? light*0x010101u : 0;
+            grid[y*w+x].extra=hidden && match ? 0xffffffffu : 0;
+        }
+        return analyse_layers(grid,hidden?LayerSource::Alpha:LayerSource::Composite,true,false);
+    };
+    constexpr unsigned spread=(1u<<1)|(1u<<7)|(1u<<8);
+    for (bool flip:{false,true}) {
+        const auto a=sample(spread,flip,false);
+        CHECK(!a.flip_y && a.edges>100);
+        constexpr unsigned mirrored=(1u<<9)|(1u<<7)|(1u<<0);
+        CHECK((flip?a.inverted_regions.mask:a.normal_regions.mask)==(flip?mirrored:spread));
+        const auto vote=DepthConfidence{}.evaluate(a,0);
+        CHECK(vote.evidence==GeometryEvidence::Regional && vote.sign==(flip?-1:1));
+        CHECK(!DepthConfidence{}.evaluate(sample(spread,flip,true),0).sign);
+    }
+    CHECK(!DepthConfidence{}.evaluate(sample(7,false,false),0).sign);
+    CHECK(!DepthConfidence{}.evaluate(sample(0x111,false,false),0).sign);
+
+    // Feed the same weak scene through the full pixel-to-vote path.
+    // Moving the first view earns three independent global references.
+    // A held frame only earns one, and cannot lower the regional gate.
+    for (bool varied:{false,true}) {
+        DepthSurvey survey;
+        FrameWatch::Choice scene{};
+        scene.depth=7;
+        std::vector<DepthSurvey::Candidate> choices={
+            {scene,DepthSite::AcrossQueuesSaved,true,true,0,9}};
+        survey.choose(choices,0,true);
+        const auto token=choices[0].token;
+        for (int i=0;i<5;++i) {
+            const auto view=sample(spread|8,false,false,43,varied?i-2:0);
+            CHECK(view.flip_y && !*view.flip_y);
+            survey.observe(token,view,100.*i);
+        }
+        const auto weak=sample(spread,false,false,34);
+        CHECK(!weak.flip_y && weak.upright>.16f && weak.upright<.18f);
+        for (int i=1;i<=5;++i) {
+            const auto* t=survey.observe(token,weak,500.*i);
+            CHECK(t && t->decision.anchors==(varied?3u:1u));
+            CHECK(t && (t->decision.evidence==GeometryEvidence::Adaptive)==varied);
+        }
+        CHECK((survey.choose(choices,2500,false).show>=0)==varied);
+        const auto flat=sample(0,false,false);
+        survey.observe(token,flat,2600);
+        CHECK(survey.choose(choices,2600,false).show<0);
+    }
+}
 
 TEST(layers_depth_independent_of_z_and_blend) {
     for (bool reversed:{false,true}) for (bool flipped:{false,true}) for (bool linear:{false,true}) {

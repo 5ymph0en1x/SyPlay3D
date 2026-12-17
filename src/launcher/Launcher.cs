@@ -17,12 +17,12 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("SyPlay3D")]
 [assembly: AssemblyProduct("SyPlay3D")]
-[assembly: AssemblyVersion("0.2.0.0")]
-[assembly: AssemblyInformationalVersion("0.2.0")]
+[assembly: AssemblyVersion("0.3.0.0")]
+[assembly: AssemblyInformationalVersion("0.3.0")]
 
 namespace SyPlay {
     internal sealed class Launcher {
-        internal static readonly string Version = Assembly.GetExecutingAssembly().GetName().Version.ToString(3);
+        internal static readonly string Version = Assembly.GetExecutingAssembly().GetCustomAttribute<AssemblyInformationalVersionAttribute>().InformationalVersion;
         public readonly Window View;
         Preferences prefs;
         readonly LibrarySettings lib;
@@ -42,6 +42,9 @@ namespace SyPlay {
         bool loading, closing, missing;
         bool direct;
         Session session;
+        readonly PackingPolicy packing;
+        bool restoring, attempted;
+        int displayEvent;
         string calibrationSummary;
         bool calibrationSuccess;
         bool interpolationUnavailable;
@@ -68,7 +71,8 @@ namespace SyPlay {
             Games.Same(prefs.RetrainExe,game.Exe); } }
 
         public Launcher(LibrarySettings library,List<Game> initial=null,bool testing=false,Func<string,bool> confirmation=null,
-                        string learnedFolder=null) {
+                        string learnedFolder=null,PackingPolicy packing=null) {
+            this.packing=testing ? null : packing;
             this.learnedFolder=learnedFolder??AppFiles.Learned;
             preview=testing;
             confirm=confirmation;
@@ -111,7 +115,7 @@ namespace SyPlay {
             };
             On("Lang",()=>{ lib.Language=prefs.Language=Fr?"en":"fr"; Refresh(); });
             On("Refresh",()=>Scan(null));
-            On("Browse",Browse);
+            On("Browse",()=>Browse());
             On("Manage",Manage);
             On("Fix",Fix);
             On("Shortcut",Shortcut);
@@ -167,7 +171,7 @@ namespace SyPlay {
         }
         void Describe(Game item) {
             Preferences saved;
-            bool enabled=lib.Profiles.TryGetValue(item.SteamId,out saved) && saved!=null ?
+            bool enabled=lib.Profiles.TryGetValue(item.Key,out saved) && saved!=null ?
                 saved.AutoCalibrate : !item.Official;
             item.Describe(Fr,enabled);
             if(item==game) {
@@ -190,7 +194,7 @@ namespace SyPlay {
         void ReadProfiles() {
             // v1 profiles are named after the executable. Do not assign a generic
             // Game.ini to multiple Steam games sharing the same executable name.
-            foreach(var group in catalog.GroupBy(g=>Path.GetFileName(g.Exe),StringComparer.OrdinalIgnoreCase)) {
+            foreach(var group in catalog.GroupBy(g=>g.ProfileName,StringComparer.OrdinalIgnoreCase)) {
                 bool unique=group.Count(g=>g.Eligible)==1;
                 foreach(var item in group) item.ReadProfiles(learnedFolder,unique);
             }
@@ -201,13 +205,13 @@ namespace SyPlay {
             B("LocalBadge").Visibility=Visibility.Collapsed;
             foreach(var item in catalog) Describe(item);
             Text("Store").Text=Scanning?T("SCANNING LIBRARIES…"):
-                String.Format(T("STEAM LIBRARY   /   {0} GAME{1}"),catalog.Count,catalog.Count==1?"":T("S"));
+                String.Format(T("GAME LIBRARY   /   {0} GAME{1}"),catalog.Count,catalog.Count==1?"":T("S"));
             Text("EmptyLibrary").Text=Scanning?T("Finding games…"):
-                T("Add a Steam library");
+                T("Add a game folder");
             Text("EmptyLibrary").Visibility=Show(game==null);
             Picker.IsEnabled=!Scanning && catalog.Count>0;
-            B("Browse").Content=T("+  Add Steam library");
-            B("Manage").IsEnabled=!Scanning && (lib.Folders.Count>0 || game!=null && game.Eligible);
+            B("Browse").Content=T("+  Add folder");
+            B("Manage").IsEnabled=!Scanning && (lib.Folders.Count>0 || lib.GameFolders.Count>0 || game!=null && game.Eligible);
             B("Manage").Content=T("Manage  ▾");
             Find<CheckBox>("Markers").Visibility=Show(game!=null && game.Cyberpunk);
             Find<CheckBox>("AutoCalibrate").IsEnabled=game!=null && game.Eligible;
@@ -227,50 +231,96 @@ namespace SyPlay {
             ShowLibrary();
             loading=true;
             try {
-                Target.SelectedItem=String.IsNullOrEmpty(prefs.Target)?Target.Items.Cast<Output>().FirstOrDefault():
-                    Target.Items.Cast<Output>().FirstOrDefault(o=>o.Id==prefs.Target);
+                Target.SelectedItem=PackingPolicy.Resolve(Target.Items.Cast<Output>(),prefs,packing);
             } finally { loading=false; }
             Choose(prefs.Format);
         }
-        void Populate(List<Game> items,string requested,string added) {
+        void Populate(List<Game> items,string requested,string added,List<Output> outputs=null) {
             catalog=items;
             foreach(var entry in items) {
                 Preferences saved;
-                if(lib.Profiles.TryGetValue(entry.SteamId,out saved) && saved!=null &&
+                if(lib.Profiles.TryGetValue(entry.Key,out saved) && saved!=null &&
                    entry.Choices.Contains(saved.Game)) entry.Exe=saved.Game;
             }
             ReadProfiles();
             Game selected=null;
-            if(requested!=null) selected=items.FirstOrDefault(g=>g.SteamId==requested);
+            if(requested!=null) selected=items.FirstOrDefault(g=>g.ShortcutId==requested);
             else if(added!=null) {
                 var prefix=added.TrimEnd('\\')+"\\";
                 selected=items.FirstOrDefault(g=>(g.Root+"\\").StartsWith(prefix,StringComparison.OrdinalIgnoreCase) ||
                     prefix.StartsWith(g.Root+"\\",StringComparison.OrdinalIgnoreCase));
             }
             bool notFound=selected==null && (added!=null || requested!=null);
-            game=selected ?? items.FirstOrDefault(g=>g.SteamId==lib.Selected) ?? items.FirstOrDefault();
+            game=selected ?? items.FirstOrDefault(g=>g.Key==lib.Selected) ?? items.FirstOrDefault();
             if(game!=null) prefs=lib.For(game,prefs);
-            Refresh();
+            Refresh(true,outputs);
             if(notFound) Status(requested==null ?
-                T("No installed Steam games in this folder."):
+                T("No game found in this folder."):
                 T("The game for this shortcut is missing."),false);
             else if(requested!=null && !preview && !startup.Repeated) {
                 Start(false);
                 direct=session!=null;
             }
         }
-        public async void Scan(string requested,string added=null) {
-            if(preview || session!=null) return;
+        // A driver timing trial emits its own display notifications. Coalesce
+        // cable changes and ignore changes during a trial or a game.
+        void OnDisplaysChanged(object sender,EventArgs e) {
+            View.Dispatcher.BeginInvoke(new Action(RecheckDisplay));
+        }
+        async void RecheckDisplay() {
+            if(!View.IsLoaded || session!=null || restoring || Scanning) return;
+            int serial=++displayEvent;
+            await Task.Delay(1500);
+            if(serial==displayEvent && View.IsLoaded && session==null && !restoring && !Scanning)
+                Scan(null,displaysOnly:true);
+        }
+        public async void Scan(string requested,string added=null,bool displaysOnly=false) {
+            if(preview || session!=null || restoring) return;
+            ++displayEvent;
             if(scan!=null) scan.Cancel();
             var source=scan=new CancellationTokenSource();
             var folders=lib.Folders.ToArray();
+            var gameFolders=lib.GameFolders.ToArray();
             try {
                 ShowLibrary();
                 Inspect();
-                var items=await Task.Run(()=>Games.Discover(folders,source.Token));
+                if(displaysOnly) Status(T("Checking displays…"),true);
+                var items=displaysOnly ? catalog : await Task.Run(()=>Games.Discover(folders,source.Token,gameFolders));
                 if(source.IsCancellationRequested) return;
+                List<Output> outputs=null;
+                int repair=0;
+                if(packing!=null || displaysOnly) {
+                    bool fr=Fr;
+                    var inventory=await Task.Run(()=>Output.Read(fr,packing,true));
+                    if(source.IsCancellationRequested) return;
+                    string request=packing==null ? null : packing.Request(inventory);
+                    if(request!=null && !attempted) {
+                        attempted=restoring=true;
+                        Busy(true);
+                        B("Play").IsEnabled=false;
+                        B("Play").Content=T("Play in 3D");
+                        Status(T("Restoring frame packing… The display may blink."),true);
+                        try {
+                            repair=await Task.Run(()=>PackingPolicy.Restore(request));
+                            if(source.IsCancellationRequested) return;
+                            inventory=await Task.Run(()=>Output.Read(fr,packing,true));
+                            if(source.IsCancellationRequested) return;
+                            if(repair==0 && !packing.Verified(inventory)) repair=4;
+                        } finally {
+                            restoring=false;
+                            Busy(false);
+                        }
+                    }
+                    if(fr==Fr) outputs=inventory.Where(o=>o.Formats.Count!=0).ToList();
+                }
                 scan=null;
-                Populate(items,requested,added);
+                if(displaysOnly) Refresh(true,outputs);
+                else Populate(items,repair==0?requested:null,added,outputs);
+                if(repair!=0) {
+                    lastIssue="Frame packing recovery "+repair;
+                    Status(repair==9?T("Check the projector’s desktop mode before playing."):
+                        T("Frame packing unavailable. Check the projector connection."),false);
+                }
             } catch(OperationCanceledException) {
             } catch(Exception ex) {
                 if(!source.IsCancellationRequested) {
@@ -292,13 +342,35 @@ namespace SyPlay {
             Text("Amount").Text=(prefs.Strength/10.0).ToString("0.0",
                 CultureInfo.GetCultureInfo(T("en-US")))+" %";
         }
+        string gameFgNotice,baseStatus="";
+        bool gameFgLoss,baseOk;
+        internal void ShowGameFrameGen(string phase) {
+            switch(phase) {
+                case "game-fg-likely":
+                    gameFgNotice=T("Possible in-game frame generation."); break;
+                case "game-fg-loss":
+                    gameFgLoss=true;
+                    gameFgNotice=T("Depth loss with possible frame generation. Try disabling it in the game."); break;
+                case "game-fg-clear":
+                    gameFgLoss=false;
+                    gameFgNotice=null; break;
+                default: return;
+            }
+            Status(baseStatus,baseOk);
+        }
         void Status(string msg,bool ok) {
+            baseStatus=msg;
+            baseOk=ok;
+            if(gameFgNotice!=null) {
+                msg+="\n"+gameFgNotice;
+                ok=false;
+            }
             Text("State").Text=msg;
             Find<System.Windows.Shapes.Ellipse>("Lamp").Fill=
                 new SolidColorBrush(ok?Color.FromRgb(100,243,208):Color.FromRgb(255,188,112));
         }
         void Refresh() { Refresh(true); }
-        void Refresh(bool readDisplays) {
+        void Refresh(bool readDisplays,List<Output> outputs=null) {
             B("Lang").Content=T("Français");
             ShowLibrary();
             Text("TargetLabel").Text=T("Output display");
@@ -320,10 +392,9 @@ namespace SyPlay {
             }
             loading=true;
             try {
-                var outputs=preview ? Output.Parse("2 123 0 1920 1080 24 1 1 1 1 0 1 1",Fr) : Output.Read(Fr);
+                if(outputs==null) outputs=preview ? Output.Parse("2 123 0 1920 1080 24 1 1 1 1 0 1 1",Fr) : Output.Read(Fr,packing);
                 Target.ItemsSource=outputs;
-                Target.SelectedItem=String.IsNullOrEmpty(prefs.Target)?outputs.First():
-                    outputs.Find(o=>o.Id==prefs.Target);
+                Target.SelectedItem=PackingPolicy.Resolve(outputs,prefs,packing);
             } finally { loading=false; }
             Choose(prefs.Format);
         }
@@ -349,6 +420,7 @@ namespace SyPlay {
             missing=Screen==null || Mode.SelectedIndex<0;
             if (!missing) {
                 prefs.Target=Screen.Id;
+                prefs.TargetEdid=Screen.Edid;
                 prefs.Format=Screen.Formats[Mode.SelectedIndex];
             }
             Text("Hint").Text=missing?T("Choose an available display and format."):
@@ -408,8 +480,8 @@ namespace SyPlay {
                 Status(check==Check.RuntimePaused?
                     T("ReShade and SyPlay3D paused")+
                     (installedMode.HasValue?" · "+ModeName(installedMode.Value):"")+
-                    T(". Start the game from Steam."):
-                    T("Capture paused. Start the game from Steam to test ReShade alone."),false);
+                    T(". Start the game normally."):
+                    T("Capture paused. Start the game normally to test ReShade alone."),false);
                 return;
             }
             if(!complete) { Status(T("Missing files. Extract the entire archive."),false); return; }
@@ -453,24 +525,32 @@ namespace SyPlay {
                         T("Ready to play in 3D")+
                         (installedMode.HasValue && installedMode!=CaptureMode.Standard?" · "+ModeName(installedMode.Value):""); break;
             }
+            if(Ready && !missing && !preview && GameFrameGen.Configured(game.Exe,
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData))) {
+                Status(T("Frame generation enabled in game settings. Turn it off for 3D."),false);
+                return;
+            }
             Status(message,Ready && !missing);
         }
         bool CanPrepare { get { return check==Check.MissingReShade || check==Check.CanInstall || check==Check.Update; } }
         void AccessIssue() {
             Status(T("Cannot access game files. Close the game, check folder permissions and refresh."),false);
         }
-        void Browse() {
+        void Browse(bool startup=false) {
             using(var dialog=new System.Windows.Forms.FolderBrowserDialog()) {
-                dialog.Description=T("Choose a Steam library, steamapps, common or an installed Steam game's folder.");
+                dialog.Description=T("Choose a game folder, a folder containing several games, or a Steam library.");
                 dialog.ShowNewFolderButton=false;
-                if(dialog.ShowDialog()!=System.Windows.Forms.DialogResult.OK) return;
-                var dir=dialog.SelectedPath;
-                var root=Games.LibraryAt(dir);
-                if(root==null) {
-                    Status(T("No Steam library found. Select the folder containing steamapps."),false);
+                if(dialog.ShowDialog()!=System.Windows.Forms.DialogResult.OK) {
+                    if(startup) Scan(null);
                     return;
                 }
-                if(!lib.Folders.Any(x=>Games.Same(x,root))) lib.Folders.Add(root);
+                var dir=dialog.SelectedPath;
+                if(!lib.RememberFolder(dir)) {
+                    if(startup) Scan(null);
+                    Status(T("Choose a local folder inside a drive, without junctions."),false);
+                    return;
+                }
+                if(!preview) Save();
                 Scan(null,dir);
             }
         }
@@ -579,11 +659,16 @@ namespace SyPlay {
                 interpolation.Click+=(s,e)=>selected.FrameGeneration=interpolation.IsChecked;
                 menu.Items.Add(interpolation);
             }
-            if(lib.Folders.Count>0 && menu.Items.Count>0) menu.Items.Add(new Separator());
-            foreach(var path in lib.Folders) {
+            if((lib.Folders.Count>0 || lib.GameFolders.Count>0) && menu.Items.Count>0) menu.Items.Add(new Separator());
+            foreach(var path in lib.Folders.Concat(lib.GameFolders)) {
                 var forget=new MenuItem{Header=T("Forget  ·  ")+path,
-                    ToolTip=T("Only forget this added folder. Steam's own libraries stay visible.")};
-                forget.Click+=(s,e)=>{ lib.Folders.Remove(path); Scan(null); };
+                    ToolTip=T("Forget this folder without deleting any files. Steam libraries are still detected automatically.")};
+                forget.Click+=(s,e)=>Run(()=>{
+                    lib.Folders.Remove(path);
+                    lib.GameFolders.Remove(path);
+                    if(!preview) Save();
+                    Scan(null);
+                });
                 menu.Items.Add(forget);
             }
             return menu;
@@ -659,7 +744,7 @@ namespace SyPlay {
                 var mode=resume?previous:next;
                 string msg=game.Title+"\n"+game.Exe+"\n\n";
                 msg+=resume ? T("Resume 3D for future launches?") :
-                    mode==Check.RuntimePaused ? T("Pause ReShade and SyPlay3D to play from Steam?") :
+                    mode==Check.RuntimePaused ? T("Pause ReShade and SyPlay3D to play normally?") :
                     T("Pause capture? ReShade will remain active and the game may still crash.");
                 msg+="\n\n"+Addon.PauseFile(mode,resume)+" → "+Addon.PauseFile(mode,!resume)+
                     T("\nThe game won't start automatically.");
@@ -721,7 +806,7 @@ namespace SyPlay {
             dynamic shell=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
             dynamic shortcut=shell.CreateShortcut(path);
             shortcut.TargetPath=Assembly.GetExecutingAssembly().Location;
-            shortcut.Arguments="--play "+game.SteamId;
+            shortcut.Arguments="--play "+game.ShortcutId;
             shortcut.WorkingDirectory=AppFiles.Home;
             shortcut.Description=game.Title+" | SyPlay3D";
             shortcut.Save();
@@ -731,11 +816,14 @@ namespace SyPlay {
             var dialog=new SaveFileDialog{FileName="SyPlay3D.txt",Filter="Text|*.txt"};
             if (dialog.ShowDialog(View)!=true) return;
             var lines=new List<string>{"SyPlay3D "+Version, "OS "+Environment.OSVersion.Version,
-                "Steam AppID "+(game==null?"-":game.SteamId),"Capture "+check,"Mode "+prefs.Format,"Depth "+prefs.Strength,
+                game!=null && game.Standalone ? "Non-Steam" : "Steam AppID "+(game==null?"-":game.SteamId),"Capture "+check,"Mode "+prefs.Format,"Depth "+prefs.Strength,
                 "ReShade mode "+(installedMode.HasValue?installedMode.ToString():"-"),
                 "Remembered mode "+(prefs.WorkingMode.HasValue?prefs.WorkingMode.ToString():"-"),
                 "Markers "+prefs.Markers,"AutoCalibrate "+prefs.AutoCalibrate,
-                "FrameGen "+prefs.FrameGeneration,"Last issue "+lastIssue};
+                "SyPlay3D interpolation "+prefs.FrameGeneration,"Last issue "+lastIssue};
+            if(game!=null && GameFrameGen.Configured(game.Exe,
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)))
+                lines.Add("In-game frame generation enabled in settings");
             foreach(Output o in Target.Items) lines.Add(o.Caption+" "+String.Join(", ",o.Formats));
             var history=History(true);
             if(history.Stops>0) lines.Add(String.Format(CultureInfo.InvariantCulture,
@@ -746,6 +834,21 @@ namespace SyPlay {
             Status(T("Diagnostics saved locally."),true);
         }
 
+        string depthReason;
+        internal void ShowDepth(string code) {
+            switch(code) {
+                case "NO_SCENE": depthReason=T("No usable scene depth"); break;
+                case "INACCESSIBLE": depthReason=T("Depth unavailable to capture"); break;
+                case "UNSAFE_STATE": depthReason=T("Depth state uncertain"); break;
+                case "CHECKING":
+                case "MISALIGNED": depthReason=T("Searching for depth"); break;
+                case "INTERMITTENT": depthReason=T("Profile saved, intermittent relief"); break;
+                case "INTERRUPTED": depthReason=T("Depth interrupted"); break;
+                case "READY": depthReason=null; break;
+                default: return;
+            }
+            Status(depthReason??T("Game connected"),depthReason==null);
+        }
         internal void ShowCalibration(CalibrationUpdate p) {
             if(p.Phase=="SAVED" && Retraining) {
                 prefs.RetrainExe=null;
@@ -764,7 +867,7 @@ namespace SyPlay {
             string message;
             switch(p.Phase) {
                 case "WAIT": message=T("Waiting for a scene"); break;
-                case "NO_DEPTH": message=T("No depth · ")+count; break;
+                case "NO_DEPTH": message=depthReason??(T("No depth · ")+count); break;
                 case "SAVED": message=T("Profile saved and applied"); break;
                 case "LOADED": message=T("Profile loaded"); break;
                 case "INCONCLUSIVE": message=T("Analysis finished, insufficient data"); break;
@@ -782,12 +885,13 @@ namespace SyPlay {
             View.TaskbarItemInfo.ProgressValue=bar.Value/bar.Maximum;
             calibrationSuccess=ok;
             calibrationSummary="AutoCalibrate · "+(ongoing?
-                (noDepth?T("No depth"):count)+T(" · No profile saved"):
+                (noDepth?(depthReason??T("No depth")):count)+T(" · No profile saved"):
                 message);
             Status("AutoCalibrate · "+message,ok || (ongoing && !noDepth));
         }
         internal void Busy(bool busy) {
-            if(busy) calibrationSummary=null;
+            gameFgNotice=null;
+            if(busy) { gameFgLoss=false; calibrationSummary=null; depthReason=null; }
             Find<ProgressBar>("CalibrationBar").Visibility=Visibility.Collapsed;
             if(View.TaskbarItemInfo!=null) View.TaskbarItemInfo.ProgressState=TaskbarItemProgressState.None;
             if(busy) {
@@ -802,7 +906,7 @@ namespace SyPlay {
             B("Play").Content=busy?T("Stop 3D"):T("Play in 3D");
         }
         public void Start(bool demo) {
-            if(session!=null || preview) return;
+            if(session!=null || preview || Scanning || restoring) return;
             Inspect();
             if (missing || !(demo?B("Demo"):B("Play")).IsEnabled) return;
             if (new[]{"sj3d_engine","sj3d_source"}.Any(n=>Process.GetProcessesByName(n).Length>0)) {
@@ -812,11 +916,20 @@ namespace SyPlay {
             Save();
             if(!demo && prefs.RetrainExe!=null) { ReadProfiles(); Describe(game); }
             string arguments=Screen.Arguments(prefs,demo,Process.GetCurrentProcess().Id,Retraining);
+            if(!demo && game.Standalone) arguments+=" --local-profile "+game.ProfileName;
             interpolationUnavailable=false;
             var selected=game;
             var activeMode=installedMode;
             var active=new Session(View.Dispatcher,arguments,()=>Session.StartGame(game,demo,prefs.Format),
                 phase=>{
+                    if (phase.StartsWith("game-fg-",StringComparison.Ordinal)) {
+                        if(!demo) ShowGameFrameGen(phase);
+                        return;
+                    }
+                    if (phase.StartsWith("depth:",StringComparison.Ordinal)) {
+                        ShowDepth(phase.Substring(6));
+                        return;
+                    }
                     if (phase=="framegen-unavailable") {
                         interpolationUnavailable=true;
                         Status(T("NVIDIA interpolation unavailable · Standard 3D"),false);
@@ -839,7 +952,7 @@ namespace SyPlay {
         }
         void Finish(int code) {
             session=null;
-            if ((closing && code!=9) || (direct && code==0 && !History().Repeated)) { View.Close(); return; }
+            if ((closing && code!=9) || (direct && code==0 && !gameFgLoss && !History().Repeated)) { View.Close(); return; }
             closing=false;
             direct=false;
             Busy(false);
@@ -850,11 +963,17 @@ namespace SyPlay {
             switch(code) {
                 case 0:
                     if(startup.Repeated) return;
+                    if (gameFgLoss) {
+                        lastIssue="Possible in-game frame generation with depth loss";
+                        Status(T("Depth dropped while frame generation appeared active. Try disabling it in the game."),false);
+                        return;
+                    }
                     if (interpolationUnavailable) {
                         lastIssue="FrameGen unavailable";
                         Status(T("Standard 3D session · NVIDIA interpolation unavailable"),false);
                         return;
                     }
+                    if (depthReason!=null) { Status(depthReason,false); return; }
                     Status(calibrationSummary??T("Session ended."),
                                calibrationSummary==null || calibrationSuccess); return;
                 case 3: Status(T("Display unavailable. Check your connection."),false);return;
@@ -880,13 +999,17 @@ namespace SyPlay {
                     var app=new Application();
                     var legacy=Preferences.Load(AppFiles.Settings);
                     var library=LibrarySettings.Load(AppFiles.Library,legacy);
-                    var launcher=new Launcher(library);
+                    var packing=PackingPolicy.Load(Path.Combine(AppFiles.Data,"FramePacking.json"));
+                    var launcher=new Launcher(library,packing:packing);
+                    SystemEvents.DisplaySettingsChanged+=launcher.OnDisplaysChanged;
+                    launcher.View.Closed+=(s,e)=>SystemEvents.DisplaySettingsChanged-=launcher.OnDisplaysChanged;
                     string requested=args.Length==1 && args[0]=="--play" ? "1091500" :
                         args.Length==2 && args[0]=="--play" ? args[1] : null;
                     EventHandler once=null;
                     once=(s,e)=>{
                         launcher.View.ContentRendered-=once;
-                        launcher.Scan(requested);
+                        if(args.Length==1 && args[0]=="--add-folder") launcher.Run(()=>launcher.Browse(true));
+                        else launcher.Scan(requested);
                     };
                     launcher.View.ContentRendered+=once;
                     return app.Run(launcher.View);

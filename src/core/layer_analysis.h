@@ -17,6 +17,12 @@ struct LayerPoint {
 };
 static_assert(sizeof(LayerPoint)==16);
 
+// Four columns by three rows in depth coordinates. Each accepted region
+// votes for one orientation and contributes its own depth edge count.
+struct RegionMatches {
+    unsigned mask=0;
+    int edges=0;
+};
 struct LayerAnalysis {
     std::optional<bool> flip_y, linear;
     uint64_t signature=0;
@@ -24,6 +30,7 @@ struct LayerAnalysis {
     float upright=0, flipped=0, coverage=0;
     int white_samples=0;
     float encoded_error=0, linear_error=0;
+    RegionMatches normal_regions, inverted_regions;
     std::string report() const;
 };
 

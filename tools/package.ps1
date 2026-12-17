@@ -1,6 +1,6 @@
 # Only the explicitly listed runtime and documentation enter the Windows release.
 [CmdletBinding()]
-param([switch]$SkipBuild, [string]$Destination)
+param([switch]$SkipBuild, [string]$Destination, [switch]$RequireSignature)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
 $bin = Join-Path $root 'build\Release'
@@ -23,6 +23,7 @@ $files = [ordered]@{
     'runtime/SyPlayLeiaSR.dll' = "$bin\SyPlayLeiaSR.dll"
     'runtime/ReShade64.dll' = "$root\third_party\reshade\ReShade64.dll"
     'runtime/ReShade64-6.9.0.dll' = "$root\third_party\reshade\ReShade64-6.9.0.dll"
+    'tools/sj3d_decisions.exe' = "$bin\sj3d_decisions.exe"
     'runtime/sj3d_engine.exe' = "$bin\sj3d_engine.exe"
     'runtime/sj3d_autocalibrate.exe' = "$bin\sj3d_autocalibrate.exe"
     'runtime/sj3d_source.exe' = "$bin\sj3d_source.exe"
@@ -33,6 +34,32 @@ if ((Get-FileHash -LiteralPath $files['runtime/ReShade64.dll']).Hash -ne
     (Get-FileHash -LiteralPath $files['runtime/ReShade64-6.9.0.dll']).Hash -ne
         '2057AD24F5AADFFA94D58DA9160B8058146E34FBFEAF08AB2C0143AF4EFC563C') {
     throw 'Unexpected ReShade runtime. Check the x64 full add-on builds.'
+}
+# Pin the reviewed SDK notice and both Optical Flow headers. Updating a
+# dependency requires reviewing its terms before changing these digests.
+$reviewed = @{
+    'build\LeiaSR-License.txt' = '5731FEC81DE781EA8668CC4FAE8CF01D355CF6F24CDF0D3967F9FDFCC54F7968'
+    'third_party\nvof\nvOpticalFlowCommon.h' = 'F133879F7ADD54D42D71F5D7839A05962AF7AAA3620909E3CBFBECE77119D30F'
+    'third_party\nvof\nvOpticalFlowD3D11.h' = '4721A36321591E6882E68AD342F5113A64E6C55F066B563E205FD9CC1A91CAE3'
+}
+foreach ($entry in $reviewed.GetEnumerator()) {
+    if ((Get-FileHash -LiteralPath (Join-Path $root $entry.Key) -Algorithm SHA256).Hash -ne $entry.Value) {
+        throw "Unreviewed dependency or notice: $($entry.Key)"
+    }
+}
+$signing = 'These binaries are not signed. Verify the SHA-256 of the archive before opening it.'
+if ($RequireSignature) {
+    $signer = $null
+    foreach ($path in $files.Keys) {
+        if ($path -notmatch '\.(exe|dll|addon64)$' -or $path -like 'runtime/ReShade*') { continue }
+        $signature = Get-AuthenticodeSignature -LiteralPath $files[$path]
+        if ($signature.Status -ne 'Valid' -or !$signature.SignerCertificate) {
+            throw "Missing or untrusted Authenticode signature on $path"
+        }
+        if (!$signer) { $signer = $signature.SignerCertificate.Thumbprint }
+        if ($signer -ne $signature.SignerCertificate.Thumbprint) { throw "Different signer on $path" }
+    }
+    $signing = "All SyPlay3D executables, the adapter and the capture add-on passed Authenticode verification. Certificate thumbprint $signer."
 }
 # The launcher's embedded list is the only source of author-approved profiles.
 foreach ($line in Get-Content -LiteralPath "$root\profiles\official.txt") {
@@ -46,8 +73,13 @@ foreach ($line in Get-Content -LiteralPath "$root\profiles\official.txt") {
     if ((Get-FileHash -LiteralPath $file).Hash -ne $hash) { throw "Profile changed since approval: $name" }
     $files["runtime/profiles/$name"] = $file
 }
-foreach ($shader in 'autocorrect','colour','embedded_hud','framegen','interface','layers','markers','pack','relief','scene') {
+foreach ($shader in 'autocorrect','colour','embedded_hud','framegen','interface','layers','markers','pack','relief','scene','steady') {
     $files["runtime/shaders/$shader.hlsl"] = "$root\shaders\$shader.hlsl"
+}
+$cache = "$root\build\CMakeCache.txt"
+if ((Test-Path -LiteralPath $cache) -and
+    (Select-String -LiteralPath $cache -Pattern '^SYPLAY_CUDA:BOOL=(ON|TRUE|1|YES|Y)$' -Quiet)) {
+    $files['runtime/shaders/cuda_gap.hlsl'] = "$root\shaders\cuda_gap.hlsl"
 }
 foreach ($file in $files.Values) {
     if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing $file" }
@@ -58,7 +90,7 @@ foreach ($file in $files.Values) {
     }
 }
 $release = (Get-Item -LiteralPath $files['SyPlay3D.exe']).VersionInfo.ProductVersion
-if ($release -ne '0.2.0') { throw "Expected SyPlay3D 0.2.0. Rebuild the launcher before packaging." }
+if ($release -ne '0.3.0') { throw "Expected SyPlay3D 0.3.0. Rebuild the launcher before packaging." }
 $version = "SyPlay3D-$release-win64"
 $out = if ($Destination) {
     [IO.Path]::GetFullPath($Destination,$root)
@@ -98,6 +130,8 @@ $hash = (Get-FileHash -LiteralPath "$out\$version.zip" -Algorithm SHA256).Hash
 $notes
 
 ### Verify your download
+
+$signing
 
 Run this in PowerShell from the download folder and compare the result with the SHA-256 below or the accompanying checksum file.
 

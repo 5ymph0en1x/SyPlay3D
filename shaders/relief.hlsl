@@ -22,6 +22,17 @@ cbuffer ReliefCB : register(b0) {
     float settle_near;    // shares of the way made in this picture: towards us ...
     float settle_far;     // ... and away
     int first;            // nothing before this picture to come from
+    int2 bubble_grid;
+    int bubble_pitch;
+    int bubble_enabled;
+    float bubble_acquire;
+    int bubble_previous;
+    float bubble_ceiling;
+    uint bubble_options; // bits 0..11 exclusion, 12 progressive, 13 meter, 14..25 return
+    float4 return_limit[3];
+    float scanner_damping;
+    uint use_surfaces;
+    float bubble_sharing, bubble_split;
 };
 
 // Every read below stays inside the picture by itself.
@@ -47,7 +58,343 @@ float nearness(int2 p) {
     if (held(p)) hw = (hw - own_from) * own_scale;
     return saturate(reversed ? hw : 1.0 - hw);
 }
-float raw_disparity(int2 p) { return relief_px * (nearness(p) / Plane[0] - 1.0); }
+int tile_index(int2 p,int2 dims) {
+    uint2 tile=min(uint2(3,2),uint2(p)*uint2(4,3)/uint2(dims));
+    return int(tile.x+4*tile.y);
+}
+bool excluded(int2 p,int2 dims) {
+    return (bubble_options & (1u<<tile_index(clamp(p,0,dims-1),dims)))!=0;
+}
+float raw_disparity(int2 p) {
+    return excluded(p,depth_size) ? 0 : relief_px * (nearness(p) / Plane[0] - 1.0);
+}
+// Smooth the valid side of the border. No excluded pixel is displaced.
+// The guard exceeds the maximum eye shift including matte support.
+float border_ramp(int2 p,int k) {
+    uint2 cell=uint2(k&3,k>>2);
+    uint2 grid=uint2(4,3);
+    int2 lo=int2((cell*uint2(size)+grid-1)/grid);
+    int2 hi=int2(((cell+1)*uint2(size)+grid-1)/grid)-1;
+    int2 delta=max(max(lo-p,p-hi),0);
+    return smoothstep(2.0,2.0+2.0*float(reach),float(max(delta.x,delta.y)));
+}
+
+// Each newly visible tile can reduce support, never amplify it. Extend
+// its limit into a narrow rim outside the tile to avoid a step in disparity.
+float returning_power(int2 p,float power) {
+    uint mask=bubble_options>>14;
+    [loop] while(mask) {
+        int k=firstbitlow(mask);
+        power=min(power,lerp(return_limit[k>>2][k&3],1.0,border_ramp(p,k)));
+        mask&=mask-1;
+    }
+    return power;
+}
+
+// ---- Temporal surface support ------------------------------------------------
+// Only the current accepted map feeds CS_Close. History contains a sparse
+// matching descriptor and a scalar, never an old disparity to project.
+Texture2D<float4> BubbleColour : register(t1);
+RWTexture2D<float4> SampleOut : register(u0);
+bool in_grid(int2 p) { return all(p >= 0) && all(p < bubble_grid); }
+
+[numthreads(8,8,1)]
+void CS_BubbleSample(uint3 id : SV_DispatchThreadID) {
+    int2 p = int2(id.xy);
+    if (!in_grid(p)) return;
+    int2 c = min(p * bubble_pitch + (bubble_pitch >> 1), size - 1);
+    int2 z = min(int2((c + .5) * float2(depth_size) / float2(size)), depth_size - 1);
+    float q = nearness(z);
+    SampleOut[p] = excluded(c,size) || excluded(z,depth_size) || held(z) || !isfinite(HwDepth[z]) || !(q > 0) ? 0 :
+                   float4(q, saturate(BubbleColour[c].rgb));
+}
+
+Texture2D<float4> CurrentSamples : register(t0);
+Texture2D<float4> EarlierSamples : register(t1);
+RWTexture2D<float2> PairOut : register(u0);
+
+float relative_q(float a, float b) { return abs(a-b) / max(max(a,b),1e-8); }
+float rgb_distance(float3 a, float3 b) {
+    float3 d = abs(a-b);
+    return max(d.x,max(d.y,d.z));
+}
+float4 descriptor(int2 p, bool earlier) {
+    if (!in_grid(p)) return 0;
+    return earlier ? EarlierSamples[p] : CurrentSamples[p];
+}
+int sample_number(int2 p) { return 1 + p.x + bubble_grid.x * p.y; }
+
+// Search the other original. A translated match must be unambiguous in
+// BOTH directions. An unchanged, featureless patch may stand still.
+// Compare neighbours as relative relief so an approaching slope can match.
+int find_sample(int2 p, bool earlier) {
+    float4 a = descriptor(p,earlier);
+    if (a.x <= 0) return 0;
+    float4 same = descriptor(p,!earlier);
+    if (relative_q(a.x,same.x)<.001 && rgb_distance(a.yzw,same.yzw)<.002)
+        return sample_number(p);
+    float best = 1, second = 1;
+    int index = 0;
+    [loop] for (int y=-2;y<=2;++y) [loop] for (int x=-2;x<=2;++x) {
+        int2 t = p + int2(x,y);
+        float4 b = descriptor(t,!earlier);
+        float geometry = relative_q(a.x,b.x);
+        float colour = rgb_distance(a.yzw,b.yzw);
+        if (geometry > .08 || colour > .18) continue;
+        float cost = geometry * 2 + colour;
+        [unroll] for (int k=0;k<4;++k) {
+            int2 v = int2(k==0 ? 1 : k==1 ? -1 : 0, k==2 ? 1 : k==3 ? -1 : 0);
+            float4 aa = descriptor(p+v,earlier), bb = descriptor(t+v,!earlier);
+            cost += .12 * (min(.5,abs(relative_q(aa.x,a.x)-relative_q(bb.x,b.x))) +
+                           min(.5,rgb_distance(aa.yzw,bb.yzw)));
+        }
+        // Prefer staying put on flat, textureless surfaces.
+        if (x==0 && y==0) cost *= .8;
+        if (cost < best) {
+            second = best; best = cost; index = sample_number(t);
+        } else second = min(second,cost);
+    }
+    return best < .23 && (index == sample_number(p) || best + .004 < second * .9) ? index : 0;
+}
+
+[numthreads(8,8,1)]
+void CS_BubbleMatch(uint3 id : SV_DispatchThreadID) {
+    int2 p = int2(id.xy);
+    if (in_grid(p)) PairOut[p] = float2(find_sample(p,false),find_sample(p,true));
+}
+
+Texture2D<float2> Correspondence : register(t0);
+Texture2D<float2> PreviousTracks : register(t1);
+Texture2D<float4> SamplesNow : register(t2);
+Texture2D<float4> SamplesThen : register(t3);
+RWTexture2D<float2> TrackOut : register(u0);
+
+// The strength is the surface's, not the cell's. What slides under the grid seldom
+// falls on the same points again, and repeated or plain matter matches nowhere: a
+// cell that finds no predecessor takes the strength its surface had around it. Its
+// depth alone keeps that strength; its colour must be there too to earn more. A
+// depth that was not there has no strength to give, and starts cold.
+// As far as the old grid of 192 searched: 28 pixels of a 2560 picture.
+static const int kAround = 7;
+bool one_surface(float there, float q) { return there > 0 && relative_q(there,q) <= .06; }
+float depth_now(int2 p) { return in_grid(p) ? SamplesNow[p].x : 0; }
+float surface_strength(int2 p) {
+    float4 now = SamplesNow[p];
+    if (now.x <= 0) return 0;
+    // Thinner than a cell, it is met in one picture and missed in the next: that no
+    // cell knew it says nothing. It has the age of the picture.
+    if ((!one_surface(depth_now(p+int2(1,0)),now.x) && !one_surface(depth_now(p-int2(1,0)),now.x)) ||
+        (!one_surface(depth_now(p+int2(0,1)),now.x) && !one_surface(depth_now(p-int2(0,1)),now.x)))
+        return bubble_ceiling;
+    float kept = 0;
+    bool seen = false;
+    [loop] for (int y=-kAround;y<=kAround;++y) [loop] for (int x=-kAround;x<=kAround;++x) {
+        int2 t = p + int2(x,y);
+        if (!in_grid(t)) continue;
+        float4 was = SamplesThen[t];
+        if (!one_surface(was.x,now.x)) continue;
+        kept = max(kept,PreviousTracks[t].x);
+        seen = seen || rgb_distance(was.yzw,now.yzw) <= .18;
+    }
+    return min(bubble_ceiling,seen ? lerp(kept,1.0,bubble_acquire) : kept);
+}
+
+[numthreads(8,8,1)]
+void CS_BubbleTrack(uint3 id : SV_DispatchThreadID) {
+    int2 p = int2(id.xy);
+    if (!in_grid(p)) return;
+    float2 state = 0;
+    if (bubble_previous) {
+        int n = int(Correspondence[p].x)-1;
+        if (n >= 0) {
+            int2 t = int2(uint(n) % uint(bubble_grid.x),uint(n) / uint(bubble_grid.x));
+            if (in_grid(t) && int(Correspondence[t].y)==sample_number(p))
+                state = float2(lerp(PreviousTracks[t].x,1.0,bubble_acquire),float(n+1));
+        }
+        if (state.y == 0) state.x = surface_strength(p);
+    }
+    TrackOut[p] = state;
+}
+
+// Adjacent cells form a surface only if their log-depth change is explained
+// by the slopes on either side. An invalid cell always breaks a span.
+float cell_q(int2 p) { return in_grid(p) ? CurrentSamples[p].x : 0.0; }
+bool connected(int2 p,int2 v) {
+    float a = cell_q(p), b = cell_q(p+v);
+    if (min(a,b)<=0 || relative_q(a,b)>.1591) return false;
+    float l = cell_q(p-v), r = cell_q(p+2*v);
+    float left = l>0 ? relative_q(l,a) : 0;
+    float right = r>0 ? relative_q(r,b) : 0;
+    return relative_q(a,b) <= .007 + 2.0*max(left,right);
+}
+
+// Split the averaging spans only. Geometry and depth-order tests keep
+// using the actual surface normal, including across this temporary edge.
+bool share_support(int2 p,int2 v) {
+    if (!connected(p,v)) return false;
+    if (bubble_split>0 && relative_q(cell_q(p),cell_q(p+v))>bubble_split) return false;
+    uint mask=bubble_options>>14;
+    if (!mask) return true;
+    int a=tile_index(min(p*bubble_pitch+(bubble_pitch>>1),size-1),size);
+    int b=tile_index(min((p+v)*bubble_pitch+(bubble_pitch>>1),size-1),size);
+    return a==b || !(mask&((1u<<a)|(1u<<b)));
+}
+Texture2D<float2> SurfaceInput : register(t1);
+Texture2D<float4> Tangents : register(t3);
+RWTexture2D<float4> RowOut : register(u0);
+Texture2D<float4> RowInput : register(t1);
+RWTexture2D<float> ColumnOut : register(u0);
+
+// The nearest four bubbles contribute within a compact radius of two
+// cells. Equal evidence stays equal; duplicates cannot age a surface.
+// Spatial support NEVER feeds the temporal history.
+float maturity(float a) {
+    // Smooth weak support without delaying an established surface.
+    // The raw exponential alone advances to the following original.
+    return (bubble_options&4096) ? a*(.20+.80*a) : a;
+}
+// A re-observed landmark can contribute only to its own current plane.
+// The sensor lattice is 160x90, with a plane centred on each 5x5 block.
+// Retain the cold-start envelope and leave the raw 2D history independent.
+float surface_memory(int2 p) {
+    if (!use_surfaces) return 0;
+    int2 c=min(p*bubble_pitch+(bubble_pitch>>1),size-1);
+    float2 at=(float2(c)+.5)*float2(160,90)/float2(size);
+    int2 tile=min(int2(at/5.0),int2(31,17));
+    float4 h=Tangents[tile];
+    float q=cell_q(p);
+    float predicted=h.x+dot(h.yz,at-(float2(tile)*5.0+2.5));
+    if (!all(isfinite(h)) || !(h.w>0 && h.w<=1 && predicted>0 && q>0)) return 0;
+    float agree=1.0-smoothstep(.003,.018,relative_q(predicted,q));
+    return maturity(min(bubble_ceiling,h.w))*agree;
+}
+float bubble_union(int2 p) {
+    float a = maturity(SurfaceInput[p].x);
+    float rest = 1-a;
+    [unroll] for (int k=0;k<4;++k) {
+        int2 v = int2(k==0 ? 1 : k==1 ? -1 : 0,k==2 ? 1 : k==3 ? -1 : 0);
+        if (share_support(p,v))
+            rest *= 1.0 - bubble_sharing * max(0.0,maturity(SurfaceInput[p+v].x) - a);
+    }
+    // Slow the least established support locally. This never writes the
+    // temporal tracks. Surface reduction still applies its ordering floor.
+    float power=max(saturate(1-rest),surface_memory(p));
+    return power * (1.0 - .30 * scanner_damping * (1.0-power));
+}
+
+// Reduce complete unbroken runs, first horizontally, then vertically.
+// Each entry holds prefix mass, count, first and last cell of its run.
+// All lanes, including padding, participate in every barrier.
+// The gain of a freshly revealed foreground must not put it behind
+// an older surface on the same side of the screen. Reserve the neighbour's
+// already reachable offset plus the cold fraction of the remaining gap.
+StructuredBuffer<float> BubblePlane : register(t2);
+float compressed(float d) {
+    float span = hard_px-soft_px;
+    if (d>soft_px)
+        d = span>1e-3 ? soft_px+(d-soft_px)/(1.0+(d-soft_px)/span) : soft_px;
+    return d;
+}
+float local_comfort(float d) {
+    return d / (1.0 + .28 * max(0.0,d) / max(.001,hard_px));
+}
+float projected_cell(int2 p) {
+    float q = cell_q(p);
+    if (q<=0) return 0;
+    return local_comfort(compressed(relief_px * (q/BubblePlane[0]-1.0)));
+}
+float order_floor(int2 p,int2 axis) {
+    float d = projected_cell(p);
+    if (abs(d)<1e-5) return 0;
+    float a = !connected(p,axis) ? projected_cell(p+axis) : 0;
+    float b = !connected(p,-axis) ? projected_cell(p-axis) : 0;
+    if (a*d<=0 || abs(a)>=abs(d)) a=0;
+    if (b*d<=0 || abs(b)>=abs(d)) b=0;
+    return maturity(bubble_ceiling) * max(abs(a),abs(b)) / max(abs(d),1e-5);
+}
+// Enough for 768 cells; 24 of the 32 KB a group may share.
+#define LANES 1024
+groupshared float2 bounds[LANES];
+groupshared float4 spans[LANES];
+float3 surface_sum(int lane, int2 p, int2 axis, int count, float2 mass, float floor_gain) {
+    bool active = lane < count;
+    bool before = active && lane>0 && share_support(p,-axis);
+    bool after = active && lane+1<count && share_support(p,axis);
+    float4 v = float4(mass, before ? 0 : lane, after ? count-1 : lane);
+    float2 limits = max(floor_gain,order_floor(p,axis));
+    bounds[lane] = limits;
+    spans[lane] = v;
+    GroupMemoryBarrierWithGroupSync();
+    [loop] for(int offset=1;offset<LANES;offset*=2) {
+        if (lane-offset>=int(v.z)) limits.x=max(limits.x,bounds[max(0,lane-offset)].x);
+        if (lane+offset<=int(v.w)) limits.y=max(limits.y,bounds[min(LANES-1,lane+offset)].y);
+        float4 lo = spans[max(0,lane-offset)];
+        float4 hi = spans[min(LANES-1,lane+offset)];
+        if (lane>=offset) {
+            v.xy += lo.xy;
+            v.z = max(v.z,lo.z);
+        }
+        if (lane+offset<count) v.w=min(v.w,hi.w);
+        GroupMemoryBarrierWithGroupSync();
+        spans[lane] = v;
+        bounds[lane] = limits;
+        GroupMemoryBarrierWithGroupSync();
+    }
+    float2 sum = spans[int(v.w)].xy - (v.z>0 ? spans[max(0,int(v.z)-1)].xy : 0);
+    return float3(sum,max(limits.x,limits.y));
+}
+[numthreads(LANES,1,1)]
+void CS_BubbleRows(uint lane : SV_GroupIndex, uint3 group : SV_GroupID) {
+    int2 p = int2(lane,group.x);
+    float2 mass = 0;
+    if (cell_q(p)>0) mass = float2(bubble_union(p),1);
+    float3 totals = surface_sum(int(lane),p,int2(1,0),bubble_grid.x,mass,0);
+    if (in_grid(p)) RowOut[p]=float4(totals,0);
+}
+[numthreads(LANES,1,1)]
+void CS_BubbleColumns(uint lane : SV_GroupIndex, uint3 group : SV_GroupID) {
+    int2 p = int2(group.x,lane);
+    float3 row = in_grid(p) ? RowInput[p].xyz : 0;
+    float3 totals = surface_sum(int(lane),p,int2(0,1),bubble_grid.y,row.xy,row.z);
+    if (in_grid(p)) ColumnOut[p]=saturate(max(totals.z,totals.x/max(totals.y,1.0)));
+}
+
+Texture2D<float4> BubbleSamples : register(t2);
+Texture2D<float> BubbleSupport : register(t3);
+
+// Reconstruct support only on the current surface. A thing too thin for the four
+// cells around it (a wire) takes the strength of the closest depth nearby. Without
+// one it follows the picture's age. A cold start there would change with every
+// wire that enters or leaves a cell.
+float surface_power(int2 p,float q) {
+    float2 at = (float2(p) - (bubble_pitch >> 1)) / float(bubble_pitch);
+    int2 base = int2(floor(at));
+    float2 f = at - base;
+    float mass = 0, weight = 0;
+    [unroll] for (int j=0;j<=1;++j) [unroll] for (int i=0;i<=1;++i) {
+        int2 t = clamp(base+int2(i,j),0,bubble_grid-1);
+        float sample_q = BubbleSamples[t].x;
+        float w = (i==0 ? 1-f.x : f.x) * (j==0 ? 1-f.y : f.y);
+        if (sample_q>0 && relative_q(sample_q,q)<.06) {
+            mass += w*BubbleSupport[t];
+            weight += w;
+        }
+    }
+    if (weight <= 0) {
+        float closest = .25;
+        mass = maturity(bubble_ceiling);
+        weight = 1;
+        [loop] for (int v=-2;v<=3;++v) [loop] for (int u=-2;u<=3;++u) {
+            int2 t = base+int2(u,v);
+            float s = in_grid(t) ? BubbleSamples[t].x : 0;
+            if (s > 0 && relative_q(s,q) < closest) {
+                closest = relative_q(s,q);
+                mass = BubbleSupport[t];
+            }
+        }
+    }
+    return lerp(.45,1.0,saturate(mass/max(.00001,weight)));
+}
 
 // ---- where to put the screen ----------------------------------------------------
 // A screen always at four metres suits a room. Against a wall nearly everything comes
@@ -78,7 +425,7 @@ void CS_GaugeClear(uint3 id : SV_DispatchThreadID) {
 [numthreads(8, 8, 1)]
 void CS_Gauge(uint3 id : SV_DispatchThreadID) {
     int2 p = int2(id.xy) * 4;
-    if (any(p >= depth_size) || held(p)) return;
+    if (any(p >= depth_size) || held(p) || excluded(p,depth_size)) return;
     float2 from_middle = float2(p) / float2(depth_size) * 2.0 - 1.0;
     float far_from_it = dot(from_middle, from_middle);
     uint seen = far_from_it < 0.16 ? 4 : far_from_it < 0.5 ? 2 : 1;
@@ -106,12 +453,30 @@ void CS_Aim(uint3 id : SV_DispatchThreadID) {
     // What is held near the eyes does not count, unless one sees little else: then it
     // is a wall.
     int hands = clamp(int(ceil(near_to_bin(kInHands * plane_q0))), 1, kNears);
-    uint before = 0, all_of_them = 0;
+    uint before = 0, all_of_them = 0, pixels = 0;
     [loop] for (int i = 0; i < kNears; ++i) {
         all_of_them += Gauged[i];
+        pixels += Gauged[kNears + i];
         if (i < hands) before += Gauged[i];
     }
     int bins = before * 2 >= all_of_them ? hands : kNears;
+    // A close layer can occupy either side of the 95th percentile without
+    // any change in the world. Find the empty depth interval separating it
+    // from the scene. Require the world to carry the focus quantile in BOTH
+    // distributions. A wall filling the view must still move convergence.
+    uint world = 0, area = 0;
+    int last = -1;
+    [loop] for (int j = 0; j < bins; ++j) {
+        if (!Gauged[j]) continue;
+        if (last > 0 && j - last >= ceil(log2(kInHands) * kPerOctave) &&
+            float(world) >= float(all_of_them) * kBehind && float(area) >= float(pixels) * kBehind) {
+            bins = last + 1;
+            break;
+        }
+        world += Gauged[j];
+        area += Gauged[kNears + j];
+        last = j;
+    }
     float q0 = max(nearer_than(0, bins, kBehind),
                    nearer_than(kNears, bins, 0.95) / (1.0 + kComesOut));
     q0 = clamp(q0 * closer, plane_q0 / kFarthest, min(plane_q0 * kNearest, 1.0));
@@ -127,6 +492,19 @@ void CS_Aim(uint3 id : SV_DispatchThreadID) {
         q0 = exp2(was + delta);
     }
     PlaneOut[0] = q0;
+}
+
+// No depth SRV is bound on the flat path. A reused slot may contain an
+// unrelated map (even invalid float data). Do not sample it in either eye.
+Texture2D<float4> FlatColour : register(t0);
+RWTexture2D<unorm float4> FlatLeft : register(u0);
+RWTexture2D<unorm float4> FlatRight : register(u1);
+[numthreads(8, 8, 1)]
+void CS_Flat(uint3 id : SV_DispatchThreadID) {
+    if (any(id.xy >= uint2(size))) return;
+    float4 colour = float4(FlatColour[id.xy].rgb, 1);
+    FlatLeft[id.xy] = colour;
+    FlatRight[id.xy] = colour;
 }
 
 // A slit one or two pixels wide in a near surface: the depth looks through it, the
@@ -149,6 +527,7 @@ void CS_Close(uint3 id : SV_DispatchThreadID) {
 }
 
 Texture2D<float2> Closed : register(t0);
+RWStructuredBuffer<uint> PowerTotals : register(u2);
 RWTexture2D<float> DispOut : register(u0);
 RWTexture2D<unorm float> HeldOut : register(u1);
 
@@ -207,13 +586,36 @@ void CS_Disparity(uint3 id : SV_DispatchThreadID) {
     }
     // SyLC's comfort knee, on the side that can grow without bound: exact up
     // to soft_px, then approaching hard_px without ever reaching it.
-    float span = hard_px - soft_px;
-    if (d > soft_px)
-        d = span > 1e-3 ? soft_px + (d - soft_px) / (1.0 + (d - soft_px) / span)
-                        : soft_px;
-    DispOut[p] = framed_disparity(d, p.x);
+    float original_d = d;
+    d = compressed(d);
+    float before_power = d;
     int2 there = int2((p + 0.5) * float2(depth_size) / float2(size));
-    HeldOut[p] = Closed[clamp(there, 0, depth_size - 1)].y;
+    float own = Closed[clamp(there, 0, depth_size - 1)].y;
+    if (bubble_enabled && own == 0) {
+        float current_q = Plane[0] * (1.0 + original_d / max(1e-8,relief_px));
+        // A monotone extra compression in front of the screen. The same
+        // bounded command goes to the matte and to both projections.
+        d = local_comfort(d) * returning_power(p,surface_power(p,current_q));
+        // Same bounded scale for both eyes, after the patch return cap.
+        d *= 1.0 - .16 * scanner_damping;
+    }
+    uint mask=bubble_options&4095;
+    float gain = 1.0;
+    // The current mask can cover two independently cooling surfaces.
+    // The nearer boundary wins, including for tiles meeting at a corner.
+    [loop] while(mask) {
+        gain = min(gain,border_ramp(p,firstbitlow(mask)));
+        mask &= mask-1;
+    }
+    d = framed_disparity(d * gain, p.x);
+    if ((bubble_options & 8192) && (p.x&15)==8 && (p.y&15)==8) {
+        uint at=3*tile_index(p,size);
+        InterlockedAdd(PowerTotals[at],1);
+        InterlockedAdd(PowerTotals[at+1],uint(round(abs(framed_disparity(before_power,p.x))*64)));
+        InterlockedAdd(PowerTotals[at+2],uint(round(abs(d)*64)));
+    }
+    DispOut[p] = d;
+    HeldOut[p] = own;
 }
 
 // ---- steps and matte ----------------------------------------------------------
@@ -449,7 +851,9 @@ void CS_Matte(uint3 id : SV_DispatchThreadID) {
     }
     NearOut[p] = near_layer;
     float slope = 0.0;
-    [branch] if ((info & kFarEdge) && k == 0 &&
+    // The optional direction fit is expensive. Under sustained GPU pressure
+    // use the horizontal reconstruction, with the same depth and visibility.
+    [branch] if (matte_reach >= 3 && (info & kFarEdge) && k == 0 &&
         disp(p + way) - disp(p) > 4 * matte_reach &&
         disp(p + 3 * matte_reach * way) - disp(p) > 4 * matte_reach)
         slope = background_slope(p, -way.x);
@@ -526,10 +930,57 @@ float3 beyond(int n, int dir, float along, int y) {
     return c;
 }
 
-[numthreads(8, 8, 1)]
-void CS_Eye(uint3 id : SV_DispatchThreadID) {
-    int2 p = int2(id.xy);
-    if (any(p >= size)) return;
+// Eight neighbouring eye rays share a conservative projected bound per row.
+// Track lent samples separately. A step may be needed on either side of a gap.
+// Continuous segments outside this packet cannot shade any of its rays.
+groupshared int4 eye_bounds[64];
+int2 visible_span(int2 p, int lo, int hi, float half_eye) {
+    int lane = p.x & 7, row = (p.y & 7) * 8, start = p.x - lane;
+    // Even padded lanes participate in the barrier. No image access goes out of range.
+    int y = min(p.y, size.y - 1);
+    int end = min(start + 7 + hi, size.x - 2);
+    // xy bounds ordinary hits and step witnesses, zw the additive lent layer.
+    int4 r = int4(size.x, -1, size.x, -1);
+    [loop] for (int j = max(start - lo, 0) + lane; j <= end; j += 8) {
+        uint flags = Info[int2(j, y)];
+        float a = j + half_eye * Disp[int2(j, y)];
+        float b = j + 1 + half_eye * Disp[int2(j + 1, y)];
+        if (flags & kLent) {
+            r.zw = int2(min(r.z, j), max(r.w, j));
+        }
+        if ((flags & kStep) || (a <= start + 7 && b >= start && a < b)) {
+            r.xy = int2(min(r.x, j), max(r.y, j));
+        }
+    }
+    eye_bounds[row + lane] = r;
+    GroupMemoryBarrierWithGroupSync();
+    [unroll] for (int i = 0; i < 8; ++i) {
+        int4 other = eye_bounds[row + i];
+        r.xz = min(r.xz, other.xz);
+        r.yw = max(r.yw, other.yw);
+    }
+    int first = max(p.x - lo, 0), last = min(p.x + hi, size.x - 2);
+    // Seed a closest hit with the local disparity. A certified opaque hit
+    // bounds all ordinary hits behind it, because d = (x - source) / half_eye.
+    // A step can reach matte_reach + 1 beyond either endpoint. Once there
+    // is a solid, a farther step cannot be needed to fill a gap. Keep
+    // one additional segment for shared endpoints. Never clip lent colour
+    // this way: it accumulates weights before testing the nearest depth.
+    int n = int(floor(p.x - half_eye * disp(p)));
+    if (n >= first && n <= last) {
+        int2 t = int2(n, y);
+        float a = n + half_eye * Disp[t];
+        float b = n + 1 + half_eye * Disp[t + kRow];
+        if (a <= p.x && p.x <= b && b > a &&
+            !(Info[t] & (kStep | kNearEdge)) && !(Info[t + kRow] & kNearEdge)) {
+            if (eye_sign > 0) r.y = min(r.y, n + matte_reach + 2);
+            else r.x = max(r.x, n - matte_reach - 2);
+        }
+    }
+    return int2(max(first, min(r.x, r.z)), min(last, max(r.y, r.w)));
+}
+
+void render_eye(int2 p, bool exhaustive) {
     const float x = float(p.x), half_eye = 0.5 * eye_sign;
 
     // The nearest solid surface, the nearest see-through edge, and the hidden
@@ -544,7 +995,18 @@ void CS_Eye(uint3 id : SV_DispatchThreadID) {
     float2 gap = 1e9;
     int2 gap_px = p.x;
 
-    const int first = max(p.x - reach, 0), last = min(p.x + reach, size.x - 2);
+    // D is in [-relief_px, hard_px]. In economy mode each half of the
+    // search needs only its signed displacement plus the matte and rounding
+    // guard. A single bound for both sides would waste work near infinity.
+    int behind = int(ceil(0.5 * relief_px)) + matte_reach + 2;
+    int ahead = int(ceil(0.5 * hard_px)) + matte_reach + 2;
+    int lo = matte_reach < 3 ? (eye_sign > 0 ? ahead : behind) : reach;
+    int hi = matte_reach < 3 ? (eye_sign > 0 ? behind : ahead) : reach;
+    int2 span = int2(max(p.x - lo, 0), min(p.x + hi, size.x - 2));
+    if (!exhaustive) span = visible_span(p, lo, hi, half_eye);
+    if (any(p >= size)) return;
+    // An empty span still needs the ordinary gap fallback.
+    const int first = min(span.x, size.x - 1), last = span.y;
     float d0 = Disp[int2(first, p.y)];
     uint i0 = Info[int2(first, p.y)];
     // The first and last column now project onto themselves. Only an
@@ -653,6 +1115,17 @@ void CS_Eye(uint3 id : SV_DispatchThreadID) {
     // the repair pass must not overwrite it as an empty disocclusion.
     if (lent_d > solid_d) invented *= 1.0 - lent_a;
     EyeOut[p] = float4(colour, 1.0 - invented);
+}
+
+[numthreads(8, 8, 1)]
+void CS_Eye(uint3 id : SV_DispatchThreadID) {
+    render_eye(int2(id.xy), false);
+}
+
+// Bench oracle. Same shading and composition, with the original full interval.
+[numthreads(8, 8, 1)]
+void CS_EyeExhaustive(uint3 id : SV_DispatchThreadID) {
+    render_eye(int2(id.xy), true);
 }
 
 // ---- for comparison only: SyLC's three fixed-point iterations ------------------

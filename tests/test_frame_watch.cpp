@@ -1,7 +1,11 @@
 #include <algorithm>
 
 #include "addon/frame_watch.h"
+#include "addon/capture_policy.h"
+#include "core/auto_budget.h"
 #include "addon/depth_survey.h"
+#include "bridge/recipe_channel.h"
+#include "addon/depth_follow.h"
 #include "check.h"
 
 using namespace sj3d;
@@ -396,4 +400,912 @@ TEST(watch_remembers_how_the_scene_was_cleared) {
     f.next_frame();
     draw(f, kScene, 900000);                // not cleared in this picture
     CHECK(f.choose().cleared_to == 0.0f);
+}
+
+TEST(capture_guard_empty_options_and_forgotten_tokens) {
+    DepthSurvey survey;
+    std::vector<DepthSurvey::Candidate> choices;
+    CHECK(survey.choose(choices,10,true,true).show<0);
+    CHECK(!survey.tracked(choices,0) && !survey.tracked(choices,-1));
+    FrameWatch::Choice scene{};
+    scene.depth=kScene;
+    choices.push_back({scene,DepthSite::AcrossQueuesSaved,true,true});
+    survey.choose(choices,20,true,true);
+    CHECK(survey.tracked(choices,0) && !survey.tracked(choices,1));
+    choices[0].reversed=false;
+    CHECK(!survey.tracked(choices,0));
+    choices[0].reversed=true;
+    survey.forget(kScene);
+    CHECK(!survey.tracked(choices,0));
+    CHECK(!DepthSurvey::valid_source(choices[0],true));
+    choices[0].queue=51;
+    CHECK(DepthSurvey::valid_source(choices[0],true));
+    choices[0].site=DepthSite::AcrossQueues;
+    CHECK(!DepthSurvey::valid_source(choices[0],true));
+    CHECK(DepthSurvey::valid_source(choices[0],false));
+    choices[0].site=DepthSite::Present;
+    CHECK(!DepthSurvey::valid_source(choices[0],false));
+}
+
+TEST(depth_survey_temporal_confirmation_is_private_bounded_and_per_writer) {
+    DepthSurvey survey;
+    FrameWatch::Choice scene{},other{};
+    scene.depth=kScene;
+    other.depth=kHalf;
+    std::vector<DepthSurvey::Candidate> options={
+        {scene,DepthSite::AcrossQueuesSaved,true,true,0,31},
+        {other,DepthSite::AcrossQueuesSaved,true,false,0,32}};
+    LayerAnalysis good{},bad{},blank{},reverse{};
+    good.edges=bad.edges=reverse.edges=300;
+    good.flip_y=false; good.upright=.72f;
+    reverse.flip_y=true; reverse.flipped=.8f;
+    survey.choose(options,0,true);
+    const auto token=options[0].token;
+    for (int i=0;i<3;++i) survey.observe(token,good,100.*i);
+    CHECK(survey.choose(options,300,false).show==0);
+    survey.delivered(300);
+    survey.submitted(token,300);
+    const auto* t=survey.observe(token,bad,310);
+    CHECK(t && t->checking && !t->validated);
+    CHECK(survey.choose(options,311,false).hold);
+    auto pick=survey.choose(options,312,true);
+    CHECK(pick.hold && pick.show<0 && pick.probe==0);
+    survey.observe(token,blank,320);
+    CHECK(survey.choose(options,321,true).hold);
+    survey.observe(token,good,330);
+    CHECK(survey.choose(options,330,false).show==0);
+    CHECK(survey.track(token)->votes.good()==1);
+    survey.delivered(330);
+    survey.observe(token,bad,340);
+    CHECK(survey.choose(options,340,true).hold);
+    survey.observe(token,bad,350);
+    pick=survey.choose(options,350,true);
+    CHECK(!pick.hold && pick.show<0 && !survey.recent(350));
+    for (int i=0;i<3;++i) {
+        CHECK(survey.choose(options,360.+i*10,false).show<0);
+        survey.observe(token,good,360.+i*10);
+    }
+    CHECK(survey.choose(options,390,false).show==0);
+    survey.delivered(390);
+    survey.observe(token,bad,400);
+    CHECK(survey.choose(options,484,false).hold);
+    // A delayed completion cannot restore the route after the deadline.
+    survey.observe(token,good,485);
+    pick=survey.choose(options,485,true);
+    CHECK(pick.show<0 && !pick.hold);
+    survey.observe(token,good,500);
+    survey.observe(token,good,520);
+    CHECK(survey.choose(options,530,false).show==0);
+    survey.delivered(530);
+    survey.observe(token,bad,540);
+    survey.observe(token,reverse,550);
+    CHECK(survey.choose(options,550,false).show<0 && !survey.track(token)->checking);
+    survey.observe(token,reverse,560);
+    survey.observe(token,reverse,570);
+    CHECK(survey.choose(options,580,false).show==0);
+    survey.delivered(580);
+    survey.observe(token,bad,590);
+    options[0].queue=51;
+    pick=survey.choose(options,600,true);
+    CHECK(!pick.hold && pick.show<0 && !survey.observe(token,reverse,610));
+}
+
+TEST(depth_survey_temporal_uncertainty_expires_even_when_pairs_keep_arriving) {
+    for (auto site:{DepthSite::Present,DepthSite::AcrossQueues}) {
+        DepthSurvey survey;
+        FrameWatch::Choice scene{};
+        scene.depth=kScene;
+        std::vector<DepthSurvey::Candidate> options={{scene,site,true,true,0,across_queues(site)?31u:0u}};
+        LayerAnalysis good{},hud{},blank{};
+        good.edges=300; good.flip_y=false; good.upright=.72f;
+        hud=good; hud.coverage=.65f;
+        survey.choose(options,0,true);
+        const auto token=options[0].token;
+        for (int i=0;i<3;++i) survey.observe(token,good,100.*i);
+        survey.delivered(1000);
+        survey.submitted(token,1000);
+        const auto* t=survey.observe(token,hud,1010);
+        CHECK(t && t->validated && t->uncertain);
+        CHECK(survey.choose(options,1080,true).probe==0);
+        survey.observe(token,blank,1500);
+        CHECK(survey.choose(options,1999,false).show==0);
+        survey.delivered(1999);
+        CHECK(survey.choose(options,2000,true).show<0);
+        for (int i=0;i<3;++i) {
+            CHECK(survey.choose(options,2010.+i*100,false).show<0);
+            survey.observe(token,good,2010.+i*100);
+        }
+        CHECK(survey.choose(options,2220,false).show==0);
+    }
+}
+
+TEST(depth_survey_temporal_rival_with_positive_votes_cannot_steal_a_short_gap) {
+    DepthSurvey survey;
+    FrameWatch::Choice scene{},other{};
+    scene.depth=kScene;
+    other.depth=kHalf;
+    std::vector<DepthSurvey::Candidate> options={
+        {other,DepthSite::AcrossQueuesSaved,false,true,0,31},
+        {scene,DepthSite::AcrossQueuesSaved,true,false,0,41}};
+    LayerAnalysis strong{},weak{},bad{};
+    strong.edges=weak.edges=bad.edges=300;
+    strong.flip_y=weak.flip_y=false;
+    strong.upright=.94f;
+    weak.upright=.29f;
+    survey.choose(options,0,true);
+    for (int i=0;i<3;++i) {
+        survey.observe(options[0].token,weak,100.*i);
+        survey.observe(options[1].token,strong,100.*i);
+    }
+    CHECK(survey.choose(options,300,false).show==1);
+    survey.delivered(300);
+    CHECK(!survey.skip_missing_copy(kHalf,false,310,31));
+    CHECK(!survey.skip_missing_copy(kScene,true,310,99));
+    CHECK(survey.skip_missing_copy(kScene,true,310,41));
+    CHECK(survey.choose(options,320,false).show==1);
+    survey.delivered(320);
+    survey.observe(options[1].token,bad,330);
+    const auto pick=survey.choose(options,330,true);
+    CHECK(pick.hold && pick.show<0 && pick.probe==1);
+    survey.observe(options[1].token,strong,340);
+    CHECK(survey.choose(options,340,false).show==1);
+}
+
+TEST(depth_survey_regional_votes_are_spatial_and_need_consensus) {
+    DepthSurvey survey;
+    FrameWatch::Choice scene{};
+    scene.depth=kScene;
+    std::vector<DepthSurvey::Candidate> c={{scene,DepthSite::AcrossQueuesSaved,true,true,0,9}};
+    LayerAnalysis a{};
+    a.edges=640; a.upright=.19f; a.flipped=.06f; a.upright_tiles=12; a.flipped_tiles=2;
+    a.normal_regions={0x184,200};
+    for (int i=0;i<3;++i) {
+        CHECK(survey.choose(c,100.*i,true).show<0);
+        auto* t=survey.observe(c[0].token,a,100.*i);
+        CHECK(t && t->decision.evidence==GeometryEvidence::Regional);
+    }
+    CHECK(survey.choose(c,300,true).show==0);
+    survey.submitted(c[0].token,300);
+    CHECK(survey.choose(c,550,true).probe==0);
+    LayerAnalysis bad=a;
+    bad.inverted_regions.mask=2;
+    CHECK(!DepthConfidence{}.evaluate(bad,0).sign);
+    bad=a; bad.normal_regions.edges=159;
+    CHECK(!DepthConfidence{}.evaluate(bad,0).sign);
+    bad=a; bad.flipped=.13f;
+    CHECK(!DepthConfidence{}.evaluate(bad,0).sign);
+    bad=a; bad.coverage=.5f;
+    CHECK(!DepthConfidence{}.evaluate(bad,0).sign);
+    bad=a; bad.upright_tiles=7;
+    CHECK(!DepthConfidence{}.evaluate(bad,0).sign);
+    bad=a; bad.upright=.075f;
+    CHECK(!DepthConfidence{}.evaluate(bad,0).sign);
+    CHECK(!DepthConfidence{}.evaluate(a,-1).sign);
+}
+
+TEST(depth_survey_adaptive_floor_is_bounded_and_never_self_trains) {
+    DepthSurvey survey;
+    FrameWatch::Choice scene{};
+    scene.depth=kScene;
+    std::vector<DepthSurvey::Candidate> c={{scene,DepthSite::AcrossQueuesSaved,true,true,0,51}};
+    survey.choose(c,0,true);
+    auto token=c[0].token;
+    LayerAnalysis a{};
+    a.edges=650; a.upright=.30f; a.flipped=.02f; a.upright_tiles=12;
+    a.normal_regions={0x184,300}; a.signature=12; a.flip_y=false;
+    for (int i=0;i<8;++i) survey.observe(token,a,100.*i);
+    auto weak=a;
+    weak.flip_y.reset(); weak.upright=.16f;
+    const auto* t=survey.observe(token,weak,800);
+    CHECK(t && t->decision.anchors==1 && t->uncertain);
+    a.signature=13;
+    survey.observe(token,a,850);
+    a.signature=14;
+    survey.observe(token,a,900);
+    for (int i=0;i<12;++i) {
+        weak.signature=100+i;
+        t=survey.observe(token,weak,1000.+i*100.);
+        CHECK(t && t->validated && !t->uncertain && t->decision.anchors==3 &&
+              t->decision.evidence==GeometryEvidence::Adaptive && t->decision.floor==.15f);
+    }
+    weak.edges=1500; weak.normal_regions.edges=500;
+    t=survey.observe(token,weak,2300);
+    CHECK(t && t->decision.anchors==0 && !t->decision.sign);
+    weak.edges=650; weak.upright=.139f;
+    CHECK(!survey.observe(token,weak,2400)->decision.sign);
+    a.flip_y=true; a.flipped=.74f; a.upright=.05f;
+    t=survey.observe(token,a,2500);
+    CHECK(t && !t->validated && !t->decision.anchors);
+    c[0].queue=61;
+    CHECK(survey.choose(c,2600,true).show<0 && c[0].token!=token);
+    CHECK(!survey.observe(token,a,2650));
+    CHECK(survey.track(c[0].token)->decision.anchors==0);
+    for (float match:{.245f,.94f}) {
+        DepthConfidence ref;
+        a.flipped=match;
+        for (int i=0;i<22;++i) {
+            a.signature=i+1;
+            ref.learn(a,ref.evaluate(a,-1));
+        }
+        auto vote=ref.evaluate(weak,0);
+        CHECK(vote.anchors==16 && vote.floor==(match<.25f?.14f:.22f));
+    }
+}
+
+TEST(depth_survey_foreign_buffers_vote_separately_and_follow_the_writer) {
+    DepthSurvey survey;
+    FrameWatch::Choice scene{},decoy{};
+    scene.depth=kScene; decoy.depth=kHalf;
+    std::vector<DepthSurvey::Candidate> choices={
+        {decoy,DepthSite::AcrossQueuesSaved,true,true,0,31},
+        {scene,DepthSite::AcrossQueuesSaved,true,false,0,41}};
+    LayerAnalysis good{},bad{};
+    good.edges=bad.edges=250; good.flip_y=false; good.upright=.72f;
+    for (int i=0;i<6;++i) {
+        const auto pick=survey.choose(choices,i*100.,true);
+        CHECK(pick.show<0 && pick.probe==i%2);
+        if (pick.probe<0) return;
+        const auto token=choices[pick.probe].token;
+        survey.submitted(token,i*100.);
+        survey.observe(token,pick.probe ? good : bad);
+    }
+    const auto pick=survey.choose(choices,1800,true);
+    CHECK(pick.show==1 && pick.probe==0 && DepthSurvey::separate_probe(choices,pick));
+    CHECK(!DepthSurvey::separate_probe(choices,{1,1}));
+    const auto scene_token=choices[1].token;
+    std::swap(choices[0],choices[1]);
+    CHECK(survey.choose(choices,1820,false).show==0 && choices[0].token==scene_token);
+    choices[0].queue=99;
+    CHECK(survey.choose(choices,1830,false).show<0 && choices[0].token!=scene_token);
+    CHECK(!survey.observe(scene_token,good));
+    const auto pending=choices[1].token;
+    choices.pop_back();
+    survey.choose(choices,1840,false);
+    CHECK(!survey.observe(pending,good));
+}
+
+TEST(capture_guard_bundle_keeps_only_writers_and_can_be_replayed) {
+    BundleWork b;
+    b.record(80000,0,false,true,1);
+    b.record(3000,0,true,false,-1);
+    b.record(0,0,true,true,1);
+    b.record(0,2,true,false,1);
+    b.record(70000,0,false,true,1);
+    CHECK(b.written.vertices==3000 && b.written.draws==3);
+    CHECK(b.written.indirect==2 && b.direction==0 && b.colour);
+    FrameWatch f=game();
+    for (auto target : {kScene,kHalf}) {
+        f.bind(target);
+        f.draw_bundle(b.written);
+        CHECK(f.content(target)->work.score()==13000);
+        CHECK(f.content(target)->work.draws==3);
+    }
+    BundleWork small;
+    small.record(80000,0,false,false,-1);
+    small.record(3,0,true,false,1);
+    CHECK(small.written.score()<kSceneScore && !small.colour && small.direction==1);
+}
+
+TEST(capture_guard_log_recovers_after_a_long_session) {
+    LogGate gate;
+    for (int i=0;i<640;++i)
+        CHECK(gate.allow(0,false,std::to_string(i),100*i));
+    CHECK(gate.allow(1,true,"late failure",64000));
+    CHECK(!gate.allow(1,true,"late failure",64001));
+    CHECK(gate.allow(1,true,"late failure",69000));
+    CHECK(gate.allow(0,false,"late failure",69001));
+    for (int i=0;i<15;++i) CHECK(gate.allow(0,false,std::to_string(700+i),69002));
+    CHECK(!gate.allow(0,false,"noisy",69003));
+    CHECK(gate.allow(1,true,"urgent",69004));
+    CHECK(gate.allow(0,false,"noisy",70100));
+}
+
+TEST(capture_guard_swapchain_election_handles_larger_overlays_and_stale_chains) {
+    MainChain chain;
+    CHECK(chain.accept(1,400,2,0));
+    CHECK(!chain.accept(2,200,3,1));
+    CHECK(!chain.accept(2,200,3,17));
+    CHECK(chain.accept(2,200,3,33));
+    for (int i=0;i<20;++i) {
+        CHECK(!chain.accept(3,1000,1,40+i));
+        CHECK(chain.accept(2,200,3,41+i));
+    }
+    CHECK(!chain.accept(4,200,3,100));
+    chain.remove(3);
+    CHECK(chain.current()==2);
+    CHECK(chain.accept(4,100,2,1100));
+    chain.remove(4);
+    CHECK(chain.accept(5,90,1,1101));
+}
+
+TEST(capture_guard_depth_explanations) {
+    CHECK(depth_status(true,true,false,true,false,false)==DepthStatus::Ready);
+    CHECK(depth_status(false,true,false,false,false,false)==DepthStatus::Checking);
+    CHECK(depth_status(false,true,true,false,false,false)==DepthStatus::Rejected);
+    CHECK(depth_status(false,false,false,true,true,false)==DepthStatus::Uncertain);
+    CHECK(depth_status(false,false,false,false,true,false)==DepthStatus::Inaccessible);
+    CHECK(depth_status(false,false,false,false,false,true)==DepthStatus::Interrupted);
+    CHECK(depth_status(false,false,false,false,false,false)==DepthStatus::Absent);
+}
+
+TEST(auto_budget_sustained_pressure_only_and_slow_recovery) {
+    AutoBudget b;
+    for (int i=0;i<60;++i) b.observe(16,2,16.67);
+    CHECK(!b.light());
+    for (int i=0;i<11;++i) b.observe(16,10,16.67);
+    CHECK(!b.light());
+    b.observe(16,10,16.67);
+    CHECK(b.light());
+    for (int i=0;i<89;++i) b.observe(8,4,16.67);
+    CHECK(b.light());
+    b.observe(8,4,16.67);
+    CHECK(!b.light());
+    for (int i=0;i<12;++i) b.observe(16,10,16.67);
+    b.observe(16,10,41.67);
+    CHECK(!b.light());
+    for (int i=0;i<12;++i) b.observe(12,13,16.67);
+    CHECK(!b.light());
+}
+
+// The second permission: the same depth, compared with its shifted copies.
+namespace {
+struct WitnessedSurvey {
+    DepthSurvey survey;
+    std::vector<DepthSurvey::Candidate> options;
+    double now=0;
+    explicit WitnessedSurvey(DepthSite site=DepthSite::Present) {
+        FrameWatch::Choice scene{};
+        scene.depth=kScene;
+        options={{scene,site,true,false,0,across_queues(site)?31u:0u}};
+        survey.choose(options,now,true);
+    }
+    static LayerAnalysis weak() {
+        LayerAnalysis a{};
+        a.edges=900; a.upright=.06f; a.flipped=.02f;
+        return a;
+    }
+    static LayerAnalysis good(bool flip=false) {
+        LayerAnalysis a{};
+        a.edges=900; a.flip_y=flip;
+        (flip?a.flipped:a.upright)=.6f;
+        return a;
+    }
+    static WitnessReading say(WitnessVerdict v) { return {v,900,.3f,.1f,"left"}; }
+    uint64_t token(int i=0) const { return options[i].token; }
+    // One measurement, as both rules see it.
+    bool measure(const LayerAnalysis& a,WitnessVerdict v,double ms=250,int i=0) {
+        now+=ms;
+        survey.observe(token(i),a,now);
+        survey.testify(token(i),say(v),now);
+        return shown();
+    }
+    bool shown() { return survey.choose(options,now,true).show>=0; }
+};
+constexpr auto Yes=WitnessVerdict::Agree,No=WitnessVerdict::Against,Mute=WitnessVerdict::Neutral;
+} // namespace
+
+TEST(depth_survey_witnesses_open_a_dark_route) {
+    for (const auto site:{DepthSite::Present,DepthSite::AcrossQueuesSaved}) {
+        WitnessedSurvey s(site);
+        for (int i=0;i<4;++i) CHECK(!s.measure(s.weak(),Yes));
+        CHECK(s.measure(s.weak(),Yes));
+        const auto* t=s.survey.track(s.token());
+        CHECK(t && !t->validated && t->rejected && t->shown(s.now));
+    }
+}
+
+TEST(depth_survey_witnesses_keep_a_weak_route) {
+    for (const bool witnessed:{true,false}) {
+        WitnessedSurvey s(DepthSite::AcrossQueuesSaved);
+        for (int i=0;i<5;++i) s.measure(s.good(),witnessed?Yes:Mute);
+        CHECK(s.shown());
+        s.survey.delivered(s.now);
+        s.now+=50;
+        auto bad=s.weak();
+        bad.upright=.03f;
+        s.survey.observe(s.token(),bad,s.now);
+        const auto pick=s.survey.choose(s.options,s.now,true);
+        CHECK_MSG(witnessed ? pick.show==0 && !pick.hold : pick.show<0 && pick.hold,
+                  "witnessed %d: show %d hold %d",witnessed,pick.show,pick.hold);
+    }
+}
+
+TEST(depth_survey_opposite_orientation_closes_both) {
+    WitnessedSurvey s;
+    for (int i=0;i<6;++i) s.measure(s.good(),Yes);
+    CHECK(s.shown());
+    s.now+=250;
+    s.survey.observe(s.token(),s.good(true),s.now);
+    CHECK(!s.shown());
+    CHECK(!s.measure(s.weak(),Yes));
+}
+
+TEST(depth_survey_never_opens_a_flipped_depth_by_witness) {
+    WitnessedSurvey s;
+    for (int i=0;i<10;++i) CHECK(!s.measure(s.weak(),No));
+}
+
+TEST(depth_survey_film_over_a_hidden_world_closes) {
+    for (const auto v:{No,Mute}) {
+        WitnessedSurvey s;
+        for (int i=0;i<5;++i) s.measure(s.weak(),Yes);
+        CHECK(s.shown());
+        const double opened=s.now;
+        while (s.measure(s.weak(),v)) CHECK(s.now-opened<1800);
+        CHECK_MSG(s.now-opened<=(v==No?750:2000),"closed after %.0f ms",s.now-opened);
+    }
+}
+
+TEST(depth_survey_fade_returns_after_five_agreements) {
+    WitnessedSurvey s;
+    for (int i=0;i<5;++i) s.measure(s.weak(),Yes);
+    auto black=s.weak();
+    black.upright=black.flipped=0;
+    for (int i=0;i<20;++i) s.measure(black,Mute);
+    CHECK(!s.shown());
+    for (int i=0;i<4;++i) CHECK(!s.measure(s.weak(),Yes));
+    CHECK(s.measure(s.weak(),Yes));
+}
+
+TEST(depth_survey_validated_route_outranks_a_witnessed_one) {
+    WitnessedSurvey s;
+    auto other=s.options[0];
+    other.scene.depth=kHalf;
+    s.options.push_back(other);
+    s.shown();
+    for (int i=0;i<5;++i) {
+        s.measure(s.weak(),Yes,125,0);
+        s.measure(s.good(),Mute,125,1);
+    }
+    CHECK(s.survey.choose(s.options,s.now,true).show==1);
+}
+
+TEST(depth_survey_probe_rhythm) {
+    DepthSurvey::Track t{2,2,DepthSite::Present,true};
+    const auto every=[&](double now){ return DepthSurvey::interval(t,false,now); };
+    CHECK(every(0)==75);
+    for (int i=0;i<3;++i) t.observe(WitnessedSurvey::weak(),i*100.,false);
+    CHECK(t.rejected && every(600)==250 && DepthSurvey::interval(t,true,600)==125);
+    t.witness.add(Yes,700);
+    CHECK(every(700)==250);
+    t.witness.add(Yes,800);
+    CHECK(every(800)==75 && DepthSurvey::interval(t,true,800)==75);
+    CHECK(every(4000)==250);
+    for (int i=0;i<3;++i) t.observe(WitnessedSurvey::good(),5000+i*100.,false);
+    CHECK(t.validated && every(5300)==850);
+    t.decision.evidence=GeometryEvidence::Regional;
+    CHECK(every(5300)==250);
+}
+
+// A game that rents its depth textures from a pool: one lineage, many faces.
+TEST(depth_lineage_heir_is_alone_and_heaviest) {
+    const DepthRival main{2560,1440,19,1,100,900000,true};
+    auto light=main;
+    light.draws=4; light.vertices=280000; light.accepted=false;
+    std::vector<DepthRival> p={main,light};
+    CHECK(depth_heir(p,0) && !depth_heir(p,1));
+    p[1].accepted=true;
+    CHECK(!depth_heir(p,0) && !depth_heir(p,1));
+    p[1]=light; p[1].draws=101;
+    CHECK(!depth_heir(p,0));
+    p[1]=light; p[1].vertices=900001;
+    CHECK(!depth_heir(p,0));
+    for (int i=0;i<4;++i) {
+        p[1]=light; p[1].draws=500; p[1].accepted=true;
+        (i==0?p[1].width:i==1?p[1].height:i==2?p[1].format:p[1].samples)+=2;
+        CHECK(depth_heir(p,0));
+    }
+    CHECK(!depth_heir(p,2));
+}
+
+namespace {
+struct PoolSurvey {
+    DepthSurvey survey;
+    std::vector<DepthSurvey::Candidate> options;
+    double now=0;
+    // One picture: this texture, offered as the lineage's heir or not.
+    DepthSurvey::Pick picture(uint64_t texture,double ms=20,bool heir=true,uintptr_t queue=31,uint32_t width=2560) {
+        now+=ms;
+        options.clear();
+        if (texture) {
+            FrameWatch::Choice scene{};
+            scene.depth=texture;
+            scene.shape={width,1440};
+            options.push_back({scene,DepthSite::AcrossQueuesSaved,true,false,0,queue,heir,19,1});
+        }
+        return survey.choose(options,now,true);
+    }
+    uint64_t token() const { return options[0].token; }
+    void vote(uint64_t t) {
+        survey.observe(t,WitnessedSurvey::good(),now);
+        survey.testify(t,WitnessedSurvey::say(Yes),now);
+    }
+    void establish() {
+        for (int i=0;i<6;++i) { picture(i%2?22:11,75); vote(token()); }
+        CHECK(picture(11).show==0);
+        survey.delivered(now);
+    }
+};
+} // namespace
+
+TEST(depth_survey_alternating_textures_validate) {
+    PoolSurvey s;
+    uint64_t last=0;
+    for (int i=0;i<3;++i) {
+        CHECK(s.picture(i%2?22:11,75).show<0);
+        CHECK(s.token()!=last);
+        last=s.token();
+        s.vote(last);
+    }
+    CHECK(s.picture(22,75).show==0 && s.token()!=last);
+    const auto* t=s.survey.track(s.token());
+    CHECK(t && t->textures==2 && t->resource==22 && DepthSurvey::interval(*t,false,s.now)==75);
+}
+
+TEST(depth_survey_late_result_reaches_its_lineage) {
+    PoolSurvey s;
+    std::vector<uint64_t> tokens;
+    for (int i=0;i<20;++i) { s.picture(i%2?22:11); tokens.push_back(s.token()); }
+    CHECK(!s.survey.observe(tokens[0],WitnessedSurvey::good(),s.now));
+    CHECK(!s.survey.testify(tokens[0],WitnessedSurvey::say(Yes),s.now));
+    for (int i=15;i<18;++i) s.vote(tokens[i]);
+    CHECK(!s.survey.track(tokens[17]));         // never mistaken for the texture of now
+    CHECK(s.picture(11).show==0);
+}
+
+TEST(depth_survey_rivals_transmit_nothing) {
+    PoolSurvey s;
+    s.establish();
+    const auto pick=s.picture(33,20,false);
+    CHECK(pick.show<0);
+    CHECK(s.picture(22).show==0);
+    // Once shared, even a known texture must be the heir of its own picture.
+    CHECK(s.picture(22,20,false).show<0);
+    CHECK(s.picture(11).show==0);
+}
+
+TEST(depth_survey_lineage_survives_refusals_but_not_disorder) {
+    for (const double absence:{1700.,1801.}) {
+        PoolSurvey s;
+        s.establish();
+        s.survey.forget_queues(true);
+        s.picture(0,absence/2);
+        const bool back=s.picture(22,absence/2).show==0;
+        CHECK_MSG(back==(absence<1800),"%.0f ms away: %d",absence,back);
+    }
+    for (int fault=0;fault<5;++fault) {
+        PoolSurvey s;
+        s.establish();
+        DepthSurvey::Pick pick;
+        switch (fault) {
+        case 0: s.survey.disorder(22); pick=s.picture(11); break;
+        case 1: s.survey.forget_queues(); pick=s.picture(11); break;
+        case 2: pick=s.picture(44,20,true,32); break;           // another queue
+        case 3: pick=s.picture(44,20,true,31,1920); break;      // another size
+        case 4: s.picture(22,20,true,32); pick=s.picture(11); break; // same texture, two writers
+        }
+        CHECK_MSG(pick.show<0,"fault %d",fault);
+    }
+    PoolSurvey s;
+    s.establish();
+    s.survey.disorder(99);
+    s.survey.forget(11); s.survey.forget(22);   // a pool may free its textures
+    CHECK(s.picture(44).show==0);
+}
+
+TEST(depth_survey_dynamic_resolution_starts_again) {
+    PoolSurvey s;
+    s.establish();
+    for (uint32_t i=1;i<=5;++i) CHECK(s.picture(100+i,20,true,31,2560-64*i).show<0);
+}
+
+TEST(depth_survey_gap_is_held_for_95_ms) {
+    PoolSurvey s;
+    s.establish();
+    for (int i=1;i<=5;++i) CHECK(s.survey.wait_for_route(s.now+i*18));
+    CHECK(!s.survey.wait_for_route(s.now+95));
+    // Another candidate in that gap is measured, the last pair stays.
+    PoolSurvey t;
+    t.establish();
+    auto pick=t.picture(33,60,false);
+    CHECK(pick.show<0 && pick.hold && pick.probe==0);
+    pick=t.picture(33,40,false);
+    CHECK(pick.show<0 && !pick.hold);
+    // Without a lineage, two pictures at most, as before.
+    WitnessedSurvey plain(DepthSite::AcrossQueuesSaved);
+    for (int i=0;i<3;++i) plain.measure(plain.good(),Mute);
+    CHECK(plain.shown());
+    plain.survey.delivered(plain.now);
+    CHECK(plain.survey.wait_for_route(plain.now+10) && plain.survey.wait_for_route(plain.now+20));
+    CHECK(!plain.survey.wait_for_route(plain.now+30));
+}
+
+TEST(depth_survey_witnesses_can_refuse_a_pool) {
+    PoolSurvey s;
+    const auto measure=[&](uint64_t texture,WitnessVerdict v) {
+        s.picture(texture,75);
+        s.survey.observe(s.token(),WitnessedSurvey::good(),s.now);
+        s.survey.testify(s.token(),WitnessedSurvey::say(v),s.now);
+        return s.picture(texture,1).show==0;
+    };
+    for (int i=0;i<12;++i) CHECK(!measure(i%2?22:11,No));
+    // Two contradictions left among the last four.
+    CHECK(!measure(11,Yes) && measure(22,Yes));
+    CHECK(measure(11,No) && measure(22,No) && !measure(11,No));
+    // One texture only: the first rule alone decides, as it always did.
+    PoolSurvey one;
+    for (int i=0;i<4;++i) {
+        one.picture(11,75);
+        one.survey.observe(one.token(),WitnessedSurvey::good(),one.now);
+        one.survey.testify(one.token(),WitnessedSurvey::say(No),one.now);
+    }
+    CHECK(one.picture(11,1).show==0);
+}
+
+// The current rule alone judges an upside-down depth: its witnesses always
+// point at the upright copy. In a pool the relief must not blink for it.
+TEST(depth_survey_flipped_pool_stays_steady) {
+    PoolSurvey s;
+    for (int i=0;i<40;++i) {
+        s.picture(i%2?22:11,75);
+        s.survey.observe(s.token(),WitnessedSurvey::good(true),s.now);
+        s.picture(i%2?11:22,16);
+        s.survey.testify(s.token(),WitnessedSurvey::say(No),s.now);
+        if (i>=3) CHECK_MSG(s.picture(11,16).show==0,"measure %d",i);
+    }
+}
+
+// A level load may recreate the depth once. That is not a pool.
+TEST(depth_survey_one_new_texture_is_not_a_pool) {
+    PoolSurvey s;
+    for (int i=0;i<6;++i) { s.picture(11,75); s.vote(s.token()); }
+    s.picture(22,20);
+    CHECK(DepthSurvey::interval(*s.survey.track(s.token()),false,s.now)==75);
+    for (int i=0;i<5;++i) { s.picture(22,850); s.vote(s.token()); }
+    const auto* t=s.survey.track(s.token());
+    CHECK(t && t->textures==2 && DepthSurvey::interval(*t,false,s.now)==850);
+    // A quick turn, read as shifted by the witnesses: the first rule stays the judge.
+    for (int i=0;i<4;++i) {
+        s.picture(22,75);
+        s.survey.observe(s.token(),WitnessedSurvey::good(),s.now);
+        s.survey.testify(s.token(),WitnessedSurvey::say(No),s.now);
+        CHECK(s.picture(22,1).show==0);
+    }
+    // The game starts to alternate: measured quickly again.
+    s.picture(11,16);
+    CHECK(DepthSurvey::interval(*s.survey.track(s.token()),false,s.now)==75);
+}
+
+// On a stable texture the proven motion goes on as it did before there were
+// witnesses. They only fill in where it has nothing to offer.
+TEST(depth_follow_witnesses_do_not_break_proven_motion) {
+    struct Result { int conditional=0,direct=0,flat=0,total=0; };
+    const auto play=[](bool witnessed,bool proven,bool refuses) {
+        PoolSurvey s;
+        DepthFollow follow;
+        Result r;
+        uint64_t pending=0;
+        double next=0;
+        for (int i=0;i<900;++i) {
+            const double t=s.now+16;
+            const bool dim=t>5000;
+            if (pending && witnessed) s.survey.testify(pending,WitnessedSurvey::say(dim?Mute:Yes),t);
+            pending=0;
+            if (i && t>=next) {
+                const auto* track=s.survey.observe(s.token(),dim?WitnessedSurvey::weak():WitnessedSurvey::good(),t);
+                pending=s.token();
+                if (track) follow.checked(*track,t,true);
+                next=t+250;
+            }
+            const auto pick=s.picture(11,16);
+            const bool denied=refuses && r.conditional>0 && r.conditional<4;
+            const auto way=follow.choose(s.survey.tracked(s.options,pick.show<0?0:pick.show),true,
+                pick.show>=0,pick.probe>=0,uint64_t(i+1),s.now,false,proven,pick.hold,nullptr,false,false,denied);
+            CHECK(!way.direct || pick.show>=0);
+            CHECK(!(way.direct && conditional(way.mode)));
+            if (way.direct) s.survey.delivered(s.now);
+            if (!dim) continue;
+            ++r.total;
+            r.direct+=way.direct;
+            r.conditional+=conditional(way.mode);
+            r.flat+=!way.direct && !conditional(way.mode);
+        }
+        return r;
+    };
+    const auto before=play(false,true,false),now=play(true,true,false);
+    CHECK_MSG(before.conditional>400 && now.conditional>=before.conditional && now.flat<=before.flat,
+        "before %d of %d (%d flat), now %d (%d flat)",before.conditional,before.total,before.flat,now.conditional,now.flat);
+    const auto still=play(true,false,false);
+    CHECK_MSG(still.direct>50,"nothing proven: %d shown by the witnesses",still.direct);
+    const auto refused=play(true,true,true);
+    CHECK_MSG(refused.direct>50,"motion refused: %d shown by the witnesses",refused.direct);
+}
+
+// A recipe from an earlier play.
+namespace {
+struct RecipeSurvey : WitnessedSurvey {
+    // The scene, 1280x720 of a 1920x1080 picture, behind two other buffers.
+    RecipeSurvey() : WitnessedSurvey(DepthSite::AcrossQueuesSaved) {
+        survey.reset();
+        survey.output(1920,1080);
+        options.clear();
+        for (int i=0;i<3;++i) {
+            FrameWatch::Choice scene{};
+            scene.depth=100+i;
+            scene.shape.width=i==2?1280:1920;
+            scene.shape.height=i==2?720:1080;
+            DepthSurvey::Candidate c{scene,DepthSite::AcrossQueuesSaved,true,false,0,31u};
+            c.format=40;
+            options.push_back(c);
+        }
+        survey.choose(options,now,false);
+    }
+    static DepthRecipe recipe() { return {uint32_t(DepthSite::AcrossQueuesSaved),1,40,1,1,0,667,667}; }
+    void tell(const DepthRecipe& r) { survey.expect(r); survey.choose(options,now,false); }
+    // Measurements of any source before this one is shown. 0: never.
+    int opens(int wanted,WitnessVerdict v=Yes,int limit=60) {
+        for (int n=1;n<=limit;++n) {
+            now+=80;
+            const auto pick=survey.choose(options,now,true);
+            if (pick.show==wanted) return n;
+            if (pick.probe<0) continue;
+            const auto t=options[pick.probe].token;
+            survey.submitted(t,now);
+            survey.observe(t,weak(),now);
+            survey.testify(t,say(pick.probe==wanted?v:Mute),now);
+        }
+        return 0;
+    }
+};
+} // namespace
+
+TEST(depth_recipe_is_measured_first_and_needs_three) {
+    RecipeSurvey plain,told;
+    told.tell(RecipeSurvey::recipe());
+    CHECK(told.survey.expecting());
+    told.now+=80;
+    CHECK(told.survey.choose(told.options,told.now,true).probe==2);
+    const int a=plain.opens(2),b=told.opens(2);
+    std::printf("    shown at measurement %d without the recipe, %d with it\n",a,b);
+    CHECK(a>=12 && b && b<=7);
+    // The others keep five.
+    RecipeSurvey other;
+    other.tell(RecipeSurvey::recipe());
+    for (int i=0;i<4;++i) other.measure(other.weak(),Yes,80,0);
+    CHECK(other.survey.track(other.token(0)) && !other.survey.track(other.token(0))->shown(other.now));
+    other.measure(other.weak(),Yes,80,0);
+    CHECK(other.survey.track(other.token(0))->shown(other.now));
+}
+
+TEST(depth_recipe_leaves_turns_to_the_others) {
+    RecipeSurvey s;
+    s.tell(RecipeSurvey::recipe());
+    std::array<int,3> turns{};
+    for (int i=0;i<60;++i) {
+        s.now+=80;
+        const auto pick=s.survey.choose(s.options,s.now,true);
+        if (pick.probe<0) continue;
+        ++turns[size_t(pick.probe)];
+        s.survey.submitted(s.options[pick.probe].token,s.now);
+    }
+    CHECK_MSG(turns[2]>=20 && turns[0]>=8 && turns[1]>=8,"%d %d %d",turns[0],turns[1],turns[2]);
+}
+
+TEST(depth_recipe_with_two_matches_leaves_turns_to_the_others) {
+    RecipeSurvey s;
+    auto twin=s.options[2];             // a shadow or reflection of the same size
+    twin.scene.depth=103;
+    twin.token=0;
+    s.options.push_back(twin);
+    s.tell(RecipeSurvey::recipe());
+    std::array<int,4> turns{};
+    for (int i=0;i<120;++i) {
+        s.now+=61;                      // quicker than the 75 ms between two looks at one source
+        const auto pick=s.survey.choose(s.options,s.now,true);
+        if (pick.probe<0) continue;
+        ++turns[size_t(pick.probe)];
+        s.survey.submitted(s.options[pick.probe].token,s.now);
+    }
+    CHECK_MSG(turns[0]>=20 && turns[1]>=20 && turns[2]>=20 && turns[3]>=20,"%d %d %d %d",turns[0],turns[1],turns[2],turns[3]);
+}
+
+TEST(depth_recipe_in_a_pool_leaves_turns_to_the_others) {
+    // Another texture at every picture: a new token each time, the same line.
+    RecipeSurvey s;
+    s.options[2].heir=true;
+    s.tell(RecipeSurvey::recipe());
+    std::array<int,3> turns{};
+    for (int i=0;i<120;++i) {
+        s.now+=80;
+        s.options[2].scene.depth=200+i%3;
+        const auto pick=s.survey.choose(s.options,s.now,true);
+        if (pick.probe<0) continue;
+        ++turns[size_t(pick.probe)];
+        s.survey.submitted(s.options[pick.probe].token,s.now);
+    }
+    CHECK_MSG(turns[0]>=20 && turns[1]>=20 && turns[2]>=40,"%d %d %d",turns[0],turns[1],turns[2]);
+}
+
+TEST(depth_recipe_is_dropped_when_the_picture_disagrees) {
+    // No agreement in ten seconds.
+    RecipeSurvey late;
+    late.tell(RecipeSurvey::recipe());
+    late.opens(2,Mute,120);
+    CHECK(late.now<10000 && late.survey.expecting());
+    late.opens(2,Mute,10);
+    CHECK(!late.survey.expecting());
+    for (int i=0;i<4;++i) CHECK(!late.measure(late.weak(),Yes,80,2));
+    CHECK(late.measure(late.weak(),Yes,80,2));
+    // One contradiction.
+    RecipeSurvey wrong;
+    wrong.tell(RecipeSurvey::recipe());
+    wrong.measure(wrong.weak(),No,80,2);
+    CHECK(!wrong.survey.expecting());
+    // Upside down, when it was upright.
+    RecipeSurvey turned;
+    turned.tell(RecipeSurvey::recipe());
+    turned.measure(turned.good(true),Mute,80,2);
+    CHECK(!turned.survey.expecting());
+    // Another source's troubles are not the recipe's.
+    RecipeSurvey fine;
+    fine.tell(RecipeSurvey::recipe());
+    fine.measure(fine.good(true),No,80,0);
+    CHECK(fine.survey.expecting());
+}
+
+TEST(depth_recipe_must_match_the_source) {
+    const auto base=RecipeSurvey::recipe();
+    for (int k=0;k<6;++k) {
+        auto r=base;
+        if (k==0) r.site=uint32_t(DepthSite::Present);
+        if (k==1) r.format=55;
+        if (k==2) r.reversed=0;
+        if (k==3) r.width_ratio=500;
+        if (k==4) r.samples=4;
+        if (k==5) r={};
+        RecipeSurvey s;
+        s.tell(r);
+        for (int i=0;i<4;++i) s.measure(s.weak(),Yes,80,2);
+        CHECK_MSG(!s.survey.track(s.token(2))->shown(s.now),"%d",k);
+    }
+}
+
+TEST(depth_recipe_is_learned_after_five_steady_seconds) {
+    RecipeSurvey s;
+    CHECK(!s.survey.learned(s.now).valid());
+    for (int i=0;i<5;++i) s.measure(s.weak(),Yes,80,2);
+    CHECK(s.shown() && !s.survey.learned(s.now).valid());
+    for (int i=0;i<70;++i) s.measure(s.weak(),Yes,80,2);
+    CHECK(s.survey.learned(s.now)==RecipeSurvey::recipe());
+    // A lasting loss is not a steady source.
+    s.survey.reset();
+    CHECK(!s.survey.learned(s.now).valid());
+}
+
+TEST(recipe_channel_passes_both_ways_for_one_engine) {
+    const LONG64 id=LONG64(GetTickCount64())<<16|GetCurrentProcessId();
+    const auto a=RecipeSurvey::recipe();
+    auto b=a;
+    b.format=55;
+    RecipeChannel engine;
+    CHECK(!engine.attach(id));              // a sensor that does not know of it
+    engine.offer(a,7);
+    CHECK(!engine.reported(7).valid());
+    RecipeChannel sensor;
+    CHECK(sensor.create(id) && engine.attach(id) && engine.attach(id));
+    CHECK(!sensor.offered(7).valid());
+    engine.offer(a,7);
+    CHECK(sensor.offered(7)==a && !sensor.offered(8).valid() && !sensor.offered(0).valid());
+    sensor.report(b,7);
+    CHECK(engine.reported(7)==b && !engine.reported(6).valid());
+    engine.offer(b,8);
+    CHECK(sensor.offered(8)==b && !sensor.offered(7).valid());
+    auto odd=a;
+    odd.samples=99;
+    engine.offer(odd,9);
+    CHECK(!sensor.offered(9).valid());
+    sensor.close();
+    engine.offer(a,10);                     // the mapping outlives the sensor
+    engine.close();
+    CHECK(!engine.attach(id));
 }

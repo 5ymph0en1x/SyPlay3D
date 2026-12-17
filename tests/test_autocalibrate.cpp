@@ -6,6 +6,7 @@
 
 #include "apps/live_calibration.h"
 #include "apps/calibration_display.h"
+#include "apps/relief_share.h"
 #include "relief/relief.h"
 #include "check.h"
 #include "core/capture.h"
@@ -60,6 +61,18 @@ fs::path scratch() {
     return fs::temp_directory_path() / ("syplay_bench_" + std::to_string(GetCurrentProcessId()) + ".ini");
 }
 }  // namespace
+
+TEST(autocalibrate_continuity_detached_foreground) {
+    AutoCalibrate bench;
+    for (int i=0;i<12;++i) {
+        auto f=sample(i);
+        for (int y=180-(i%2 ? 18 : 28);y<180;++y)
+            for (int x=192;x<320;++x) f.depth[320*y+x]=.125f;
+        bench.observe(f);
+    }
+    const auto r=bench.result();
+    CHECK(r.scenes==12 && r.learned.convergence && *r.learned.convergence<.005f);
+}
 
 TEST(autocalibrate_excludes_opaque_flat_duplicate_and_bad_frames) {
     AutoCalibrate bench;
@@ -258,6 +271,72 @@ TEST(autocalibrate_progress_stops_at_limit_without_counting_duplicates) {
     CHECK(!CalibrationProgress::complete(hud));
     hud.sight_frames = 16;
     CHECK(CalibrationProgress::complete(hud));
+}
+
+TEST(relief_share_counts_from_the_first_scene) {
+    ReliefShare s;
+    for (int i=0;i<5000;++i) s.add(false);          // menus and loading
+    CHECK(!s.intermittent());
+    for (int i=0;i<599;++i) s.add(i%4==0);
+    CHECK(!s.intermittent());
+    s.add(false);
+    CHECK(s.intermittent());
+    for (int i=0;i<400;++i) s.add(true);
+    CHECK(!s.intermittent());
+    s.reset();
+    for (int i=0;i<5000;++i) s.add(false);
+    CHECK(!s.intermittent());
+}
+
+TEST(relief_share_needs_600_pictures) {
+    for (const bool half:{true,false}) {
+        ReliefShare s;
+        for (int i=0;i<600;++i) { CHECK(!s.intermittent()); s.add(half ? i%2==0 : i<299); }
+        CHECK(s.intermittent()==!half);             // exactly half is enough
+    }
+}
+
+TEST(autocalibrate_captions_say_what_is_happening) {
+    const CalibrationProgress none{CalibrationPhase::NoDepth,3,0,4},saved{CalibrationPhase::Loaded};
+    CHECK(calibration_caption(none,true)==L"Sans profondeur");
+    CHECK(calibration_caption(none,false)==L"No depth");
+    CHECK(calibration_caption(none,true,DepthHint::Searching)==L"Recherche de la profondeur");
+    CHECK(calibration_caption(none,false,DepthHint::Searching)==L"Searching for depth");
+    for (const auto phase:{CalibrationPhase::Loaded,CalibrationPhase::Applied}) {
+        CHECK(calibration_caption({phase},true,DepthHint::Intermittent)==L"Profil enregistré, relief intermittent");
+        CHECK(calibration_caption({phase},false,DepthHint::Intermittent)==L"Profile saved, intermittent relief");
+    }
+    CHECK(calibration_caption(saved,true,DepthHint::Searching)==L"Profil chargé");
+    CHECK(calibration_caption(none,true,DepthHint::Intermittent)==L"Sans profondeur");
+    CHECK(calibration_caption({CalibrationPhase::Scenes,9,0,9},true,DepthHint::Intermittent)==L"9 / 16 scènes");
+    CHECK(depth_hint("CHECKING",false)==DepthHint::Searching && depth_hint("MISALIGNED",true)==DepthHint::Searching);
+    CHECK(depth_hint("NO_SCENE",false)==DepthHint::None && depth_hint("",true)==DepthHint::Intermittent);
+    CHECK(depth_hint("INTERMITTENT",true)==DepthHint::Intermittent);
+}
+
+TEST(autocalibrate_long_caption_fits_its_card) {
+    const auto& g=test::gpu();
+    ComPtr<ID3D11ShaderResourceView> l,r;
+    const auto left=make_eye(g.device.Get(),1920,1080,l),right=make_eye(g.device.Get(),1920,1080,r);
+    for (const bool fr:{true,false}) {
+        const float bg[4]={};
+        g.ctx->ClearUnorderedAccessViewFloat(left.uav.Get(),bg);
+        CalibrationDisplay display;
+        display.set({CalibrationPhase::Loaded},fr,DepthHint::Intermittent);
+        display.draw(g,left,right,0);
+        const auto px=read_back(g.device.Get(),g.ctx.Get(),left.tex.Get());
+        if (const char* out=std::getenv("SJ3D_TEST_OUT"))
+            save_png(fs::path(out)/(fr?"intermittent_fr.png":"intermittent_en.png"),1920,1080,px.data());
+        // The card is 384 wide, centred. Its margins keep the background.
+        const int x0=(1920-384)/2,y0=1080/35;
+        int ink=0,spill=0;
+        for (int y=0;y<64;++y) for (int x=0;x<384;++x) {
+            const bool lit=px[((y0+y)*1920+x0+x)*4+1]>100;
+            ink+=lit;
+            spill+=lit && (x<14 || x>=384-14);
+        }
+        CHECK_MSG(ink>400 && !spill,"%d lit, %d in the margins",ink,spill);
+    }
 }
 
 TEST(autocalibrate_display_is_identical_in_both_eyes_and_expires) {

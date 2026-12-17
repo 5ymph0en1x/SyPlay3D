@@ -1,22 +1,56 @@
-SyPlay3D  |  Steam  |  0.2.0
+SyPlay3D  |  Windows x64  |  0.3.0
 
 Unofficial fan project. CD PROJEKT RED has not endorsed or approved it.
-For Windows 10 or 11 x64, .NET Framework 4.8 and Steam.
+For Windows 10 or 11 x64 with .NET Framework 4.8. Steam is optional.
 Profiles are included for Prey and Cyberpunk 2077.
+
+IN THREE STEPS
+
+1. Open SyPlay3D.exe, pick your display and press Test 3D.
+2. Close your game and choose Prepare game for 3D. Once per game.
+3. Turn off frame generation in the game and press Play in 3D.
+   Walk around. SyPlay3D learns the rest while you play.
+
+The sections below explain each step and what to do if one fails.
+
+NEW IN 0.3.0
+
+Relief lasts through doorways, dark places and quick turns.
+Grids, bars, wires and contours are steadied.
+The interface is recognised because it keeps its colour while the scene
+behind it comes nearer or goes away. Bars, icons, key hints and counters
+are kept in one piece. A very transparent interface can escape.
+With AutoCalibrate checked, a map of the interface and the place
+where the depth was found are kept for each game and picture size. The
+next session starts from them, and every picture still has to confirm
+them. Retrain forgets them. Without AutoCalibrate they are neither read
+nor written. They contain no image.
+Games prepared with an earlier version need Manage > Update capture add-on.
 
 TRY STEREO BEFORE INSTALLING THE ADD-ON
 
 1. Extract the whole SyPlay3D folder to a permanent location and open
-   SyPlay3D.exe. This build is unsigned.
+   SyPlay3D.exe. Check the release notes for signing status.
 2. For a projector, extend your desktop and keep your usual monitor as
    the primary display. Check which display is selected. Driver modes
-   alone cannot guarantee hardware compatibility. No modes are created.
+   alone cannot guarantee hardware compatibility.
    Check your HDMI connection before selecting 60 Hz. SyPlay3D keeps
    1080p frame packing at 24 Hz.
 3. Select Test 3D for a 10-second synthetic scene without the game.
    For side by side or top and bottom, set the same format on your TV.
    The desktop window requires red and cyan glasses. Stop and reduce
    stereo depth if the image feels uncomfortable.
+
+RECONNECTING A PROJECTOR
+
+SyPlay3D remembers a display fingerprint with each game. A unique match
+can follow a projector to a different port without changing the format.
+Automatic restoration of missing NVIDIA frame-packing modes requires a
+local FramePacking.json approval next to Library.json. It checks at startup,
+on Refresh and on reconnect while idle. The projector may blink briefly.
+Only previously approved 1080p24 and 720p50 timings are eligible. Remove
+the approval file and restart to disable restoration. Existing driver
+modes are retained. The project documentation covers registration.
 
 GLASSES-FREE DISPLAY · LEIASR INCLUDED
 
@@ -36,11 +70,13 @@ Please report the output, monitor model and display software version.
 
 ONE-TIME GAME SETUP
 
-4. Close the game. In Steam Library, search by title or AppID.
-   If a game is missing, choose Add Steam library and select the folder
-   containing steamapps or the game folder under steamapps\common.
-   Only installed Steam games are listed. Use Manage to select the game
-   executable or forget a folder you added.
+4. Close the game. Search the library by title, EXE or Steam AppID.
+   Steam installations appear automatically. For other games, choose
+   Add folder and select a game or the folder containing several games.
+   You can also add a missing Steam library here.
+   Non-Steam games start via their EXE. Check Manage → Game executable
+   if there is more than one choice. A store client may still be required.
+   Manage → Forget removes a folder from the list and keeps its files.
    Official means the author of SyPlay3D verified the profile. Local means
    AutoCalibrate learned a profile on this PC. If both exist, the badge
    stays Official. Hover over the game to see if local settings are enabled.
@@ -57,7 +93,8 @@ ONE-TIME GAME SETUP
    on intermediate textures and 2×, 4× and 8× MSAA depth capture. SyPlay3D
    keeps ReShade and your settings.
    If the game stays in NO DEPTH, check Manage for an optional capture
-   update. It supports depth capture across two DirectX 12 queues.
+   update. The new sensor tests competing DirectX 12 depth buffers
+   separately, including when another graphics queue rendered the scene.
    Stereo starts after three matching measurements in a game scene.
    The update keeps the current ReShade mode and game settings.
 6. If a conflict occurs, the launcher identifies the file and leaves it
@@ -66,6 +103,10 @@ ONE-TIME GAME SETUP
 7. Disable frame generation in the game. Select Play in 3D. If REDlauncher
    appears for Cyberpunk, press Play.
    Menus may remain flat.
+   A frame generation notice can come from saved game settings or from
+   repeated presentations seen during play. The latter is an estimate.
+   Leave resolution upscaling on if you like. SyPlay3D never edits the
+   game's graphics settings. Its own interpolation is a separate option.
 
 CHOOSE A RESHADE MODE FOR ONE GAME
 
@@ -93,7 +134,7 @@ the recent log. An interruption alone cannot identify the cause.
 
 If SyPlay3D exclusively manages ReShade, its configuration and the capture
 add-on, close the game and open Manage → Startup diagnostics. Each option
-asks for confirmation and renames a single file. Start the game from Steam.
+asks for confirmation and renames a single file. Start the game normally.
 
 • Pause ReShade and SyPlay3D disables both for this game.
 • Pause capture only keeps ReShade active. If the game still closes,
@@ -168,6 +209,27 @@ preferences are saved separately. Quitting the game stops the renderer.
 Stop 3D leaves the game running. After a crash, reconnect the same display
 and restart the renderer to allow recovery of its previous mode.
 
+LIVE DEPTH TRACKING
+
+On Direct3D 12, SyPlay3D checks every depth copy against its picture.
+One movement of the camera has to explain where each surface went. What
+appears must have been hidden before. Agreement adds up over time and
+fades slowly, so a dark moment can be crossed. A contradiction ends it.
+Both eyes always use the colour and depth of the same picture.
+A new depth source, a very dark start or missing copies can still leave
+the picture flat for a moment.
+
+OFFLINE DEPTH REPLAY
+
+From a terminal in this folder, run the following with your own log path.
+
+tools\sj3d_decisions.exe --details "path to your captures\engine.log"
+
+The tool reads recorded geometry probes and compares three voting windows.
+It never starts the game or changes the display. Counts indicate earlier
+decisions in probes. Verify actual stereo quality in the game. Logs from
+before geometry reporting cannot supply the evidence required for replay.
+
 LIMITATIONS AND FEEDBACK
 
 The two views are reconstructed from a single frame and its depth buffer.
@@ -187,3 +249,38 @@ edited settings, other add-ons, logs and pre-existing or shared copies
 of ReShade. A missing receipt or modified binaries can prevent removal.
 Remove your shortcut and, if desired, local
 data once normal display settings are restored. Keep any captures.
+
+WHEN DEPTH STOPS
+
+Move past the menu and look around a detailed scene. With the new capture
+add-on, sustained flat output can show a short reason in the launcher.
+Checking depth alignment means SyPlay3D is still comparing surfaces. If
+the image and depth disagree or capture is unsafe, save a local diagnostic
+with Ctrl+Alt+C. Training cannot restore inaccessible depth. Compute-only
+depth without a usable depth-stencil view and array-only D3D12 depth are
+outside the current capture path.
+
+Ctrl+Alt+C on a flat picture saves it as a PNG with two seconds of capture
+measurements. It can contain private screen content. Keep it local.
+
+Direct3D 12 measurements go to engine.log by themselves. Search for
+"Depth geometry" to compare the chosen buffer and its rivals, and for
+"Depth lifecycle" to see what happened around a return to flat output.
+"Learned game" tells what was remembered when the game started.
+The project documentation explains every field.
+
+EXPERIMENTS
+
+These options are off by default. Keep frame generation off. Set the
+variable to the game's executable name, including .exe, before starting
+SyPlay3D.exe. The benefit depends on the scene.
+
+SYPLAY_BUBBLE_SESSION    Stereo strength that follows each surface.
+SYPLAY_REGIONAL_SESSION  The same, and a doubtful area can go flat alone.
+SYPLAY_SCANNER_SESSION   Gentler strength before a likely interruption.
+                         Needs SYPLAY_REGIONAL_SESSION.
+SYPLAY_GRID_SESSION      Records small colour and depth grids in
+                         captures\DepthGrids. Private screen content.
+
+AutoBudget can simplify edge filtering when the GPU is consistently busy.
+It leaves the stereo strength, convergence and display mode unchanged.

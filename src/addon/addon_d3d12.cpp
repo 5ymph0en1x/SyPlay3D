@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cassert>
 #include <cstdio>
 #include <mutex>
 #include <string>
@@ -21,8 +22,12 @@
 
 #include "addon/address_table.h"
 #include "addon/common.h"
+#include "addon/continuity_observer.h"
 #include "addon/depth_order.h"
 #include "addon/depth_survey.h"
+#include "bridge/recipe_channel.h"
+#include "addon/depth_follow.h"
+#include "bridge/depth_lifecycle_log.h"
 #include "addon/frame_watch.h"
 #include "addon/layer_watch.h"
 #include "addon/pass_log.h"
@@ -97,12 +102,12 @@ struct Cut {
     bool include_prior=false;
     ID3D12CommandQueue* queue=nullptr;
     uint64_t stamp=0;
-    bool needs_stamp=false;
+    bool needs_stamp=false,early=false;
 };
 
 struct Backup {
     uint64_t armed_until=0;
-    uint64_t before_clear_until=0;
+    uint64_t before_clear_until=0,early_until=0;
     ComPtr<ID3D12Resource> texture;
     uint64_t bytes=0;
     bool across_lists=false;
@@ -177,13 +182,18 @@ struct __declspec(uuid("b7c1a5f2-3f0e-4c3d-9a61-5d2d4b7e8f10")) ListState {
     Record record;
     uint8_t pipeline = kWrites | kTests;
     enum class Kind { Unknown, Draws, Computes } kind = Kind::Unknown;
-    uint32_t loose_draws = 0;           // without a depth buffer of its own
+    BundleWork loose;
+    bool bound_pipeline=false;
     uint32_t target_count = 0;
     uint64_t targets[4] = {};           // only known while a picture is being told
     uint64_t depth = 0;
     uint64_t shown = 0;
     bool writable_view = false;
     uint64_t recent_write = 0;
+    // A possible same-list clear/write/read sequence. ReShade does not
+    // identify planes. Consume it only after the entire barrier call.
+    uint64_t early_read=0;
+    unsigned read_planes=0;
     bool submitted=false;
     // The only target, if it may hold an interface.
     uint64_t layer = 0;
@@ -204,12 +214,15 @@ struct __declspec(uuid("b7c1a5f2-3f0e-4c3d-9a61-5d2d4b7e8f10")) ListState {
         record.cuts.clear();
         record.greater.clear();
         record.log.clear();
-        record.draws = record.aliases = loose_draws = target_count = 0;
+        record.draws = record.aliases = target_count = 0;
+        loose={};
+        bound_pipeline=false;
         pipeline = kWrites | kTests;
         kind = Kind::Unknown;
         depth = layer = 0;
         writable_view=false;
-        recent_write=0;
+        recent_write=early_read=0;
+        read_planes=0;
         elsewhere = false;
         std::fill(std::begin(spoiled), std::end(spoiled), 0);
         dropped_at_end = false;
@@ -249,10 +262,18 @@ public:
         return it!=writable_views_.end() && it->second==depth;
     }
 
-    void depth_made(uint64_t id, uint32_t usage) {
+    void depth_made(uint64_t id, uint32_t usage,const api::resource_desc& desc) {
         depths.put(id, 1);
         const std::lock_guard lock(mutex_);
-        of(planes_, id).start(usage);
+        auto& plane=of(planes_,id);
+        plane.start(usage);
+        plane.id=++lifetimes_;
+        plane.born=GetTickCount64();
+        plane.width=desc.texture.width;
+        plane.height=desc.texture.height;
+        plane.format=uint32_t(desc.texture.format);
+        plane.samples=desc.texture.samples;
+        plane.watched=false;
     }
     void depth_gone(uint64_t id) {
         depths.remove(id);
@@ -261,8 +282,24 @@ public:
             std::erase_if(writable_views_,[id](const auto& entry){return entry.second==id;});
         }
         const std::lock_guard lock(mutex_);
+        // Releasing the last reference can re-enter here during teardown.
+        // Never consult the bridge or the native resource in this callback.
+        if (life_generation_) {
+            for (const auto& [key,plane]:planes_) if (key==id && plane.watched) {
+                DepthFrame event;
+                event.generation=life_generation_;
+                event.tick=GetTickCount64();
+                event.picture=pictures_;
+                event.delivery=DepthDelivery::Destroy;
+                plane.identify(event.surfaces[event.count++]);
+                life_.push(event);
+                break;
+            }
+        }
+        if (focus_==id) focus_=0;
         std::erase_if(planes_, [id](const auto& s) { return s.first == id; });
         std::erase_if(touched_, [id](const auto& s) { return s.first == id; });
+        route_trace_.destroy(id);
         survey_.forget(id);
         order_.erase(id);
         routes_.erase(id);
@@ -278,22 +315,23 @@ public:
 
     void queue_gone(ID3D12CommandQueue* queue) {
         const std::lock_guard lock(mutex_);
-        if (queue==last_render_ || queue==last_present_) {
-            survey_.forget_queues();
-            survey_.end_recovery();
-            last_render_=last_present_=nullptr;
-        }
+        for (auto& lane:lanes_) if (lane.first==uintptr_t(queue)) lane={};
+        route_trace_.queues("queue-destroyed");
+        // An idle challenger may also hold votes for the departing queue.
+        survey_.forget_queues();
+        survey_.end_recovery();
+        last_render_=last_present_=nullptr;
         std::erase_if(queues_,[&](const auto& q){return q.Get()==queue;});
         std::erase_if(outputs_,[&](const auto& item){return item.second.queue==uintptr_t(queue);});
         std::erase_if(routes_,[&](const auto& item){return item.second.last.queue==uintptr_t(queue);});
     }
 
-    // ReShade announces barriers after they run, without identifying the
-    // plane. Never attempt to insert a guessed transition at such an event.
+    // A barrier alone does not identify a plane. finish_read requires
+    // complete evidence before using a shader-readable checkpoint.
     // An explicit clear, in contrast, guarantees DEPTH_WRITE for plane 0.
     // A game copy from that plane already guarantees COPY_SOURCE.
     void preserve(api::command_list* list,ListState& s,uint64_t id,DepthSite site,
-                  D3D12_RESOURCE_STATES state=D3D12_RESOURCE_STATE_DEPTH_WRITE) {
+                  D3D12_RESOURCE_STATES state=D3D12_RESOURCE_STATE_DEPTH_WRITE,bool early=false) {
         if (!seeking() || !id || s.in_pass || s.record.aliases) return;
         const auto* work=s.record.watch.content(id);
         if (!work) return;
@@ -304,6 +342,7 @@ public:
         auto entry=std::find_if(backups_.begin(),backups_.end(),[&](const auto& v){return v.first==id;});
         if (entry==backups_.end() || entry->second.armed_until<pictures_) return;
         auto& store=entry->second;
+        if (early && (!store.stamp_copies || !store.early_until || store.early_until<pictures_)) return;
         if (site==DepthSite::BeforeClear && store.before_clear_until<pictures_) return;
         if (site==DepthSite::AcrossLists && !store.across_lists) return;
         // An indirect-only list is not proof of a scene. Limit this extra
@@ -341,7 +380,8 @@ public:
         if (site==DepthSite::AcrossLists) s.record.worked_on(id,kSplitCopy);
         else if (site==DepthSite::AfterWrite) s.record.worked_on(id,kLocalCopy);
         cut={{id,true,work->work,work->shape,work->cleared_to,{}},site,!work->cleared};
-        cut.needs_stamp=gpu_only;
+        cut.needs_stamp=gpu_only || early;
+        cut.early=early;
         std::copy(std::begin(work->ranges),std::end(work->ranges),cut.scene.ranges);
         D3D12_RESOURCE_BARRIER b{};
         b.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -359,12 +399,30 @@ public:
         if (diary_on) s.record.log.note(site_name(site),source);
     }
 
+    // Capture a competing surface at the first safe command following
+    // its transition, before later passes can alias or clear its memory.
+    void finish_read(api::command_list* list,ListState& s) {
+        const auto id=std::exchange(s.early_read,uint64_t{0});
+        if (!id || s.in_pass || s.record.aliases || !seeking()) return;
+        const auto* work=s.record.watch.content(id);
+        if (!work || !work->cleared || work->work.score()<kSceneScore) return;
+        const auto format=family_of(native(id)->GetDesc().Format).typeless;
+        const bool stencil=format==DXGI_FORMAT_R32G8X24_TYPELESS || format==DXGI_FORMAT_R24G8_TYPELESS;
+        // A single anonymous barrier on a two-plane texture is ambiguous.
+        // Require independent, identical exits from DEPTH_WRITE for both.
+        if (s.read_planes!=(stencil ? 2u : 1u)) return;
+        preserve(list,s,id,DepthSite::AfterWrite,
+                 D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,true);
+    }
+
     // The clear and the last geometry often live on different command lists.
     // A graphics command with an explicitly writing PSO AND a writable DSV
     // uses DEPTH_WRITE. The callback precedes the command, so defer the
     // copy to the next dispatch, rebind or list close. With no local barrier
     // the copy is provisional until the writer's predecessors are submitted.
     void after_write(api::command_list* list,ListState& s) {
+        if (s.early_read) finish_read(list,s);
         if (!s.recent_write || s.in_pass) return;
         const auto id=std::exchange(s.recent_write,uint64_t{0});
         const auto* work=s.record.watch.content(id);
@@ -435,7 +493,10 @@ public:
             }
             if (m.to==kInvalidate || m.to==kDiscard) {
                 order_.erase(m.id);
-                routes_[m.id].invalidate(m.to==kDiscard?"discarded depth":"partial clear");
+                auto& invalid=routes_[m.id];
+                if (m.to==kDiscard) ++invalid.discards;
+                else ++invalid.partials;
+                invalid.invalidate(m.to==kDiscard?"discarded depth":"partial clear");
                 continue;
             }
             auto& history=order_[m.id];
@@ -456,6 +517,7 @@ public:
                 state.drawn();
                 history.draw(lane,serial);
             } else {
+                ++route.clears;
                 route.start(submission);
                 state.is_now(m.to);
                 history.clear(lane,serial);
@@ -482,19 +544,31 @@ public:
         if (diary_on) frame_.log.append(list.record.log, true);
     }
 
-    void present(ID3D12CommandQueue* queue, uint64_t chain, ID3D12Resource* back,
-                 ColorSpace space) {
+    void present(ID3D12CommandQueue* queue, uint64_t chain, int rank, ID3D12Resource* back,
+                 ColorSpace space,uint32_t raw_space) {
         LARGE_INTEGER stamp;
         QueryPerformanceCounter(&stamp);
         const D3D12_RESOURCE_DESC desc = back->GetDesc();
         // Held until our copy is submitted: what the game submits meanwhile waits, and
         // comes after it, with the depth's next state.
         const std::lock_guard lock(mutex_);
-        if (!is_main(chain, desc.Width * desc.Height)) return;
+        const auto previous=chains_.current();
+        if (!chains_.accept(chain,desc.Width*desc.Height,rank,now_ms())) return;
+        if (previous && previous!=chain) {
+            boundary(DepthDelivery::Reset);
+            route_trace_.reset("swapchain-changed");
+            // Discard the mixed handover frame even at identical resolutions.
+            active_=false;
+            ++signal_epoch_;
+            reset_observers();
+            survey_.reset();
+            end_picture();
+            return;
+        }
         // Even a display-only frame may contain a clear or a transition.
         // Never carry those events into the next picture's history.
         if (!frame_.draws) {
-            if (!routes_.empty()) survey_.forget_queues();
+            if (!routes_.empty()) boundary(DepthDelivery::NoDraw);
             end_picture();
             ++repeated_;
             return;
@@ -506,16 +580,26 @@ public:
         else if (choice.depth && of(frame_.greater, choice.depth))
             reversed_ = of(frame_.greater, choice.depth) > 0;
         const bool wanted = opened_ && bridge_.wanted();
+        life_generation_=wanted && life_ready_ ? bridge_.engine_generation() : 0;
+        route_trace_.frame(wanted?bridge_.engine_generation():0,pictures_);
         if (width_!=desc.Width || height_!=desc.Height || active_!=wanted) {
+            route_trace_.reset(active_!=wanted?"capture-state-changed":"size-changed");
+            boundary(DepthDelivery::Reset);
+            ++signal_epoch_;
+            reset_observers();
             survey_.reset();
             skip_reported_=0;
-            for (auto& b:backups_) b.second.armed_until=b.second.before_clear_until=0;
+            for (auto& b:backups_) b.second.armed_until=b.second.before_clear_until=b.second.early_until=0;
             frame_.cuts.clear();
         }
         active_=wanted;
-        if (telling_==1) selection_.clear();
+        if (telling_==1) {
+            selection_.clear();
+            status_=DepthStatus::Interrupted;
+            published_=false;
+        }
         if (wanted && width_==desc.Width && height_==desc.Height)
-            publish(queue, choice, back, stamp.QuadPart, space);
+            publish(queue, choice, back, stamp.QuadPart, space,raw_space,desc);
 
         // Lists recorded before the question say nothing: the second picture is told.
         if (telling_ == 1) {
@@ -546,15 +630,28 @@ public:
     }
 
     // The game is about to give its swap chain another size, or to drop it.
-    void let_go() {
+    void let_go(uint64_t chain) {
         const std::lock_guard lock(mutex_);
+        const bool current=chain==chains_.current();
+        chains_.remove(chain);
+        if (!current) return;
+        route_trace_.reset("swapchain-released");
+        boundary(DepthDelivery::Reset);
         active_=false;
+        ++signal_epoch_;
+        reset_observers();
         survey_.reset();
         end_picture();
         bridge_.finish();
     }
 
 private:
+    void reset_observers() {
+        passive_.reset();
+        corner_.reset();
+        follow_.reset();
+        last_gate_token_=0;
+    }
     void reset_order() {
         submitted_=0;
         order_.clear();
@@ -564,24 +661,31 @@ private:
         frame_.cuts.clear();
     }
 
-    // A game may have other windows: the largest one that is alive is the game.
-    bool is_main(uint64_t chain, uint64_t area) {
-        const double now = now_ms();
-        if (chain != main_ && area <= main_area_ && now - main_seen_ < 1000.0) return false;
-        main_ = chain;
-        main_area_ = area;
-        main_seen_ = now;
-        return true;
-    }
-
     void open() {
         const double now = now_ms();
         if (now < retry_at_) return;
         retry_at_ = now + 5000.0;
         std::string err;
         opened_ = bridge_.open(device_, bridge_name(), err);
-        if (opened_)
+        if (opened_) {
+            life_ready_=life_.create(bridge_.producer_id());
+            if(route_trace_.create(bridge_.producer_id())) bridge_.observe_receipts(route_trace_);
+            else say(reshade::log::level::warning,"SyPlay3D: route diagnostics unavailable");
+            passive_ready_=passive_log_.create(bridge_.producer_id());
+            corner_ready_=corner_log_.create(bridge_.producer_id());
+            if(!probes_.create(bridge_.producer_id()) || !scouts_.create(bridge_.producer_id()))
+                say(reshade::log::level::warning,"SyPlay3D: grid diagnostics unavailable");
+            if (!corner_ready_)
+                say(reshade::log::level::warning,"SyPlay3D: bottom-left diagnostics unavailable");
+            if (!bridge_.start_signals(true))
+                say(reshade::log::level::warning,"SyPlay3D: depth signal diagnostics unavailable");
+            if (!life_ready_)
+                say(reshade::log::level::warning,"SyPlay3D: depth lifecycle log unavailable");
+            recipes_.create(bridge_.producer_id());     // without it, nothing is remembered
+            if (!scores_.create(bridge_.producer_id()))
+                say(reshade::log::level::warning,"SyPlay3D: depth score log unavailable");
             say(reshade::log::level::info, "SyPlay3D: ready for the engine (Direct3D 12)");
+        }
         else
             say(reshade::log::level::error, "SyPlay3D: " + err);
     }
@@ -593,8 +697,20 @@ private:
         // first: it is given the time, less than a third of a millisecond. (What comes
         // after waits for our lock.)
         const Touch& t = of(touched_, id);
-        if (t.thread != GetCurrentThreadId())
-            while (now_ms() - t.at < 0.3) YieldProcessor();
+        if (t.thread != GetCurrentThreadId()) {
+            const double start=now_ms(), safe=t.at+0.3;
+            if (start<safe) {
+                ++spin_count_;
+                double now=start;
+                do {
+                    YieldProcessor();
+                    now=now_ms();
+                } while (now<safe);
+                const double elapsed=now-start;
+                spin_ms_+=elapsed;
+                worst_spin_ms_=std::max(worst_spin_ms_,elapsed);
+            }
+        }
         return of(planes_, id).certain(usage);
     }
 
@@ -643,11 +759,12 @@ private:
         return text;
     }
 
-    void arm(uint64_t id,bool clear=false,bool stamp=false) {
+    void arm(uint64_t id,bool clear=false,bool stamp=false,bool early=false) {
         uint8_t bits;
         if (!id || !depths.get(id,bits) || !eligible(native(id)->GetDesc())) return;
         auto& store=of(backups_,id);
         store.stamp_copies|=stamp;
+        if (early && stamp) store.early_until=pictures_+8;
         store.armed_until=pictures_+120;
         if (clear) store.before_clear_until=store.armed_until;
         // Avoid copying every geometry list when a later local checkpoint
@@ -681,21 +798,232 @@ private:
         return store->second.texture.Get();
     }
 
+    // Called with mutex_ held. Only compare queue identities, never add a
+    // reference, query a device, synthesize a route or wait for a receipt.
+    uint32_t lane_number(uintptr_t key) {
+        if (!key) return 0;
+        for (const auto& lane:lanes_) if (lane.first==key) return lane.second;
+        for (auto& lane:lanes_) if (!lane.first) {
+            lane={key,++next_lane_};
+            return lane.second;
+        }
+        return 0;
+    }
+
+    // Which routes may inherit the evidence of the last pictures. Every depth
+    // buffer of this one has its say, even those that were refused.
+    static void name_heirs(const std::vector<FrameWatch::Choice>& all,
+                           std::vector<DepthSurvey::Candidate>& options) {
+        std::vector<DepthRival> picture;
+        for (const auto& c:all) {
+            const auto desc=native(c.depth)->GetDesc();
+            picture.push_back({c.shape.width,c.shape.height,uint32_t(desc.Format),desc.SampleDesc.Count,
+                c.work.draws,c.work.vertices,std::any_of(options.begin(),options.end(),
+                    [&](const auto& o){return o.scene.depth==c.depth;})});
+        }
+        for (auto& o:options) for (size_t i=0;i<all.size();++i) if (all[i].depth==o.scene.depth) {
+            o.format=picture[i].format;
+            o.samples=picture[i].samples;
+            o.heir=across_queues(o.site) && depth_heir(picture,i);
+        }
+    }
+
+    // What the engine remembers of an earlier play goes to the survey, what
+    // has proved itself here goes back. Neither decides anything alone.
+    void remember(uint32_t width,uint32_t height,double now) {
+        const auto generation=bridge_.engine_generation();
+        survey_.output(width,height);
+        if (const auto r=recipes_.offered(generation); r.valid() && (generation!=told_by_ || !(r==told_))) {
+            told_=r;
+            told_by_=generation;
+            survey_.expect(r);
+        }
+        if (const auto r=survey_.learned(now); r.valid() && (generation!=heard_by_ || !(r==learned_))) {
+            learned_=r;
+            heard_by_=generation;
+            recipes_.report(r,generation);
+        }
+    }
+
+    // One line when a lineage earns its relief, one when it loses it.
+    void tell_lineages(const std::vector<DepthSurvey::Candidate>& options,double now) {
+        if (!route_trace_.enabled()) return;
+        for (const auto& o:options) {
+            const auto* t=survey_.track(o.token);
+            if (!t) continue;
+            const auto it=std::find(open_lineages_.begin(),open_lineages_.end(),t->lineage);
+            const bool known=it!=open_lineages_.end(),open=t->shown(now);
+            if (known==open) continue;
+            if (open) open_lineages_.push_back(t->lineage);
+            else open_lineages_.erase(it);
+            char detail[56];
+            std::snprintf(detail,sizeof detail,"tex %u, %s, %d/%d, %.3f/%.3f %s",t->textures,
+                t->validated?"votes":open?"witness":"none",t->witness.agreements(now),t->witness.against(),
+                t->reading.centre,t->reading.rival,t->reading.winner);
+            route_trace_.tracking(o.token,open?"lineage-open":"lineage-closed",detail);
+        }
+        std::erase_if(open_lineages_,[&](uint64_t id) {
+            if (survey_.lineage(id)) return false;
+            route_trace_.tracking(0,"lineage-closed",("lineage "+std::to_string(id)+" forgotten").c_str());
+            return true;
+        });
+    }
+
+    DepthSurface* inspect(DepthFrame& f,uint64_t id) {
+        if (!id || !life_generation_) return nullptr;
+        const auto plane=std::find_if(planes_.begin(),planes_.end(),[&](const auto& p){return p.first==id;});
+        if (plane==planes_.end() || !plane->second.id) return nullptr;
+        for (uint32_t i=0;i<f.count;++i)
+            if (f.surfaces[i].id==plane->second.id) return &f.surfaces[i];
+        if (f.count==f.surfaces.size()) return nullptr;
+        auto& b=f.surfaces[f.count++];
+        plane->second.identify(b);
+        plane->second.watched=true;
+        const auto& lost=frame_.watch.lost();
+        b.lost=lost.depth==id;
+        if (b.lost) b.lost_draws=lost.work.draws;
+        const auto* content=frame_.watch.content(id);
+        if (content && content->touched) {
+            b.draws=content->work.draws;
+            b.indirect=content->work.indirect;
+            b.vertices=content->work.vertices;
+            b.clear_value=content->cleared_to;
+        }
+        if (const auto it=routes_.find(id);it!=routes_.end()) {
+            const auto& r=it->second;
+            b.clear=r.clear.serial; b.write=r.write.serial; b.copy=r.copy;
+            b.alias=r.alias; b.last=r.last.serial; b.mixed=r.mixed;
+            b.clears=r.clears; b.partials=r.partials; b.discards=r.discards;
+            b.writer=lane_number(r.write.queue);
+            b.tail=lane_number(r.last.queue);
+            if (r.invalid) strncpy_s(b.reason,r.invalid,_TRUNCATE);
+        }
+        for (const auto& [key,cut]:frame_.cuts) if (key==id) {
+            b.cut=true;
+            b.stamp=cut.stamp;
+            b.cut_site=cut.site;
+            b.cut_draws=cut.scene.work.draws;
+            b.early=cut.early;
+            break;
+        }
+        for (const auto& [key,store]:backups_) if (key==id) {
+            b.armed=store.armed_until>=pictures_;
+            break;
+        }
+        return &b;
+    }
+
+    void boundary(DepthDelivery kind) {
+        if (!life_generation_) return;
+        DepthFrame event;
+        event.picture=pictures_;
+        event.generation=life_generation_;
+        event.tick=GetTickCount64();
+        event.delivery=kind;
+        inspect(event,focus_);
+        life_.push(event);
+    }
+
     void publish(ID3D12CommandQueue* queue, FrameWatch::Choice& choice,
-                 ID3D12Resource* back, int64_t qpc, ColorSpace space) {
+                 ID3D12Resource* back, int64_t qpc, ColorSpace space,uint32_t raw_space,
+                 const D3D12_RESOURCE_DESC& colour_desc) {
         const double before=now_ms();
+        DepthFrame trace;
+        // Finished by another thread since an earlier picture.
+        if (const auto said=bridge_.poll_witness())
+            survey_.testify(said->token,said->reading,before);
         if (const auto result=bridge_.poll_probe()) {
-            const auto* t=survey_.observe(result->token,result->geometry);
-            if (t && across_queues(t->site) && t->bad) survey_.end_recovery();
+            auto& sample=pending_score_;
+            const auto* signal=result->signals ? &*result->signals : nullptr;
+            if (signal && (signal->picture!=sample.picture || sample.token!=signal->token ||
+                signal->generation!=sample.generation || signal->generation!=bridge_.engine_generation() ||
+                GetTickCount64()-signal->tick>=95 || bridge_.mismatches()!=last_mismatches_))
+                signal=nullptr;
+            const auto prior=TrustWindow::read(survey_.track(result->token));
+            const auto* t=survey_.observe(result->token,result->geometry,before,signal);
+            // A pool may have given the lineage another texture meanwhile.
+            const bool current=t && t->token==result->token;
+            if (current) {
+                const auto& a=result->geometry;
+                const bool usable=signal && corner_epoch_==signal_epoch_ &&
+                    signal->resource==pending_grid_.resource && signal->flip==(t->orientation<0) &&
+                    a.edges>=100 && a.coverage<.5f &&
+                    (signal->flip ? !a.normal_regions.mask && a.flipped>a.upright :
+                                    !a.inverted_regions.mask && a.upright>a.flipped);
+                follow_.checked(*t,before,usable);
+            }
+            const auto grid_cursor=probes_.writer_cursor();
+            const auto grid_generation=sample.generation;
+            if (sample.token==result->token) {
+                route_trace_.observed(sample.generation,result->token,sample.picture,pending_submit_ms_,
+                                      before,prior,TrustWindow::read(t));
+                if (signal) sample.tick=signal->tick;
+                sample.upright=result->geometry.upright;
+                sample.flipped=result->geometry.flipped;
+                sample.edges=result->geometry.edges;
+                sample.coverage=result->geometry.coverage;
+                sample.normal=result->geometry.normal_regions.mask;
+                sample.inverted=result->geometry.inverted_regions.mask;
+                if (t) {
+                    sample.evidence=t->decision.evidence;
+                    sample.floor=t->decision.floor;
+                    sample.anchors=t->decision.anchors;
+                    sample.score=t->score;
+                    sample.good=t->votes.good();
+                    sample.bad=t->bad;
+                    sample.state=t->state();
+                }
+                trace.feedback=sample.picture;
+                trace.state=sample.state;
+                scores_.push(sample);
+                // Observe the completed vote and the same vetted, causal signal.
+                // No access to routing, probe scheduling or publication.
+                const auto tagged=[&] {
+                    auto tag=pending_grid_;
+                    tag.tick=sample.tick;
+                    tag.state=uint32_t(sample.state);
+                    tag.evidence=uint32_t(sample.evidence);
+                    tag.upright=sample.upright;
+                    tag.flipped=sample.flipped;
+                    tag.edges=uint32_t(sample.edges);
+                    return tag;
+                };
+                if (scouts_.requested(sample.generation)) {
+                    auto tag=tagged();
+                    if (!t) tag.state=uint32_t(GeometryState::Sampling);
+                    bridge_.scout(scouts_,tag);
+                }
+                if (passive_ready_)
+                    passive_log_.push(passive_.observe(sample,result->geometry,signal,t ? t->orientation : 0));
+                if (signal && signal->resource && (corner_ready_ || probes_.requested(signal->generation))) {
+                    const bool blocked=!t || corner_epoch_!=signal_epoch_ ||
+                        sample.state==GeometryState::Expired ||
+                        (t->orientation && (t->orientation<0)!=signal->flip) ||
+                        result->geometry.coverage>=.5f || DepthConfidence::featureless(result->geometry,*signal);
+                    // Copy only the vetted readback after all live decisions. A
+                    // fade is an important control even when corner motion is blocked.
+                    auto tag=tagged();
+                    tag.dark=DepthConfidence::featureless(result->geometry,*signal);
+                    const bool vetted=current && tag.epoch==signal_epoch_ && tag.flip==uint32_t(signal->flip) &&
+                        sample.state!=GeometryState::Expired && tag.resource==signal->resource;
+                    const auto row=bridge_.inspect_corner(corner_,*signal,blocked,vetted?&probes_:nullptr,tag);
+                    if(corner_ready_) corner_log_.push(row);
+                } else corner_.reset();
+                sample={};
+            } else reset_observers();
+            probes_.gap_if_unchanged(grid_generation,grid_cursor);
             if (t && (t->validated || t->rejected)) {
                 say(reshade::log::level::info,std::string("SyPlay3D: depth geometry ")+
                     (t->validated?"validated at ":"rejected at ")+site_name(t->site));
             }
         }
         if (bridge_.mismatches()!=last_mismatches_ || survey_.expired_gap(before)) {
+            const bool wrong=bridge_.mismatches()!=last_mismatches_;
+            reset_observers();
+            route_trace_.queues(wrong?"stamp-mismatch":"hold-expired");
             last_mismatches_=bridge_.mismatches();
             survey_.end_recovery();
-            survey_.forget_queues();
+            survey_.forget_queues(!wrong);
         }
         // An early copy is armed only after seeing a real loss. A start-of-frame
         // clear alone cannot produce a candidate: the current frame must have
@@ -706,26 +1034,59 @@ private:
 
         using Picture=BridgeProducer12::Picture;
         std::vector<DepthSurvey::Candidate> options;
-        std::vector<Picture> textures;
-        const auto add=[&](const FrameWatch::Choice& c,DepthSite site,Picture texture,bool primary) {
+        struct Source {
+            Picture texture;
+            ID3D12CommandQueue* queue;
+            Stamp12 proof;
+        };
+        std::vector<Source> sources;
+        unsigned foreign=0, surveyed=0;
+        const auto reversed_for=[&](const FrameWatch::Choice& c) {
             const int votes=of(frame_.greater,c.depth);
-            const bool reversed=c.cleared_to>=0 ? c.cleared_to<.5f : votes ? votes>0 : reversed_;
-            options.push_back({c,site,reversed,primary});
-            textures.push_back(texture);
+            return c.cleared_to>=0 ? c.cleared_to<.5f : votes ? votes>0 : reversed_;
+        };
+        const auto add=[&](const FrameWatch::Choice& c,DepthSite site,Picture texture,bool primary,
+                           ID3D12CommandQueue* writer=nullptr,Stamp12 proof={}) {
+            options.push_back({c,site,reversed_for(c),primary,0,uintptr_t(writer)});
+            sources.push_back({texture,writer,proof});
+            if (writer) ++foreign;
         };
         unsigned unknown=0,skipped=0,reasons=0;
         std::string skip_details;
-        ID3D12CommandQueue* render=nullptr;
-        Stamp12 stamp;
         const auto output=of(outputs_,uint64_t(uintptr_t(back)));
         const auto candidates=frame_.watch.candidates();
+        // The last delivered resource stays visible when it falls below
+        // the scene threshold. Fill remaining slots in existing score order.
+        if (auto* b=inspect(trace,choice.depth)) b->primary=true;
+        inspect(trace,focus_);
+        const auto record=[&](DepthDelivery delivery) {
+            if (!life_generation_) return;
+            trace.generation=life_generation_;
+            trace.picture=pictures_;
+            trace.tick=GetTickCount64();
+            trace.present=lane_number(uintptr_t(queue));
+            trace.output=output.serial;
+            trace.candidates=uint32_t(candidates.size());
+            trace.options=uint32_t(options.size());
+            trace.skipped=skipped;
+            trace.unknown=unknown;
+            trace.delivery=delivery;
+            trace.verified=bridge_.verified();
+            trace.mismatches=bridge_.mismatches();
+            trace.failed_picture=bridge_.last_bad_picture();
+            inspect(trace,frame_.watch.lost().depth);
+            life_.push(trace);
+        };
         for (const auto& c:candidates) {
+            auto* observed=inspect(trace,c.depth);
             const bool primary=!choice.saved && c.depth==choice.depth;
             const auto touch=of(touched_,c.depth);
             const auto desc=native(c.depth)->GetDesc();
             auto mask=exclusions(desc);
             const char* refused=nullptr;
+            const char* scene_detail=nullptr;
             ID3D12Resource* saved_depth=nullptr;
+            Stamp12 proof;
             const auto it=routes_.find(c.depth);
             if (!touch.queue || !queue) mask|=NoQueue;
             else if (touch.queue==queue && touch.picture+1==pictures_ && touch.writer &&
@@ -734,7 +1095,13 @@ private:
                 refused="mixed depth submissions";
             }
             else if (touch.queue!=queue) {
-                if (mask || !primary || candidates.size()!=1) refused="not a unique primary";
+                // Each candidate must independently prove a complete route.
+                // Bound the number of copies armed even in reflection-heavy scenes.
+                if (mask || choice.saved || !choice.depth) {
+                    refused="no current scene";
+                    scene_detail=RouteTrace::scene_reason(mask,choice.saved,choice.depth!=0);
+                }
+                else if (++surveyed>4) refused="cross-queue survey limit";
                 else if (it==routes_.end() || touch.picture+1!=pictures_ || touch.writer!=touch.queue)
                     refused="no current single writer queue";
                 else if (std::none_of(queues_.begin(),queues_.end(),
@@ -747,10 +1114,9 @@ private:
                     const auto thread=GetCurrentThreadId();
                     const bool confirm=route.needs_stamp(output,thread);
                     const bool preserve_scene=route.alias || confirm;
-                    Stamp12 proof;
                     if (preserve_scene && !route.invalid && !route.mixed &&
                         route.clear.queue && route.write.serial) {
-                        arm(c.depth,false,confirm);
+                        arm(c.depth,false,confirm,candidates.size()>1);
                         if (route.copy) saved_depth=saved_writer(c,touch.queue,confirm?&proof:nullptr);
                     }
                     refused=route.refused(output,uintptr_t(queue),thread,proof.expected && saved_depth);
@@ -758,20 +1124,34 @@ private:
                     // A recording thread can miss the non-blocking backup.
                     // Leave the entire previous pair on screen. Nothing from
                     // this interval (including its depth) is ever submitted.
+                    // A second eligible surface must not inherit the win
+                    // just because the better copy missed one recording.
                     if (refused && preserve_scene && !route.invalid_order(output,uintptr_t(queue)) &&
-                        touch.queue==last_render_ && queue==last_present_ && main_==last_chain_ &&
-                        survey_.skip_missing_copy(c.depth,reversed_,before)) {
+                        touch.queue==last_render_ && queue==last_present_ && chains_.current()==last_chain_ &&
+                        survey_.skip_missing_copy(c.depth,reversed_for(c),before,uintptr_t(touch.queue))) {
+                        if (observed) {
+                            observed->mask=mask|OtherQueue;
+                            strncpy_s(observed->reason,refused,_TRUNCATE);
+                        }
+                        record(DepthDelivery::MissingCopy);
+                        follow_.held(pictures_);
                         ++missing_copies_;
                         if (telling_==1)
                             selection_=std::string("depth survey: holding stereo pair, ")+refused+"\n";
                         return;
                     }
-                    if (!refused) stamp=proof;
                 }
                 if (refused) mask|=OtherQueue;
             }
+            if (refused && (!std::strcmp(refused,"mixed depth submissions") ||
+                            !std::strcmp(refused,"depth after colour"))) survey_.disorder(c.depth);
             if (mask) {
+                route_trace_.refused(c.depth,mask,scene_detail?scene_detail:refused);
                 ++skipped;
+                if (observed) {
+                    observed->mask=mask;
+                    if (refused) strncpy_s(observed->reason,refused,_TRUNCATE);
+                }
                 reasons|=mask;
                 // A flat menu may be surveyed before the first scene. Also
                 // report the first real exclusion without waiting for a hotkey.
@@ -814,9 +1194,8 @@ private:
                 continue;
             }
             if (saved_depth) {
-                render=touch.queue;
                 add(c,DepthSite::AcrossQueuesSaved,
-                    {saved_depth,D3D12_RESOURCE_STATE_COPY_DEST},primary);
+                    {saved_depth,D3D12_RESOURCE_STATE_COPY_DEST},primary,touch.queue,proof);
                 continue;
             }
             uint32_t usage=0;
@@ -825,31 +1204,33 @@ private:
             const bool certain=cross ? of(planes_,c.depth).certain(usage) : sure_of(c.depth,usage);
             if (!certain || !usage || usage==PlaneState::kUnknown ||
                 (usage&depth_access)==depth_access) {
+                route_trace_.refused(c.depth,0,"uncertain resource state");
+                if (observed) observed->uncertain=true;
                 ++unknown;
                 ++unsure_;
                 if (!cross) arm(c.depth);
                 continue;
             }
-            if (cross) render=touch.queue;
             add(c,cross?DepthSite::AcrossQueues:DepthSite::Present,
-                {native(c.depth),state_of_usage(usage)},primary);
+                {native(c.depth),state_of_usage(usage)},primary,cross?touch.queue:nullptr);
         }
-        // Never allow evidence, including a delayed probe, to cross routes.
-        if (!render || render!=last_render_ || queue!=last_present_ || last_chain_!=main_ ||
-            options.front().reversed!=last_reversed_) {
-            if (last_present_!=queue || last_chain_!=main_ ||
-                (render && last_render_ && (render!=last_render_ || options.front().reversed!=last_reversed_)))
-                survey_.end_recovery();
-            survey_.forget_queues();
-            if (render)
-                say(reshade::log::level::info,"SyPlay3D: two direct queues, checking depth geometry");
+        name_heirs(candidates,options);
+        const bool output_changed=queue!=last_present_ || last_chain_!=chains_.current();
+        // A genuinely empty frame can keep the votes for the same short
+        // gap as the displayed pair. An unsafe or mixed writer never can.
+        const bool absent=candidates.empty() && !skipped && !unknown && routes_.empty() &&
+                          !frame_.watch.lost().depth && survey_.recent(before);
+        if (output_changed || (!foreign && !absent)) {
+            if (output_changed) survey_.end_recovery();
+            route_trace_.queues(output_changed?"output-changed":"no-eligible-foreign",!output_changed);
+            survey_.forget_queues(!output_changed);
         }
-        last_render_=render;
+        if (foreign && (!last_render_ || output_changed))
+            say(reshade::log::level::info,"SyPlay3D: checking depth geometry across direct queues");
         last_present_=queue;
-        last_chain_=main_;
-        last_reversed_=render && options.front().reversed;
+        last_chain_=chains_.current();
         for (const auto& [id,cut]:frame_.cuts) {
-            if (render) break;
+            if (foreign) break;
             if (cut.needs_stamp) continue;
             const auto& c=cut.scene;
             if (cut.queue!=queue || of(touched_,id).queue!=queue ||
@@ -867,26 +1248,140 @@ private:
             add(c,cut.site,{saved->second.texture.Get(),D3D12_RESOURCE_STATE_COPY_DEST},false);
         }
 
-        const bool recovering=stamp.expected && survey_.recent(before);
+        // A route owns its own texture and proof. Never take the queue from
+        // the last loop iteration or attach another candidate's GPU stamp.
+        bool valid=options.size()==sources.size();
+        for (size_t i=0;valid && i<options.size();++i) {
+            const auto& src=sources[i];
+            valid=src.texture.resource && options[i].queue==uintptr_t(src.queue) &&
+                  (src.proof.expected!=0)==(src.proof.buffer!=nullptr) &&
+                  DepthSurvey::valid_source(options[i],src.proof.expected!=0);
+        }
+        assert(valid && "depth source, queue and stamp must agree");
+        if (!valid) {
+            route_trace_.reset("inconsistent-source");
+            ++signal_epoch_;
+            reset_observers();
+            survey_.reset();
+            options.clear();
+            sources.clear();
+            ++skipped;
+            say(reshade::log::level::error,"SyPlay3D: inconsistent depth source, discarding evidence");
+        }
+        const bool single=sources.size()==1 && sources[0].queue;
+        const bool changed=single && last_render_ &&
+            (sources[0].queue!=last_render_ || options[0].reversed!=last_reversed_);
+        if (changed) survey_.end_recovery();
+        const bool recovering=single && sources[0].proof.expected && survey_.recent(before);
         if (options.empty() && survey_.wait_for_route(before)) {
+            follow_.held(pictures_);
+            record(DepthDelivery::NoRoute);
             ++empty_routes_;
             if (telling_==1) selection_="depth survey: holding stereo pair, route lost\n"+skip_details;
             return;
         }
-        const auto pick=survey_.choose(options,before,!bridge_.probing(),recovering);
+        // Depths saved before a clear: name_heirs() knows nothing of them.
+        for (auto& o:options) if (!o.format)
+            for (const auto& [id,plane]:planes_) if (id==o.scene.depth) { o.format=plane.format; o.samples=plane.samples; }
+        remember(uint32_t(colour_desc.Width),colour_desc.Height,before);
+        auto pick=survey_.choose(options,before,!bridge_.probing(),recovering);
+        // Observe the actual result of choose. Never retain a native reference
+        // or modify an option, token, clock, vote or receipt.
+        if(route_trace_.enabled()) {
+            for(const auto& o:options) if(!route_trace_.known(o.token))
+                route_trace_.alternative(o.scene.depth,o.site,o.reversed,lane_number(o.queue));
+            route_trace_.prune([&](uint64_t token){return survey_.track(token)!=nullptr;});
+            for(const auto& o:options) {
+                if(route_trace_.known(o.token)) {
+                    route_trace_.chosen(o.token,before,TrustWindow::read(survey_.track(o.token)));
+                    continue;
+                }
+                const auto plane=std::find_if(planes_.begin(),planes_.end(),
+                    [&](const auto& p){return p.first==o.scene.depth;});
+                route_trace_.begin(o.scene.depth,plane==planes_.end()?0:plane->second.id,
+                    o.token,o.site,o.reversed,lane_number(o.queue),lane_number(uintptr_t(queue)));
+            }
+        }
+        tell_lineages(options,before);
+        const auto* selected_track=survey_.tracked(options,pick.show);
+        const auto* route_track=recovering ? survey_.tracked(options,0) : nullptr;
+        const bool consistent=(!recovering || route_track) &&
+            (pick.show<0 || selected_track) && (pick.probe<0 || survey_.tracked(options,pick.probe));
+        assert(consistent && "survey must resolve every selected token");
+        if (!consistent) {
+            route_trace_.reset("unresolved-token");
+            ++signal_epoch_;
+            reset_observers();
+            survey_.reset();
+            pick={};
+            selected_track=route_track=nullptr;
+            ++skipped;
+        }
+        // The bridge can join one foreign source per submission. Probe a
+        // challenger privately, leaving the last complete pair on screen.
+        // On the first good frame after a gap, display the winner first.
+        bool competing=DepthSurvey::separate_probe(options,pick);
+        if (competing && !survey_.recent(before)) {
+            pick.probe=-1;
+            competing=false;
+        }
+        // A single saved source may still be observed when neither publishing
+        // nor probing. Never route a competing resource through this path.
+        const bool denied=last_denied_!=bridge_.denied();
+        if (denied) {
+            last_denied_=bridge_.denied();
+            follow_.disarm();
+        }
+        const auto* sole=single ? survey_.tracked(options,0) : nullptr;
+        const bool eligible=sole && options[0].primary && sources[0].proof.expected &&
+                            !unknown && !changed && !output_changed && bridge_.can_watch();
+        const bool probe_only=pick.hold || competing || (route_track && pick.show<0 && !route_track->rejected);
+        const char* gate=nullptr;
+        // The bridge knows a texture by its lifetime, not by its address.
+        const auto life=std::find_if(planes_.begin(),planes_.end(),
+            [&](const auto& p){return eligible && p.first==sole->resource;});
+        const bool believed=life!=planes_.end() && bridge_.believes(life->second.id,sole->reversed);
+        const auto way=follow_.choose(sole,eligible,pick.show>=0,pick.probe>=0,pictures_,before,
+                                      bridge_.ready_to_recover(),bridge_.continuous(),probe_only,&gate,
+                                      eligible && bridge_.mapped(sole->token),
+                                      believed,denied);
+        auto follow=way.mode;
+        if (pick.show>=0 && !way.direct) { pick.show=-1; selected_track=nullptr; }
+        // Explain an unrequested handover once per replacement or withdrawal.
+        // A requested handover gets its own result after the GPU join.
+        if (route_trace_.enabled()) {
+            const auto token=sole && pick.show<0 && gate ? sole->token : 0;
+            if (token && token!=last_gate_token_)
+                route_trace_.tracking(token,"surface-gate",gate);
+            last_gate_token_=token;
+        }
+        const bool maintaining=conditional(follow);
+        if (follow==FollowMode::Watch && (pick.hold || (route_track && !route_track->rejected)))
+            follow=FollowMode::Off;
+        const bool watching=follow==FollowMode::Watch || (follow==FollowMode::Search && pick.probe<0);
+        const int use=maintaining || watching ? 0 : (competing || pick.show<0 ? pick.probe : pick.show);
+        ID3D12CommandQueue* render=use>=0 ? sources[use].queue : nullptr;
+        const Stamp12 stamp=use>=0 ? sources[use].proof : Stamp12{};
+        if (!competing && (use>=0 || !foreign)) {
+            last_render_=render;
+            last_reversed_=use>=0 && render && options[use].reversed;
+        }
         FrameInfo info{pictures_,qpc,reversed_};
         info.color_space=space;
         Picture depth;
-        if (pick.show>=0) {
-            const auto& selected=options[pick.show];
-            choice=selected.scene;
+        if (maintaining || pick.show>=0) {
+            // The producer can release a maintained pair only after both
+            // its receipt and its motion proof. No delivery credit below.
+            const int display=maintaining ? 0 : pick.show;
+            const auto& selected=options[display];
+            if (!maintaining) choice=selected.scene;
             info.reversed_depth=selected.reversed;
-            depth=textures[pick.show];
-            if (DepthRange own; own_range(choice,info.reversed_depth,own)) {
+            depth=sources[display].texture;
+            if (DepthRange own; own_range(selected.scene,info.reversed_depth,own)) {
                 info.own_from=own.from;
                 info.own_to=own.to;
             }
-            sure_at_=before;
+            if (!maintaining) sure_at_=before;
         } else if (unknown) {
             say(reshade::log::level::warning,
                 "SyPlay3D: depth state uncertain, searching for a verified alternative");
@@ -895,21 +1390,33 @@ private:
         DepthProbe12 probe;
         if (pick.probe>=0) {
             const auto& test=options[pick.probe];
-            const auto& texture=textures[pick.probe];
+            const auto& texture=sources[pick.probe].texture;
             probe={test.token,texture.resource,texture.state,test.reversed};
         }
         if (telling_==1) {
+            const bool rejected=!options.empty() && std::all_of(options.begin(),options.end(),
+                [&](const auto& o){ const auto* t=survey_.track(o.token); return t && t->rejected; });
+            status_=depth_status(depth.resource!=nullptr,!options.empty(),rejected,unknown!=0,
+                                 skipped!=0,frame_.watch.lost().depth!=0);
             published_=pick.show>=0;
             published_reversed_=info.reversed_depth;
-            char line[240];
+            char line[480];
             std::snprintf(line,sizeof line,
                 "depth survey: %zu candidates, %u uncertain, %u skipped, selected %s #%llu%s\n",
                 options.size(),unknown,skipped,pick.show<0?"flat":site_name(options[pick.show].site),
                 pick.show<0?0ull:static_cast<unsigned long long>(options[pick.show].token),
-                pick.show<0?"":survey_.track(options[pick.show].token)->validated?" validated":" provisional");
+                !selected_track?"":selected_track->validated?" validated":
+                selected_track->witness.open(before)?" witnessed":" provisional");
             selection_=line;
-            if (render) {
-                const auto& route=routes_.at(choice.depth);
+            if (foreign>1 || competing) {
+                std::snprintf(line,sizeof line,
+                    "  cross-queue candidates %u, measuring #%llu%s\n",foreign,
+                    static_cast<unsigned long long>(probe.token),competing?" privately, keeping last pair":"");
+                selection_+=line;
+            }
+            const auto route_id=use>=0 ? options[use].scene.depth : 0;
+            if (const auto it=routes_.find(route_id); render && it!=routes_.end()) {
+                const auto& route=it->second;
                 std::snprintf(line,sizeof line,
                     "  two direct queues: clear %llu, writer %llu, last depth %llu, back buffer %llu, "
                     "colour on %s queue, picture %llu\n",
@@ -940,6 +1447,7 @@ private:
                 selection_+=", excluded "+skip_reason(reasons)+"\n"+skip_details;
             }
             for (const auto& [id,cut]:frame_.cuts) {
+                if (cut.early) selection_+="  early capture: complete shader read transition, stamp required\n";
                 if (cut.site!=DepthSite::AcrossLists) continue;
                 const auto it=order_.find(id);
                 const auto chain=it==order_.end() ? DepthOrder::Chain{} :
@@ -953,46 +1461,119 @@ private:
                 selection_+=line;
             }
             for (const auto& o:options) {
-                const auto& t=*survey_.track(o.token);
+                const auto* entry=survey_.track(o.token);
+                if (!entry) { selection_+="  expired depth track\n"; continue; }
+                const auto& t=*entry;
                 std::snprintf(line,sizeof line,
                     "  #%llu %ux%u %s: %u draws, alignment %.3f, %s (%d positive, %d negative)%s"
-                    ", %d edges, upright %.3f, flip %.3f, HUD %.1f%%\n",
+                    ", %d edges, upright %.3f, flip %.3f, HUD %.1f%%, evidence %s, floor %.3f, anchors %u"
+                    ", lineage %llu, textures %u, witness %.3f/%.3f (%s, %d agree, %d against)\n",
                     static_cast<unsigned long long>(o.token),o.scene.shape.width,o.scene.shape.height,
                     site_name(o.site),o.scene.work.draws,t.score,
-                    t.validated?"validated":t.rejected?"rejected":"sampling",t.good,t.bad,
-                    o.primary?", primary":"",t.edges,t.upright,t.flipped,t.coverage*100);
+                    geometry_state(t.state()),t.votes.good(),t.bad,
+                    o.primary?", primary":"",t.edges,t.upright,t.flipped,t.coverage*100,
+                    evidence_name(t.decision.evidence),t.decision.floor,t.decision.anchors,
+                    static_cast<unsigned long long>(t.lineage),t.textures,t.reading.centre,t.reading.rival,
+                    t.reading.winner,t.witness.agreements(before),t.witness.against());
                 selection_+=line;
             }
         }
-        const bool probe_only=recovering && !depth.resource && !survey_.track(options.front().token)->rejected;
-        if (probe_only && !probe.token) return;
+        if (life_generation_) {
+            trace.selected=selected_track ? selected_track->token : 0;
+            trace.probe=probe.token;
+            trace.stamp=stamp.expected;
+            for (const auto& o:options) if (auto* b=inspect(trace,o.scene.depth)) {
+                if (!b->token || o.token==trace.selected || (o.token==trace.probe && b->token!=trace.selected)) {
+                    b->reversed=o.reversed;
+                    b->site=o.site;
+                    b->token=o.token;
+                }
+            }
+        }
+        if (probe_only && !probe.token && !maintaining) { record(DepthDelivery::Hold); return; }
         // Short gaps in certainty can reuse the previous displayed picture,
         // but must never starve a new geometric measurement.
-        if (!depth.resource && !probe.token && unknown && before-sure_at_<1000.) return;
+        if (!depth.resource && !probe.token && unknown && before-sure_at_<1000.) {
+            record(DepthDelivery::Uncertain);
+            return;
+        }
         const LayerWatch::Layer layer=!render && (depth.resource || probe.token) ?
             layer_for(back) : LayerWatch::Layer{};
         Picture extra;
         if (layer.id) extra={native(layer.id),state_of_usage(of(layer_states_,layer.id))};
+        SignalOrigin origin{signal_epoch_};
+        const int observation=maintaining || watching ? 0 : pick.probe>=0 ? pick.probe : pick.show;
+        if (observation>=0) {
+            const auto& candidate=options[observation];
+            const auto buffer=std::find_if(planes_.begin(),planes_.end(),
+                [&](const auto& p){return p.first==candidate.scene.depth;});
+            if (buffer!=planes_.end()) {
+                const auto* entry=survey_.track(candidate.token);
+                origin={signal_epoch_,buffer->second.id,candidate.token,candidate.reversed,
+                        entry && entry->orientation<0};
+                if (eligible && entry==sole && (pick.show>=0 || follow==FollowMode::Map || follow_.observable(*entry,before)))
+                    origin.writer=sole->queue;
+            }
+        }
+        if (follow!=FollowMode::Off && (!origin.token || !origin.resource || !origin.epoch)) {
+            follow_.reset();
+            if (maintaining) depth={};
+            follow=FollowMode::Off;
+            if (probe_only && !probe.token) { record(DepthDelivery::Hold); return; }
+        }
+        const bool split=watching && follow!=FollowMode::Off;
+        const bool join=depth.resource || probe.token || split;
         const Publish result=bridge_.publish(queue,{back,D3D12_RESOURCE_STATE_PRESENT},
-                                             depth,info,Extra::Layer,extra,layer.empty_alpha,probe,
-                                             depth.resource || probe.token ? render : nullptr,
-                                             depth.resource || probe.token ? stamp : Stamp12{},probe_only);
+                                             probe_only && !maintaining ? Picture{} : depth,info,Extra::Layer,extra,layer.empty_alpha,probe,
+                                             join ? render : nullptr,join ? stamp : Stamp12{},probe_only,origin,
+                                             use>=0?options[use].token:0,follow,
+                                             split?sources[0].texture:Picture{});
+        if (result==Publish::Failed) reset_observers();
+        record(result==Publish::Busy ? DepthDelivery::Busy :
+               result==Publish::Settling ? DepthDelivery::Settling :
+               result==Publish::Idle ? DepthDelivery::Idle :
+               result==Publish::Failed ? DepthDelivery::Failed :
+               conditional(follow) ? DepthDelivery::Tracking :
+               probe_only ? DepthDelivery::Private :
+               depth.resource ? DepthDelivery::Depth : DepthDelivery::Flat);
+        if (result==Publish::Done && !probe_only && pick.show>=0) focus_=choice.depth;
         if (render && telling_==1 && (depth.resource || probe.token))
             selection_+=result==Publish::Done ? "  both copies queued, private GPU join\n" :
                                                "  pair not submitted\n";
         // Even a probe that exceeded the temporary texture budget must yield
         // its turn to the next candidate.
-        if (probe.token && result==Publish::Done)
+        if (probe.token && result==Publish::Done) {
             survey_.submitted(probe.token,before);
+            // At most one readback is in flight. Failed receipts are
+            // discarded by the bridge and never become measurements.
+            if (bridge_.probing()) {
+                const auto& c=options[pick.probe];
+                corner_epoch_=signal_epoch_;
+                pending_submit_ms_=before;
+                pending_score_={{c.token,pictures_,selected_track ? selected_track->token : 0,
+                    GetTickCount64(),bridge_.engine_generation(),c.scene.shape.width,
+                    c.scene.shape.height,uint32_t(c.primary),c.site}};
+                pending_score_.early=stamp.expected && std::any_of(frame_.cuts.begin(),frame_.cuts.end(),
+                    [&](const auto& cut){return cut.first==c.scene.depth && cut.second.early &&
+                                              cut.second.stamp==stamp.expected;});
+                pending_grid_={pictures_,0,origin.resource,c.token,origin.epoch,
+                    pending_score_.generation,uint32_t(colour_desc.Format),
+                    uint32_t(BridgeProducer12::shareable(colour_desc.Format)),uint32_t(space),raw_space,
+                    uint32_t(colour_desc.Width),colour_desc.Height,c.scene.shape.width,c.scene.shape.height,
+                    uint32_t(c.reversed),uint32_t(origin.flip)};
+                pending_grid_.site=uint32_t(c.site);
+            }
+        }
         if (result==Publish::Done) {
             if (probe_only) { ++private_probes_; return; }
-            if (render && depth.resource) survey_.delivered(before);
+            if (pick.show>=0) survey_.delivered(before);
             else survey_.end_recovery();
         }
         if (result == Publish::Failed)
             say(reshade::log::level::error, "SyPlay3D: " + bridge_.last_error());
         CaptureStats stats = ledger_.add(result, now_ms() - before, 0.0, !depth.resource, layer.id != 0);
         stats.flat+=bridge_.forced_flat();
+        stats.sent+=bridge_.additional_pairs();
         stats.repeated = uint32_t(repeated_);
         bridge_.tell(stats);
     }
@@ -1013,8 +1594,15 @@ private:
         add("%s, Direct3D 12, picture %llu (and %llu without a draw)\n", program_name().c_str(),
             static_cast<unsigned long long>(pictures_),
             static_cast<unsigned long long>(repeated_));
-        add("stereo continuity: %u missed copies held, %u missing routes held, %u private rechecks, %llu GPU mismatches\n",
-            missing_copies_,empty_routes_,private_probes_,static_cast<unsigned long long>(bridge_.mismatches()));
+        add("depth status: %s\n",depth_code(status_));
+        add("submission wait: %llu spins, %.3f ms total, %.3f ms max\n",
+            static_cast<unsigned long long>(spin_count_),spin_ms_,worst_spin_ms_);
+        add("stereo continuity: %u missed copies held, %u missing routes held, %u private rechecks, %llu GPU mismatches"
+            " | tracking: %llu maintained, %llu denied, %llu flat watches\n",
+            missing_copies_,empty_routes_,private_probes_,static_cast<unsigned long long>(bridge_.mismatches()),
+            bridge_.maintained(),bridge_.denied(),bridge_.watched());
+        add("depth recovery: %llu searched, %llu recovered, %llu refused\n",
+            bridge_.searched(),bridge_.recovered(),bridge_.refused());
         add("state unsure %u times%s; resources that took another's place since the last work on "
             "a depth buffer: %u\n",
             unsure_,
@@ -1080,11 +1668,50 @@ private:
     std::mutex view_mutex_;
     std::unordered_map<uint64_t,uint64_t> writable_views_;
     DepthSurvey survey_;
+    RecipeChannel recipes_;
+    DepthRecipe told_,learned_;
+    uint32_t told_by_=0,heard_by_=0;
+    DepthFollow follow_;
+    std::vector<uint64_t> open_lineages_;
+    uint64_t last_gate_token_=0;
+    uint64_t last_denied_=0;
+    // Observations are attached to existing lifetime and per-picture entries.
+    // QueuePairOrder::start resets only the base, so a second full clear is visible.
+    struct ObservedRoute : QueuePairOrder {
+        uint32_t clears=0,partials=0,discards=0;
+    };
+    struct ObservedPlane : PlaneState {
+        uint64_t id=0,born=0;
+        uint32_t width=0,height=0,samples=0,format=0;
+        bool watched=false;
+        void identify(DepthSurface& b) const {
+            b.id=id; b.born=born; b.width=width; b.height=height;
+            b.samples=samples; b.format=format;
+        }
+    };
+    DepthLifecycleLog life_;
+    bool life_ready_=false;
+    uint32_t life_generation_=0,next_lane_=0;
+    uint64_t lifetimes_=0,focus_=0,signal_epoch_=1;
+    std::array<std::pair<uintptr_t,uint32_t>,16> lanes_{};
+    GeometryLog scores_;
+    ProbeChannel probes_;
+    ScoutChannel scouts_;
+    ProbeTag pending_grid_{};
+    double pending_submit_ms_=-1;
+    ContinuityLog passive_log_;
+    ContinuityObserver passive_;
+    bool passive_ready_=false;
+    CornerLog corner_log_;
+    CornerObserver corner_;
+    uint64_t corner_epoch_=0;
+    bool corner_ready_=false;
+    GeometrySample pending_score_;
     unsigned missing_copies_=0,empty_routes_=0,private_probes_=0;
     uint64_t last_mismatches_=0;
     uint64_t submitted_=0;
     std::unordered_map<uint64_t,DepthOrder> order_;
-    std::unordered_map<uint64_t,QueuePairOrder> routes_;
+    std::unordered_map<uint64_t,ObservedRoute> routes_;
     std::vector<std::pair<uint64_t,QueuePairOrder::Submission>> outputs_;
     std::vector<ComPtr<ID3D12CommandQueue>> queues_;
     ID3D12CommandQueue *last_render_=nullptr,*last_present_=nullptr; // identity only
@@ -1096,9 +1723,10 @@ private:
     std::string selection_;
     bool published_=false,published_reversed_=false;
     uint32_t height_=0;
-    std::vector<std::pair<uint64_t, PlaneState>> planes_;       // of every depth buffer
+    std::vector<std::pair<uint64_t, ObservedPlane>> planes_;       // of every depth buffer
     std::vector<std::pair<uint64_t, Touch>> touched_;
     std::vector<std::pair<uint64_t, uint32_t>> layer_states_;   // what each was last put in
+    RouteTrace route_trace_; // outlives the bridge, including its final receipt drain
     BridgeProducer12 bridge_;
     bool opened_ = false;
     double retry_at_ = 0;
@@ -1108,11 +1736,13 @@ private:
     int telling_ = 0;
     uint64_t pictures_ = 0, repeated_ = 0;
     uint32_t unsure_ = 0;
+    uint64_t spin_count_=0;
+    double spin_ms_=0, worst_spin_ms_=0;
+    DepthStatus status_=DepthStatus::Absent;
     unsigned skip_reported_=0;
     double sure_at_ = -1e9;
     uint32_t width_ = 0;                // of the last picture
-    uint64_t main_ = 0, main_area_ = 0;
-    double main_seen_ = -1e9;
+    MainChain chains_;
     Ledger ledger_;
 };
 
@@ -1220,7 +1850,7 @@ void on_init_resource(api::device* device, const api::resource_desc& desc,
         if (desc.type != api::resource_type::texture_2d ||
             (desc.usage & api::resource_usage::depth_stencil) == api::resource_usage::undefined)
             return;
-        if (Capture* c = capture_of(device)) c->depth_made(resource.handle, uint32_t(usage));
+        if (Capture* c = capture_of(device)) c->depth_made(resource.handle, uint32_t(usage),desc);
     });
 }
 void on_depth_view(api::device* device,api::resource resource,api::resource_usage usage,
@@ -1344,6 +1974,8 @@ bool on_begin_pass(api::command_list* list, uint32_t count,
     guarded([&] {
         ListState* s = list_of(list);
         if (!s) return;
+        // Never inject a copy inside, or between two halves of, a render pass.
+        s->early_read=0;
         api::resource_view views[4] = {};
         for (uint32_t i = 0; i < count && i < 4; ++i) views[i] = targets[i].view;
         bind(list, *s, count, views, depth ? depth->view : api::resource_view{});
@@ -1412,6 +2044,7 @@ bool on_clear_depth(api::command_list* list, api::resource_view view, const floa
         const uint64_t id =
             s->record.introduce(list->get_device()->get_resource_from_view(view).handle);
         if (!id) return;
+        if (s->early_read==id) s->early_read=0;
         if (rects) {
             // Part of it, which says nothing; or all of it, said the long way.
             const D3D12_RESOURCE_DESC d = native(id)->GetDesc();
@@ -1433,6 +2066,7 @@ void on_bind_pipeline(api::command_list* list, api::pipeline_stage, api::pipelin
         ListState* s = list_of(list);
         if (!s) return;
         uint8_t bits;
+        s->bound_pipeline=true;
         if (!s->capture.pipelines.get(pipeline.handle, bits)) {
             s->kind = ListState::Kind::Unknown;
         } else if (bits == kCompute) {
@@ -1463,14 +2097,24 @@ void on_barrier(api::command_list* list, uint32_t count, const api::resource* re
             // Not a change of state: another resource takes the place in memory, or this
             // one begins there.
             if (from[i] == api::resource_usage::undefined) {
-                s->recent_write=0;
+                s->early_read=s->recent_write=0;
                 s->record.worked_on(resources[i].handle,kAlias);
                 ++s->record.aliases;
                 continue;
             }
             uint8_t bits;
             if (from[i] == to[i] || !resources[i].handle) continue;
-            if (s->recent_write==resources[i].handle) s->recent_write=0;
+            const auto id=resources[i].handle;
+            constexpr uint32_t shader_read=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            const bool exit_write=uint32_t(from[i])==kWritten && uint32_t(to[i])==shader_read;
+            if (s->recent_write==id) {
+                s->early_read=exit_write && !s->in_pass && !s->record.aliases ? id : 0;
+                s->read_planes=1;
+                s->recent_write=0;
+            } else if (s->early_read==id) {
+                if (!exit_write || ++s->read_planes>2) s->early_read=0;
+            }
             if (s->capture.layers.get(resources[i].handle, bits)) {
                 of(s->record.layer_states, resources[i].handle) = uint32_t(to[i]);
                 continue;
@@ -1493,6 +2137,7 @@ void drawn(api::command_list* list, uint64_t vertices, uint32_t indirect) {
     guarded([&] {
         ListState* s = list_of(list);
         if (!s) return;
+        if (s->early_read) s->capture.finish_read(list,*s);
         // The last depth writer can be followed by a read-only draw on the
         // same DSV, then a barrier. This pre-draw callback is the last safe
         // point before the transition, which ReShade reports after the fact.
@@ -1509,7 +2154,13 @@ void drawn(api::command_list* list, uint64_t vertices, uint32_t indirect) {
         if (s->shown && !(s->pipeline & kMasked)) s->record.output=s->shown;
         tell_layers(*s, vertices);
         if (!s->depth) {
-            ++s->loose_draws;
+            const int compare=s->pipeline>>4;
+            const int sign=(compare==D3D12_COMPARISON_FUNC_GREATER ||
+                            compare==D3D12_COMPARISON_FUNC_GREATER_EQUAL) ? 1 :
+                           (compare==D3D12_COMPARISON_FUNC_LESS ||
+                            compare==D3D12_COMPARISON_FUNC_LESS_EQUAL) ? -1 : 0;
+            s->loose.record(vertices,indirect,(s->pipeline & kWrites)!=0,
+                            !(s->pipeline & kMasked),sign);
         } else if (s->pipeline & kWrites) {
             if (indirect) s->record.watch.draw_indirect(indirect);
             else s->record.watch.draw(vertices);
@@ -1641,9 +2292,20 @@ void on_execute_bundle(api::command_list* list, api::command_list* bundle) {
         ListState *s = list_of(list), *b = s ? list_of(bundle) : nullptr;
         if (!s || !b) return;
         s->record.draws += b->record.draws;
-        if (s->depth && b->loose_draws && (b->pipeline & kWrites)) {
+        // The bundle can be replayed against several parents. Never mutate it.
+        if (s->shown && b->loose.colour) s->record.output=s->shown;
+        if (s->depth && b->loose.written.draws) {
             s->record.worked_on(s->depth,kDrawnWith);
-            s->record.watch.draw_indirect(b->loose_draws);
+            s->record.watch.draw_bundle(b->loose.written);
+            of(s->record.greater,s->depth)+=b->loose.direction;
+            s->record.aliases=0;
+            // Do not certify a saved pre-bundle snapshot as the last writer.
+            s->recent_write=0;
+        }
+        // An explicitly bound PSO persists on the calling command list.
+        if (b->bound_pipeline) {
+            s->kind=b->kind;
+            s->pipeline=b->pipeline;
         }
     });
 }
@@ -1654,7 +2316,7 @@ void on_destroy_swapchain(api::swapchain* chain, bool) {
         if (!c) return;
         for (uint32_t i = 0; i < chain->get_back_buffer_count(); ++i)
             c->layers.remove(chain->get_back_buffer(i).handle);
-        c->let_go();
+        c->let_go(chain->get_native());
     });
 }
 
@@ -1663,10 +2325,13 @@ void on_present(api::command_queue* queue, api::swapchain* chain, const api::rec
     guarded([&] {
         Capture* c = capture_of(chain->get_device());
         ID3D12Resource* back = c ? native(chain->get_current_back_buffer().handle) : nullptr;
-        if (back)
+        if (back) {
+            uint32_t raw_space=0;
+            const auto space=color_space_of(chain,&raw_space);
             c->present(reinterpret_cast<ID3D12CommandQueue*>(
                            static_cast<uintptr_t>(queue->get_native())),
-                       chain->get_native(), back, color_space_of(chain));
+                       chain->get_native(), window_rank(chain), back, space,raw_space);
+        }
     });
 }
 

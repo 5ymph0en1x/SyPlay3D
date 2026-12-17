@@ -142,7 +142,8 @@ bool add_packed_mode(const wchar_t* device, const PackedTiming& t, std::string& 
     // For this output and this monitor only.
     status = driver.call<int (*)(uint32_t*, uint32_t, uint32_t, uint32_t)>(kSaveCustom, &id, 1u,
                                                                            1u, 1u);
-    driver.call<int (*)(uint32_t*, uint32_t)>(kRevertTrial, &id, 1u);
+    const int reverted = driver.call<int (*)(uint32_t*, uint32_t)>(kRevertTrial, &id, 1u);
+    if (reverted) return give_up("the driver could not end the timing trial", reverted);
     if (status) return give_up("the driver did not keep the mode", status);
     return true;
 }

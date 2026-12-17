@@ -29,6 +29,21 @@ struct Work {
     }
 };
 
+// A bundle inherits the parent's DSV, but its graphics PSO can change on
+// every draw. Count only the writers and retain direct vertex counts.
+struct BundleWork {
+    Work written;
+    int direction=0;
+    bool colour=false;
+    void record(uint64_t vertices,uint32_t indirect,bool writes,bool visible,int comparison) {
+        if (!vertices && !indirect) return;
+        colour|=visible;
+        if (!writes) return;
+        written+={vertices,indirect?indirect:1u,indirect};
+        direction+=comparison;
+    }
+};
+
 // Where a viewport puts its depths. Games draw the weapon in a range of its own,
 // so that it never goes through a wall: its depth then says how far it is only
 // once the range is undone.
@@ -88,6 +103,7 @@ public:
     void set_range(const DepthRange& range) { range_ = range; }
     void draw(uint64_t vertices);
     void draw_indirect(uint32_t count);
+    void draw_bundle(const Work& work);
 
     // Just before the clear. True: save what the depth holds first, it may be the
     // scene; it replaces what was saved earlier in the picture.

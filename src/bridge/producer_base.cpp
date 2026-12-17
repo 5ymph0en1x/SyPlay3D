@@ -268,7 +268,7 @@ void ProducerBase::hand_over(int index, uint64_t value, const FrameInfo& info, b
     slot.frame_id = info.frame_id;
     slot.qpc = info.qpc;
     slot.reversed_depth = info.reversed_depth ? 1 : 0;
-    slot.flat = flat ? 1 : 0;
+    slot.flat = depth_status(flat,info.excluded_region,info.double_exclusion);
     slot.own_from = info.own_from;
     slot.own_to = info.own_to;
     slot.extra = uint32_t(extra);

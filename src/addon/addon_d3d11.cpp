@@ -237,13 +237,22 @@ public:
         else interface_.replaced();
     }
 
-    void present(ID3D11DeviceContext* ctx, ListState& state, uint64_t chain,
+    void present(ID3D11DeviceContext* ctx, ListState& state, uint64_t chain, int rank,
                  ID3D11Texture2D* back, ColorSpace space) {
         LARGE_INTEGER stamp;
         QueryPerformanceCounter(&stamp);
         D3D11_TEXTURE2D_DESC desc;
         back->GetDesc(&desc);
-        if (!is_main(chain, uint64_t(desc.Width) * desc.Height)) return;
+        const auto previous=chains_.current();
+        if (!chains_.accept(chain,uint64_t(desc.Width)*desc.Height,rank,now_ms())) return;
+        const bool changed=previous && previous!=chain;
+        if (changed) {
+            state.watch.reset();
+            interface_={};
+            clean_taken_=saved_=false;
+            status_=DepthStatus::Interrupted;
+            shown_width_=shown_height_=0;
+        }
         ++pictures_;
         if (!opened_) open();
         const FrameWatch::Choice choice = state.watch.choose();
@@ -256,7 +265,7 @@ public:
         const bool wanted = opened_ && bridge_.wanted();
         // While the very first picture was drawn its size was not known: nothing could
         // be told of its scene, and it would be shown flat.
-        if (wanted && shown_) publish(ctx, state, choice, back, stamp.QuadPart, space);
+        if (wanted && shown_ && !changed) publish(ctx, state, choice, back, stamp.QuadPart, space);
         if (!wanted) {
             snapshot_.drop();
             clean_.drop();
@@ -289,16 +298,6 @@ public:
     }
 
 private:
-    // A game may have other windows: the largest one that is alive is the game.
-    bool is_main(uint64_t chain, uint64_t area) {
-        const double now = now_ms();
-        if (chain != main_ && area <= main_area_ && now - main_seen_ < 1000.0) return false;
-        main_ = chain;
-        main_area_ = area;
-        main_seen_ = now;
-        return true;
-    }
-
     void open() {
         const double now = now_ms();
         if (now < retry_at_) return;
@@ -331,6 +330,8 @@ private:
                 info.own_to = own.to;
             }
         }
+        status_=depth_status(depth!=nullptr,false,false,false,choice.depth!=0,
+                             state.watch.lost().depth!=0);
         const double copied = now_ms();
         const bool apart = depth && clean_taken_ && interface_.known() && is_shown(back);
         const Publish result =
@@ -351,6 +352,7 @@ private:
         };
         add("%s, picture %llu\n", program_name().c_str(),
             static_cast<unsigned long long>(pictures_));
+        add("depth status: %s\n",depth_code(status_));
         add("shown: %ux%u, format %d, %u samples\n", desc.Width, desc.Height,
             int(desc.Format), desc.SampleDesc.Count);
         if (choice.depth)
@@ -403,8 +405,8 @@ private:
     bool reversed_ = false;
     bool writing_ = false;              // this picture is being described
     uint64_t pictures_ = 0;
-    uint64_t main_ = 0, main_area_ = 0;
-    double main_seen_ = -1e9;
+    MainChain chains_;
+    DepthStatus status_=DepthStatus::Absent;
     Ledger ledger_;
 };
 
@@ -685,7 +687,7 @@ void on_present(api::command_queue* queue, api::swapchain* chain, const api::rec
         ListState* state = list ? state_of(list) : nullptr;
         if (!state) return;
         const Held held(*state);
-        capture->present(context_of(list), *state, chain->get_native(), back.Get(),
+        capture->present(context_of(list), *state, chain->get_native(), window_rank(chain), back.Get(),
                          color_space_of(chain));
     });
 }

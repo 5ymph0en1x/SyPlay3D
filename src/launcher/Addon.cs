@@ -23,6 +23,56 @@ namespace SyPlay {
         internal const string BeforeQueueAlias = "9A2F335E244D297BEEC49CFB6EA0A1E82BC2445C827A182B27F9A690EAC8F3D0";
         internal const string BeforeQueueStamp = "A45773D534DAAB5D67614737E64D63BE5733F4859E9F273DFFC29CA4B6C6DCA5";
         internal const string BeforeContinuity = "BF166CF1B0C1878A1327053E36212D149AA14ACD18D1193C55DC7D73FF0532B7";
+        internal const string Preview2 = "DCC2DBA883BB3EFE2D9B870D71813852709C32B234185D81FBA21FB0296618A9";
+        internal const string LocalPreview2 = "64240667C04E593E8AB03B7032A1DC51AADD38B11846BA3DFA6A61A778C2377C";
+        internal const string Preview3 = "02DCD80FE66C71BB6DEFA9427FB888625444980EE43F1188C0D3EC23993E5657";
+        internal const string LocalPreview3 = "1B7B03441F62EF3259BE8B5883DF5F504B3B835F41AC159042FAAFB00FB65AAD";
+        internal const string Preview7 = "9F9F411FBF62A8E948D91E3F84D0E44A1135C15F8462B64B1B3847AD4902D66C";
+        internal const string LocalPreview7 = "A5E7753AAF7AF10A8E5F10018DDDC0C6DB112F7FC6A71F55A93C15C6D68B3021";
+        internal const string Preview41 = "F00459D1F27633769FC05BB1D08B9D42C7DA925017E178F0DF8AA6ACDE50619E";
+        internal const string Preview40 = "1C208A5CE25910AB15637D3E8F44FCB500D51AA5D97D5E11729C29F392A849A3"; // previews 39 and 40
+        internal const string Preview38 = "F176A24CEC13BDED871A9AAB9DC72F72D8D1C5D04A168CCE59146673CC189586";
+        internal const string Preview37 = "1C561A631E773040F9EDFCBEA79C10F47EB494CD4C9E66892A828DA41C8EFB33";
+        internal const string Preview36 = "DEFF1AF1C4E0221C49B4B5176C9BF7C5BB51201511F6195811E3C8CD39D6F044";
+        internal const string Preview35 = "790A09404B218B843339638FB9F2F8AB7CB683D0B58A3BDE4C1A85F51039DC0F";
+        internal const string Preview34 = "2930BFA57E75F7EF58E7ABCC1397498EF32D88850FF3FDA201A5F2AB2E660A4D";
+        internal const string Preview33 = "33CBC15CCEA1765721C5C73E84C05874AA690BAD89BCDD973B47DDAF579DD3DE";
+        internal const string Preview32 = "7F5F58AF3FAF7334A26888BA532F28FFA6143C7954F2087B9A5B068D400343E0";
+        internal const string Preview31 = "7C2D89ACF7740D589FA380B6152BEEAC303B74C95BB1602D99789EB19C966774";
+        internal const string Preview30 = "2CED9EDA67C993E8B74BFC04B47E7E192636D3083D7161632AB546499426AF7D";
+        internal const string Preview29 = "53B21E4EFDD3B5F4AE5EF6A4E7ED0ABE917A968F999E8207167EB0E7747C3983";
+        internal const string Preview28 = "D14855A325EA2F90C2D5A4EEFA70B56A6B3503044AA743EA9E6D4CF0D0A29529"; // previews 27 and 28
+        internal const string Preview26 = "98FD60C3AC997402A4E58FEF469F6BD790066D3AC6E172C650928FFC75F4871C"; // previews 25 and 26
+        internal const string Preview24 = "E854C01075A3C1E5C96C72BF064323F59A53940C272D56BF6190547570097391";
+        internal const string Preview23 = "552F40D3B323201C953C3BE94F30404B0AD6212749A3F4B811245104900CB98E";
+        internal const string Preview22 = "778D53308D23F574966D046C421465DB9E72BA8834D83CF2B54A7EC43A99BD51";
+        internal const string Preview21 = "A5A222CBBC64146F2902E64B7D95C1B542BAA6C13682E8BB1C7FCF9FECC45FCF";
+        internal const string Preview20 = "8965293BF7BBE29C03760C2328B9BEE535FC171B59A9161380929955D986C70A";
+        internal const string Preview19 = "CBC9A5DF73E4BECC7D02B41195687F1142250B7C1B0E0E8CAFEC898F5332072A";
+        internal const string Preview18 = "B262052C388D1FE54A458DD56E081A9C586C6EF5CC79600FD2B1B24217E48524";
+        internal const string Preview17 = "C2A1ADBCF6AD1112339D759A227112E104DDE8CA3FB708D9FF93DDAB904492CB";
+        internal const string Preview16 = "B62035F8509263C2254304870BAE00DF1180DC2C42E2CFE2ACBD9338B61DF145";
+        internal const string Preview15 = "E312000C33A0696F97374E6AF8738B2501AC5C9F91A1931B3EFDC1072A629238";
+        internal const string Preview14 = "9A81C02C83777EED420D2F99E6EE440F07055B292FC9F1F8C5E129F758E3B89E";
+        internal const string LocalPreview14 = "63478540A62A821D902386874371B810B85E4CBBA4E9ED26C3444E68400332B9";
+        internal const string Preview13 = "C5FC12CD9FB7D8EA7DA6266ED68480B908AF580B85DBAD286427ACF48E4E408B";
+        internal const string LocalPreview13 = "F7021C52F17A3DADDE815C1D6266491483409D1BDB1C29745765AA50518DFF71";
+        internal const string Preview12 = "43ACCC0BE1996175A1787CC4F5C01BD2D09E653D80D904D566E52E9172C6041E";
+        internal const string LocalPreview12 = "23014D783DC11DC759E16E3788B048E9A51243B5B4549BB028BF3BE22E5AC75C";
+        internal const string Preview11 = "AE9C9DB190469264BA8F5A0908671B1455F23FA1A625B24A54D4459623EA43B5";
+        internal const string LocalPreview11 = "15CD66D8083ABE93B6D0470CF88799FE66E430796E3B30FD181F6F8A6018237A";
+        internal const string Preview10 = "98E0C056F99F34E20B69907E4AB7737D643F1A33ED5A5171F9CD901A69A740FD";
+        internal const string LocalPreview10 = "EE72BA4A1E32AEE33D9E939A1F9E9DBA214FE3DED92551BCA2C2E9644F630F93";
+        internal const string Preview9 = "B892F003351DB63BC24BC7A19EAE8318839ECCB86C2B23151FB8577C66409D24";
+        internal const string LocalPreview9 = "DDEEF5018E83C20419514383A1471A405A4DEE0849BA7B4073FC82AB27E40DFD";
+        internal const string Preview8 = "C53F04A6957C9AA4694F9507C5F7845F3E33B1A5B72FAD427C14B77999DE8B1C";
+        internal const string LocalPreview8 = "4DCFDD7F822F4D34D224D0F5024EC2AA86F998511C1F3A50909AF13C4AC5EF15";
+        // Previews 5 and 6 shipped the same sensor.
+        internal const string Preview6 = "376D92C5278841CBA84EB5A4261A70DA8AA846048C855E80CD73EC3F70171C8B";
+        internal const string LocalPreview6 = "376DE5041E1FB66CB08D298358ECDE67D84D98288ACF855C8A319649C9AE2E3E";
+        internal const string Preview4 = "D803E1152E64CA926E6EC46A05072FBCB4D54CCDEE7376AC5F61180B76A92C4C";
+        internal const string LocalPreview4 = "DC93296EA2319E9E6B07C012D18AE406A7D891BA6BDD2004342F196DE61FB9E9";
+        internal const string Release020 = "191B4C6A650108C1D25BDF14679DE6ADF624468D9F551787B8F277A256BAE3E8";
         internal const string BeforeRename = "C11396A1D444749C3116043F761670BE940A114232DE3938AD8C3DED26B395CB";
         internal const string BeforeIndirect = "BFD2A1E83B3AC299D644AA0CD49BC4E17D19C40568FC0F84ED7F7036B3102D14";
         const string V9 = "4B7EC47DEABFDDBEBC3A5068CC83ACA842001A224EA6FEAED736A1582E6F944C";
@@ -56,7 +106,20 @@ namespace SyPlay {
         static bool SupportsModes(string hash) {
             return hash!=null && (hash==PluginHash || hash==BeforeQueueReport ||
                 hash==BeforeCrossQueue || hash==BeforeQueueAlias || hash==BeforeQueueStamp ||
-                hash==BeforeContinuity || hash==BeforeIndirect || hash==BeforeRename);
+                hash==BeforeContinuity || hash==BeforeIndirect || hash==BeforeRename || hash==Release020 ||
+                hash==Preview2 || hash==LocalPreview2 ||
+                hash==Preview3 || hash==LocalPreview3 ||
+                hash==Preview4 || hash==LocalPreview4 ||
+                hash==Preview6 || hash==LocalPreview6 ||
+                hash==Preview7 || hash==LocalPreview7 ||
+                hash==Preview8 || hash==LocalPreview8 ||
+                hash==Preview9 || hash==LocalPreview9 ||
+                hash==Preview10 || hash==LocalPreview10 ||
+                hash==Preview41 || hash==Preview40 || hash==Preview38 || hash==Preview37 || hash==Preview36 || hash==Preview35 || hash==Preview34 || hash==Preview33 || hash==Preview32 || hash==Preview31 || hash==Preview30 || hash==Preview29 || hash==Preview28 || hash==Preview26 || hash==Preview24 || hash==Preview23 || hash==Preview22 || hash==Preview21 || hash==Preview20 || hash==Preview19 || hash==Preview18 || hash==Preview17 || hash==Preview16 || hash==Preview15 ||
+                hash==Preview14 || hash==LocalPreview14 ||
+                hash==Preview13 || hash==LocalPreview13 ||
+                hash==Preview12 || hash==LocalPreview12 ||
+                hash==Preview11 || hash==LocalPreview11);
         }
         static bool Current(string hash) {
             return hash==BeforeModes || SupportsModes(hash);

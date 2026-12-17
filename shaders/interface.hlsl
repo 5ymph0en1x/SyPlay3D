@@ -109,10 +109,17 @@ void CS_Under(uint3 id : SV_DispatchThreadID) {
     float known = Known[p].a;
     float3 whole = Whole[p].rgb;
     float4 found = 0.0;
-    if (known < 1.0)
-        // The nearest copy that knows something, completed by the next ones.
-        [loop] for (int level = 1; level < 12 && found.a < 0.99; ++level)
-            found += (1.0 - found.a) * Known.SampleLevel(Smooth, (p + 0.5) / size, level);
+    // Each coarser texel spans four times the area. Once a neighbourhood
+    // contains background, downweight broader footprints accordingly. This
+    // keeps distant colours from bleeding through newly uncovered HUD edges.
+    float weight = 1.0;
+    if (known < 1.0) {
+        [loop] for (int level = 1; level < 12; ++level) {
+            found += weight * Known.SampleLevel(Smooth, (p + 0.5) / size, level);
+            if (found.a > 0.0) weight *= 0.25;
+            if (weight <= found.a * 0.001) break;
+        }
+    }
     UnderOut[p] = float4(lerp(found.rgb / max(found.a, 1e-4), whole, known), 1.0);
 }
 

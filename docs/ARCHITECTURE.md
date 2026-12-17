@@ -4,7 +4,7 @@
 
 ```mermaid
 flowchart TD
-    G[Steam game · D3D11 or D3D12] --> C[ReShade capture add-on]
+    G[Game · D3D11 or D3D12] --> C[ReShade capture add-on]
     C -->|Shared GPU textures| R[D3D11 renderer]
     R --> D{Usable depth?}
     D -->|No| Flat[Flat image]
@@ -17,7 +17,13 @@ flowchart TD
     Flat --> P
     P --> O[Display]
     S -->|Distinct originals| L[Local AutoCalibrate profile]
+    S <-->|Interface map, depth recipe| M[Memory of the game]
+    M -.->|Where to look first| C
 ```
+
+## Where to start
+
+Follow one picture from the [draw counters](../src/addon/frame_watch.cpp) through the [D3D12 capture](../src/addon/addon_d3d12.cpp), [survey](../src/addon/depth_survey.h), [GPU bridge](../src/bridge/producer12.cpp) and [renderer](../src/apps/engine.cpp). The [capture tests](../tests/test_frame_watch.cpp) run without a game. The [build guide](BUILDING.md) includes focused commands and an off-screen GPU benchmark.
 
 ## Getting the right two textures
 
@@ -30,21 +36,46 @@ The [geometry check](../src/bridge/survey12.cpp) compares depth structure with v
 ## Two views, one interface
 
 1. [Colour conversion](../shaders/colour.hlsl) maps HDR input to the working SDR image. [Layer analysis](../src/core/layer_analysis.cpp) checks depth orientation and HUD blending.
-2. Where native layers are available, the renderer uses them. Otherwise the [embedded HUD detector](../shaders/embedded_hud.hlsl) checks strokes, shapes and local depth. Its temporal pass compares screen coordinates while neighbouring colours move. Four out of sixteen local probes must agree on one displacement. A coloured stroke needs three such movements and support from both stroke orientations. The per-pixel history costs four bytes per pixel, about 14.1 MiB at 2560 × 1440. Only current-frame pixels go back into the eyes.
+2. Where native layers are available, the renderer uses them. Otherwise the [embedded HUD detector](../shaders/embedded_hud.hlsl) checks strokes, shapes and local depth. Its temporal pass compares screen coordinates while neighbouring colours move. Four out of sixteen local probes must agree on one displacement. A coloured stroke needs three such movements and support from both stroke orientations. Filled gauges and icons are found by a second question, described under [Recognising an interface](#recognising-an-interface). Only current-frame pixels go back into the eyes.
 3. [NVIDIA interpolation](../src/relief/framegen.cpp) is an opt-in per-game experiment. When timing permits, it interpolates the colour and depth together before stereo projection. It can add latency. Keep the game's own frame generation disabled.
 4. [Relief](../shaders/relief.hlsl) computes disparity about the convergence plane and projects foreground and background. A single view cannot reveal the texture hidden behind an object. Reconstruction estimates those missing pixels. Coverage in each eye distinguishes invented pixels from visible surfaces.
 5. [AutoCorrect](../src/relief/autocorrect.cpp) checks these estimates before HUD composition. [Interface composition](../shaders/interface.hlsl) can put the reticle and [supported objective markers](../shaders/markers.hlsl) at estimated scene depths. It has no access to the game's world coordinates.
 6. [Packing](../shaders/pack.hlsl) produces frame packing, side-by-side, top-and-bottom or anaglyph. The optional [LeiaSR adapter](../src/apps/leia_sdk.cpp) uses the vendor weaver on compatible displays. Its integration has software coverage. Tracking and 2D recovery still need a real panel test.
 
-## Two different kinds of learning
+### Believing a depth between two proofs
 
-**[AutoCalibrate](../src/core/autocalibrate.cpp)** measures game-specific parameters from original scenes. It seeks 16 distinct usable views, with a ceiling of 60 samples. A repeat can advance the sample counter without adding a scene. The launcher stores preferences by Steam AppID. Profile files use the executable base name. A completed local profile lives in `captures/AutoCalibrate`. Retraining keeps the existing file until its replacement is ready. The [official list](../profiles/official.txt) binds each author-reviewed profile to an AppID, executable and SHA-256 digest. A successful local training run cannot grant an Official badge.
+A strict proof needs light, contours and motion. A doorway in the dark offers none of them. Between two strict proofs the D3D12 bridge keeps a [belief](../src/core/conviction.h) and asks two things of every pair of neighbouring originals.
+
+- **Continuity.** One movement of the eye has to explain where every surface went. A new point is legitimate if it was hidden behind something nearer or outside the frame.
+- **Coincidence.** When a contour sweeps over a point, depth and colour change in the same picture. A late depth changes afterwards. Each swept point is a ballot.
+
+Ballots add up like log likelihoods and fade over about a second. Belief never starts on its own: a strict proof must come first. A contradiction is not shown, and a lasting one ends the belief. Every displayed picture still carries its own colour, its own depth and a valid GPU receipt.
+
+The [witness](../src/core/witness.h) compares a depth with the same depth moved by one cell in four directions and turned upside down. Only the right place wins, in the dark and in fog as well. A [lineage](../src/addon/depth_lineage.h) follows the scene when a game rents another depth texture almost every picture, as long as a single one can be the scene.
+
+### Steady planes
+
+Temporal antialiasing moves the camera by a fraction of a pixel in each picture. Under a still colour, a pixel at the edge of a thin bar receives the depth of the bar, then of the wall. The [steady pass](../shaders/steady.hlsl) gives it to the plane found there most often. Where the picture moves, the edge drawn by the colours decides. A plane is kept only when the current depth has just found the other one of the pair. Run the engine with `--no-steady` to compare.
+
+### Recognising an interface
+
+A pixel that keeps its colour while the depth behind it changes is evidence of an interface. The [detector](../shaders/embedded_hud.hlsl) gathers that evidence per pixel and, in a map of 320 × 180 cells, where the interface usually is. In a sure cell a new digit is protected at once. The map only says where to look. What is protected always comes from the picture on screen. A [small rule](../src/relief/hud_route.h) decides whether a picture is separated, only observed or left alone, so a film or a native interface layer does not erase the map. Very transparent elements give too little evidence.
+
+## Three kinds of learning
+
+**[Game discovery](../src/launcher/Games.cs)** reads installed Steam manifests and scans additional game folders only after the user picks them. The two lists stay separate so a missing Steam manifest cannot turn a library into a loose executable scan. Detection reads file headers. Preparing or starting a folder game rechecks the EXE, architecture and protection markers. Launch uses the full path with shell execution disabled.
+
+Steam preferences and shortcuts keep the AppID and existing profiles retain their executable base name. For a folder game, the installation path identifies preferences and the selected EXE path identifies the shortcut, AutoCalibrate and AutoCorrect. Each key uses the first 128 bits of SHA-256 over the absolute, uppercased UTF-8 path. Moving the game changes its keys. The renderer accepts only `local-` followed by 32 uppercase hex digits with `--local-profile`. The real executable name still identifies the capture session.
+
+**[AutoCalibrate](../src/core/autocalibrate.cpp)** measures game-specific parameters from original scenes. It seeks 16 distinct usable views, with a ceiling of 60 samples. A repeat can advance the sample counter without adding a scene. A completed local profile lives in `captures/AutoCalibrate`. Retraining keeps the existing file until its replacement is ready. The [official list](../profiles/official.txt) binds each author-reviewed profile to an AppID, executable and SHA-256 digest. A successful local training run cannot grant an Official badge.
 
 **[AutoCorrect](../shaders/autocorrect.hlsl)** examines small reconstruction errors at most once per 125 ms on fresh originals. Its 16-entry GPU ring uses at most 384 × 216 samples per entry, 20.25 MiB in total. Its optical-flow session is independent of interpolation. A mobile track must agree in both directions and pass colour, depth, disparity, mask and consistency checks. With no compatible driver the policy uses fixed regions.
 
 Two axial estimates at radii 1 and 3 compete against an independent reference. The policy requires at least two probes, an average starting error of 24/255 and more than 30% estimated improvement. Three favourable observations in five may include isolated gaps. Contrary evidence breaks the chain. Two consecutive observations can suffice after a manual mark, for a known preference, or when both observations have four or more probes, average error at least 128/255 and gain at least 60%.
 
 Up to 16 trials can run at once. The full-resolution shader checks each pixel again, rejects HUD and covered pixels, blends in 25% steps and measures what was actually written. A transferred trial has to earn its next success at the destination. Ten measured successes earn one preference vote. On normal exit the engine saves changed votes under `captures/AutoCorrect`. No images, badge changes or display settings go into that file.
+
+**[The memory of a game](../src/core/learned_game.h)** keeps two hints from one session to the next: the interface map and the [depth recipe](../src/core/depth_recipe.h), which is the place, format and relative size of the depth that was believed. They live in `captures/Learned/<game>-<width>x<height>.sjlearn`, one file per game and picture size. A damaged file or one from another version is ignored. Reloaded cells start below the level at which they protect anything. The recipe tells the capture which candidate to examine first and gives it no vote. Without AutoCalibrate nothing is read or written. Retraining deletes the files of that game only. They contain no picture.
 
 ## Reading a session
 
@@ -54,6 +85,7 @@ Packaged builds use `%LOCALAPPDATA%\SyPlay3D`. If only the pre-0.2 data folder e
 | --- | --- |
 | `depth survey`, `stereo continuity` | Candidate selection, interrupted copies and GPU mismatches |
 | `Embedded HUD`, `stationary` | Total protected pixels and the subset found by the stationary-stroke pass in the numbered sample |
+| `Learned game`, `Depth recipe` | What was remembered at the start, and where the depth has just been found |
 | `flow`, `tracked`, `moved`, `transfers` | Tracking backend, matches, region changes and active trials that moved |
 | `candidates`, `trials`, `confirmed` | Region/class observations, trials started and preferences earned. Several observations can describe a single incident. |
 | `sparse`, `gain`, `waiting` | Too few probes, insufficient improvement or insufficient history |
@@ -64,3 +96,161 @@ Packaged builds use `%LOCALAPPDATA%\SyPlay3D`. If only the pre-0.2 data folder e
 **Ctrl + Alt + C** saves a local capture and marks an incident for two seconds of closer inspection. It cannot force a correction. With missing depth the report can end in `_flat.txt`. A sampled HUD measurement may predate the marked frame.
 
 The [pacer](../src/core/pacer.h) aims to pick up a completed frame close to refresh. Its two logged delays describe frame age at pickup and the wait from pickup to Windows' reported refresh. A Cyberpunk run at 24 Hz averaged 26.5 + 8.8 = 35.3 ms across 3,151 matched frames. This excludes the display's own processing and does not measure input-to-photon latency. A previous run used different settings and timing instrumentation, so it cannot isolate an improvement from any one change.
+
+## Projector recovery
+
+[Screen inventory](../src/apps/screen.cpp) has two different keys. The Windows interface ID selects an active output now. A SHA-256 digest of its complete EDID can match a saved profile to a new interface later. Each 128-byte block must pass its checksum. A missing extension, cloned desktop, duplicate fingerprint or incomplete identity prevents automatic matching. Two identical units connected one at a time can still advertise exactly the same bytes. An HDMI intermediary can also change the EDID.
+
+The launcher keeps `TargetEdid` alongside the game’s chosen format. A saved fingerprint takes precedence over an old port. The engine rechecks both keys at launch. An unavailable saved format stays unselected. The read-only command `sj3d_engine.exe --outputs --edid` appends the fingerprint or a dash to each inventory row. The original `--outputs` format is unchanged.
+
+### Opting one projector into automatic restoration
+
+Use this only for a secondary projector on an NVIDIA output with known working frame-packing timings. The launcher can recognize a display without permission to add timings. To approve restoration, put a local `FramePacking.json` beside `Library.json`. Use the final column of the projector’s inventory row for `Edid`. Set each flag only for a timing already verified on that link. The placeholder below deliberately cannot match.
+
+```json
+{
+  "Edid": "REPLACE_WITH_THE_64_UPPERCASE_HEX_DIGITS",
+  "PreviousIds": [],
+  "Restore1080p24": true,
+  "Restore720p50": false
+}
+```
+
+`PreviousIds` is optional. It accepts decimal interface IDs as strings to associate profiles from older releases with this fingerprint. Only list IDs independently confirmed to belong to the same display. Remove the file and reopen SyPlay3D to disable automatic restoration. Timings already saved in the driver remain available. Neither the file nor a real fingerprint ships in a release.
+
+At startup, on refresh and after a debounced idle display change, the [launcher](../src/launcher/Runtime.cs) checks the approved modes against the raw driver list. It sends at most one restoration request per launcher run. Repeated driver notifications cannot trigger another trial. The native helper refuses the primary display, ambiguous identities, an active engine and an outstanding desktop loan. It repeats discovery before each missing timing, records the previous desktop, asks NVIDIA to test and save the mode on this output, ends the trial and verifies the desktop and mode list. Failure stops the sequence. A pending desktop recovery note survives an interrupted trial.
+
+| Authorized format | Driver timing | Automatic creation |
+| --- | --- | --- |
+| 1080p per eye | 1920 × 2205 at 24 Hz | Only with `Restore1080p24` |
+| 720p per eye | 1280 × 1470 at 50 Hz | Only with `Restore720p50` |
+| 720p per eye at 60 Hz | 1280 × 1470 at 60 Hz | Never |
+
+## Contracts for capture changes
+
+| Boundary | Invariant and failure behaviour |
+| --- | --- |
+| A draw inside a D3D12 bundle | Save the work of each writing draw at record time. Preserve the actual direct vertex count, indirect count and depth comparison votes. A final read-only pipeline cannot erase preceding writers. Replay against the caller's bound depth. An explicit pipeline change persists on the parent. |
+| A second direct queue | Each candidate carries its own writer queue, depth resource and optional stamp. One foreign source per submission. A stamp can authenticate only its own saved copy. A mixed writer, uncertain order or missing required proof excludes that candidate. |
+| Survey selection | Each candidate has a parallel texture. A selected index must resolve to the same token, depth resource, site and orientation. Never retain track pointers over a survey mutation. A forgotten token cannot validate a new resource at the same address. |
+| Missing copy | A brief gap may hold a complete verified pair. Recovery never combines new colour with stale depth. A private probe cannot become a displayed frame. |
+| Several windows | Rank visible foreground windows above background, tool and hidden windows. A challenger needs three presentations at most 250 ms apart. An incumbent expires after one second. A handover discards mixed evidence. |
+| Submission contention | A writer on another thread can trigger a wait until 0.3 ms after the recorded touch. The diary reports actual count, total and maximum duration. Scheduling can make observed waits longer. |
+| ReShade log | Errors and other messages have separate 128-entry rings and independent limits of 16 admissions per second. Repeat suppression expires after five seconds for errors and thirty for other levels. The host callback runs outside the lock. |
+
+### Reading a depth loss
+
+After five seconds of flat frames the renderer requests a diary. Persistent losses are sampled again at intervals of at least fifteen seconds. The launcher shows a short reason in the existing status area. The engine journal includes the machine-readable code and the survey summary. The next actual stereo frame clears the warning.
+
+| Code | Interpretation |
+| --- | --- |
+| NO_SCENE | No sufficiently active scene-shaped depth was observed. This includes menus. It does not establish how the game generated its depth. |
+| INACCESSIBLE | A depth candidate could not be copied or failed a capture eligibility check. Inspect format, samples, arrays, mip levels and queue exclusions. |
+| UNSAFE_STATE | The resource state was uncertain. A speculative transition could damage the game's rendering. |
+| CHECKING | A plausible candidate is waiting for geometry checks. |
+| MISALIGNED | All current candidates failed the image alignment test. |
+| INTERRUPTED | A previously available path or recorded scene was lost. |
+
+D3D12 requires an eligible depth-stencil texture, one 2D slice, one mip and 1, 2, 4 or 8 samples. A title whose only depth is written through a compute UAV without a usable depth-stencil view is outside this capture path. The same applies to array-only D3D12 depth. No profile can turn one of these resources into a supported view.
+
+## Competing depth surfaces
+
+The D3D12 survey considers up to four otherwise eligible foreign candidates in draw-score order. The primary gets a small ranking preference. Three consistent geometry measurements are required for each foreign surface. Votes belong to the resource, writer queue, capture site and depth convention. A changed route starts over. Resource destruction, output changes and a failed GPU receipt invalidate evidence.
+
+A challenger that needs a different GPU source gets a private measurement on its own turn. The renderer keeps its last complete pair while the private slot stays unavailable to readers until the fence completes. A later selection uses fresh colour and depth. The bridge never combines the winner's texture with the challenger's proof.
+
+An established route normally gets a new probe after 850 ms. Fewer than 100 edges, a HUD covering at least half the grid or an ambiguous orientation do not by themselves contradict it. A weak result brings the next probe forward. Only a positive observation renews the 1.8 s trust window. A short [continuity allowance](#depth-signals) can keep the active route available at that deadline. After expiry the route has to earn three votes again, even if it is now the sole local primary.
+
+On the first clear mismatch, the active route stops supplying depth. A validated rival that outranks the previous score can win immediately. A weaker rival waits for confirmation even if it also has three positive votes. Otherwise the sensor can check the original route privately within 95 ms of the last delivered pair. A positive result in the same orientation restores that route. A second mismatch, a changed orientation or an expired deadline cancels this shortcut. A separate two-picture allowance covers missing copies within the same time limit. The sensor never attaches old depth to fresh colour.
+
+The [optional score channel](../src/bridge/geometry_log.h) is separate from the picture bridge and the pass diary. The add-on sends numeric results for every completed D3D12 probe, including private challengers. A 512-entry ring separates the render thread from file I/O. The engine filters by connection generation, reports overruns and writes `Depth geometry` lines to `engine.log`. Older add-ons can still deliver pictures without this channel.
+
+- `#` identifies a route for this capture device. `primary` indicates draw ranking. `selected` is the chosen route at submission, with zero meaning none. Picture number and elapsed milliseconds identify the original measurement.
+- `upright` and `flip` are raw edge matches. `alignment` smooths accepted matches with a weight of 0.35 on each new score. The state and bounded vote counts describe the result after evaluation. An expired token only has raw evidence.
+- A candidate discarded before measurement has no geometry score. An invalid GPU receipt also discards its probe. Use the depth survey or a manual capture for submission details.
+
+### Replaying a decision
+
+[DepthVotes](../src/core/depth_votes.h) is shared by the D3D12 survey and the [offline reader](../src/apps/decision_replay.h). Each track keeps at most five vote deadlines. Three matching observations are always required for acquisition. A new source, a changed orientation and a hard loss require consecutive votes. Only a previously validated route that reached its trust deadline while uncertain starts the wider window. This clears every old vote. A neutral observation occupies a slot only with sufficient edges, less than half HUD coverage and a finite lead in the same orientation. It contributes no vote and cannot renew trust. A contradiction or an unusable reading closes that wider window. No capture, ranking, shader or presentation pass was added.
+
+Replay compares three, four and five slots on the same recorded sequence. Each confirmation needs three positive probes within 1.8 seconds. The 95 ms private recheck has its own existing contract and is excluded. The reader keeps separate histories per session, route, size and capture site. It discards pending history across broken records, missed measurements, backwards timestamps and duplicate or out-of-order pictures. An early decision followed by a negative vote or a sign reversal before the recorded confirmation is flagged.
+
+V1 contributes the original positive and negative counters. V2 supplies evidence directly. The sensor writes the existing monotonic probe submission tick into V2 journal lines. For older journals the reader subtracts probe age from the whole-second write time and keeps submission order. Legacy timing is approximate. Submission and evaluation can differ by GPU readback time.
+
+The first decision is an index into a fixed probe sequence. A live decision changes which probes run next. The log lacks full textures, per-tile scores and discarded GPU receipts. Replay cannot establish visual correctness or predict a new percentage of stereo frames. The original DXGI interruption counters describe only interruptions followed by a return to stereo.
+
+### Saving a competing surface early
+
+Hellraiser sometimes clears a second full-size DSV, draws into it and sends both planes straight to shader read on the same list. By the time the renderer asks about the surface, its memory may already have been reused. When the survey sees competing candidates that need a receipt, it arms the next eight source pictures for an earlier checkpoint. The existing per-device backup budget of 192 MiB still applies.
+
+The [recorder](../src/addon/addon_d3d12.cpp) requires a same-list clear, a depth-writing draw with a writable DSV and an unambiguous exit from depth write into combined pixel and non-pixel shader read. ReShade omits the plane index. A two-plane format needs two matching transitions. One anonymous transition is insufficient. A conflicting transition, a clear or an alias cancels the pending checkpoint. Outside render passes the next safe command can save plane zero and restore its read state. A later write invalidates that copy. The exact writer queue, submission order and GPU stamp remain mandatory. A failed stamp cannot cast a vote.
+
+### Regional and adaptive evidence
+
+The [edge pass](../src/core/layer_analysis.cpp) also sums the existing 320 × 180 probe into four columns and three rows. It needs no additional readback. A cell needs at least 16 edges, a match of 0.30 and a lead of 0.16 over the opposite orientation. The original global vote still wins when available. The [D3D12 survey](../src/addon/depth_confidence.h) can accept a weaker overall match only if all of the following hold.
+
+- At least three cells across two rows and two columns agree. No strong cell points the other way. Supporting cells contain at least a quarter of all edges.
+- At least eight of the original 16 × 16 tiles agree and outnumber opponents at least three to one. The global orientation lead reaches 0.08. The 100-edge minimum and 50% HUD exclusion still apply.
+- The match clears a regional floor of 0.18 at startup. A new route still requires three independent positive probes. Regional decisions get another measurement after 250 ms when a probe slot is available.
+
+Each tracked route in this game session keeps two rolling sets of up to 16 distinct, globally validated scene signatures, one below 1,200 edges and one at or above it. After three references in a set, the floor is half its lower quartile, bounded to 0.14–0.22. Neither regional matches nor repeated signatures train this distribution. Changing orientation clears both sets. Replacing a writer or destroying a route discards its history. No reference data is persisted to a game profile.
+
+The optional V2 score channel appends `regions`, `evidence`, `regional floor`, `anchors` and `early`. The two hexadecimal masks give upright and inverted support in depth coordinates. Bit zero denotes the top left cell and bit eleven the bottom right. `early 1` identifies a probe of the earlier stamped copy. The engine can still consume V1 scores from an older sensor.
+
+## Depth lifecycle
+
+The D3D12 sensor sends a separate, optional stream of numerical observations to the engine. A device-local `R` number is assigned at resource creation. `born` is the monotonic tick of that callback in milliseconds. Destroying a watched resource emits a final record. The next allocation gets a fresh number even if the driver reuses the address. A survey token such as `#1` identifies a candidate route and can restart on reset. A `Q` number identifies a queue while it lives. Zero means unavailable, including exhaustion of the 16 queue slots. Neither handles nor image data enter this stream.
+
+The trigger is the first successfully presented flat original after a depth-bearing original. Private probes, busy slots, generated midpoints and held pairs cannot trigger it. An in-game menu can. The sensor does not know which scene the player intended to view.
+
+- Find `Depth lifecycle: loss` and `recovery`. The two `shown` numbers identify the first flat and first restored originals. `interval_ms` measures successive loss onsets. `duration_ms` measures time to recovery. Log prefixes show flush time, so use `tick` for timing.
+- Match `picture` with `Depth geometry`. The `result-for` number identifies the earlier probe that just completed. Check `selected`, `probe` and the delivery status separately. A queued depth copy can still fail its receipt later. `GPU ok/bad` gives cumulative counts and `last-bad-picture` identifies the most recently rejected receipt.
+- Compare `R`, draw counts, indirect draws, vertices, clear values, lost draws and partial clears across the transition. A stable number proves only that the resource survived. Multiple passes can reuse one allocation. An alias barrier alone cannot prove a particular texture was overwritten.
+- The five serials in `clear/write/copy/alias/last` are command list submissions within that picture. Compare them with `colour`, the back buffer submission. Zero means there was no surviving observation. Compare the cut's draw count and stamp with the requested `expected` stamp. `armed` describes the backup at inspection time. The flag alone cannot establish that the copy succeeded.
+- The sensor reports up to four resources, prioritising the primary and last published depth, then the existing candidate order. A candidate may have no geometric score. `excluded` is a bit mask for missing queue (1), other queue (2), dimension (4), array (8), mips (16), samples (32), flags (64) and format (128). Queue refusals also carry the specific reason.
+
+The mapping and the engine history each hold 512 records. The engine samples up to 1.5 seconds before a loss, the outage itself and 0.5 seconds after recovery. It retains extra detail at both transitions and around delayed negative feedback. A burst limit of 48 entries per ten seconds bounds output. Check for `channel missed`, `history overrun`, `rate limited` and `still open` before drawing conclusions. A sensor from an earlier preview can still supply geometry scores independently.
+
+## Depth signals
+
+`Depth signals` is an optional D3D12 diagnostic stream. Match `picture` and the candidate number to `Depth geometry`, then use `R` to find the resource in `Depth lifecycle`. The time is the monotonic tick of the submission. A row is reported one original later, or flushed with a missing neighbour. The live sensor computes contrast and depth continuity as soon as the current readback clears its GPU receipt. The later colour comparison remains diagnostic. A missing grid leaves the existing geometry test in charge.
+
+### Conditional continuity
+
+A low score on a dim contour can mean poor visibility. The sensor checks the colour change at depth boundaries against both the surrounding pixels and the scene average. A weak match must lead in the established orientation by at least 0.04, reach 0.06 and face no strong opposing region. The [contrast check](../src/addon/depth_confidence.h) needs at least 64 visible boundaries covering half the depth edges, a jump of 6 to under 24 RGB levels, at least twice the scene average, and relative sharpness of at least 0.16. The normal edge-count and HUD exclusions apply.
+
+On an active, previously validated route this becomes `evidence continuity` only if at least 95% of the depth samples agree and 60% of the boundaries persist from the immediately preceding original. It is a neutral reading. It never acquires a route, teaches a threshold, restores a suspended source or refreshes the last positive vote. It can cover 250 ms from the reading, capped at 500 ms beyond the normal 1.8 s deadline. Missing or older references cannot renew it. Each eye still receives fresh matching colour and depth.
+
+After a rejection the sensor may check a previously proven source again after 125 ms for up to three seconds after the last positive evidence. This includes a new tracking number for the same live texture, writer, site and Z convention. Previous votes stay with the original number. A featureless image with weak geometry blocks continuity and accelerated retries. The normal probe slot limit, competing sources, GPU receipts and the global 60 ms throttle still apply.
+
+### Offline comparison
+
+Run `sj3d_decisions --details engine.log`. [Signal replay](../src/apps/signal_replay.h) joins the separate streams by session, picture, monotonic tick and token. It applies the logged spatial evidence twice through the live track logic, with and without the new constraints. Check baseline trust differences before interpreting extra probes. A lifecycle record must identify the texture lifetime and queue for a cross-token retry estimate. The tool reports eligibility, not hypothetical scores in unsampled gaps. It uses recorded probe times, rounded measurements and assumes continued delivery on the same route during a simulated extension. Older logs can lack observations. Masked edges in a three-colour comparison can reduce the logged support count, so replay can be more conservative than the live decision. The temporal scores themselves never influence validation.
+
+### Sampling cost
+
+The ordinary probes can be 850 ms apart. Sampling two of them would be a poor way to test a one-picture lag. Instead, a small compute pass reads the colour and a depth snapshot already prepared for publication or a joined cross-queue probe. It observes 160 × 90 points, resolves MSAA to the nearest sample and masks native alpha when available. It cannot see embedded HUD as a separate layer. During flat output it can still collect adjacent colour. A local private candidate with no matching readable snapshot has no diagnostic depth report.
+
+The pass uses a separate descriptor heap and four asynchronous slots. It runs on eligible submissions starting with a probe and stops after 1.5 s without another. Each grid is 115,200 bytes. The existing completion fence and stamp receipts gate CPU access. A bad receipt invalidates the slot and the comparison history. A busy observer skips work. No new fence wait or full-size texture is needed. Only numbers enter the dedicated shared log. Older engines and sensors retain the previous picture, geometry and lifecycle protocols.
+
+### Reading a row
+
+- **Depth alone.** `occupied` is the fraction of samples with finite non-clear depth after normalising reversed Z. `reference` and `dt_ms` identify the comparison picture. Prefer the previous original. A preceding probe up to 1.5 s old can supply a depth reference during a gap. Both require the same session, resource, route, orientation and dimensions. `overlap` counts valid pairs where at least one sample is non-clear. `stable` gives the fraction agreeing within 5% of the larger value. `retained` is the fraction of current boundaries found at the same position, axis and direction. Camera motion can lower both numbers. A static empty buffer offers no confirmation.
+- **Contrast.** `luma` is mean encoded brightness on a 0–255 scale. `contrast` is the average maximum RGB channel difference over adjacent samples. `at-edges` measures that difference along depth boundaries. `relative` expresses local edge sharpness relative to neighbouring changes. A sharp but dim contour can retain a strong relative response while the absolute colour match falls. These are clipped code values, including for HDR.
+- **Time.** `colour[-1/0/+1]` scores each available colour against the **same centre depth edges**. The first score uses the previous original, the middle uses the current original and the last uses the next. A neighbour must have an adjacent picture ID in the same view and be within 100 ms. `compared` counts edges shared after masking. The three scores use the same positions and orientation. These lower-resolution scores have their own scale. Compare them to each other. A repeated lead on moving contours warrants investigation. A tie, cut or single high value cannot establish a timing fault.
+
+`NA` marks unavailable evidence, including fewer than 32 valid depth pairs for stability or 12 usable contours for colour matching. Missing pictures are never filled with the nearest probe. A nonzero `Depth signals: ... records missed` count reports a reader overrun. Existing logs cannot reconstruct these measurements.
+
+## In-game frame generation
+
+The launcher reads explicit DLSS, FSR or XeSS frame-generation switches from matching Unreal `GameUserSettings.ini` files for `*-Win64-Shipping.exe`. The setting may be dormant. This check is read-only and does not change the player's SyPlay3D interpolation preference.
+
+The [runtime detector](../src/apps/game_framegen.h) compares increments in D3D12 presentations without a draw to new submissions over successive reporting windows. It waits for scene depth, at least 24 sent pictures per window and three consistent windows near one, two or three extra presentations per original. Two consecutive windows with at least 20% flat pictures raise a depth-loss warning. Two windows outside those cadence bands clear the signal. Counter resets discard old evidence. Repetition alone cannot identify a vendor or prove causality. The detector has no authority over depth selection.
+
+## AutoBudget
+
+The [policy](../src/core/auto_budget.h) uses completed timestamp queries from an eight-slot ring. Six additional markers bracket depth setup, disparity, matte and the two eyes. The outer measurement includes the rest of rendering. These passes do not account for the game itself. Disjoint, missing and out-of-order results are ignored. WARP keeps full quality.
+
+Twelve consecutive eligible timings above 85% of the display period, with matte and eyes above 30%, enable economy mode. Ninety below 65% restore full quality. Old in-flight timings cannot immediately reverse the change. The two eyes always use one decision. Flat frames never train the controller.
+
+The [renderer](../src/relief/relief.cpp) keeps the same disparity and convergence. Economy mode reduces the matte radius from three pixels to two and uses horizontal background reconstruction instead of fitting a slope. Each eye searches the required positive and negative half-displacements separately plus support for the matte and rounding. Narrowing that search below the surface displacement can create a hole. Run the two-eye regression cases before changing the bound. The engine option `--full-quality` keeps full edge processing for comparisons.

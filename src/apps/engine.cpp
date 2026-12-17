@@ -20,19 +20,35 @@
 #include <vector>
 
 #include "apps/args.h"
+#include "apps/grid_diagnostics.h"
 #include "apps/calibration_display.h"
+#include "apps/flat_capture.h"
 #include "apps/leia_output.h"
 #include "apps/live_calibration.h"
+#include "apps/relief_share.h"
 #include "apps/screen.h"
 #include "apps/stable_depth.h"
+#include "apps/game_framegen.h"
 #include "bridge/consumer.h"
+#include "bridge/depth_lifecycle_log.h"
+#include "bridge/route_trace.h"
+#include "core/relief_scanner.h"
+#include "bridge/surface_channel.h"
+#include "apps/bubble_lab_panel.h"
 #include "core/capture.h"
+#include "core/auto_budget.h"
 #include "core/layout.h"
 #include "core/pacer.h"
 #include "core/profile.h"
 #include "relief/autocorrect.h"
+#ifdef SJ3D_CUDA_GAPS
+#include "relief/cuda_gap.h"
+#endif
 #include "relief/colour.h"
 #include "relief/embedded_hud.h"
+#include "relief/hud_route.h"
+#include "apps/learned_memory.h"
+#include "bridge/recipe_channel.h"
 #include "relief/framegen.h"
 #include "relief/interface.h"
 #include "relief/layers.h"
@@ -70,12 +86,32 @@ public:
             check(device->CreateQuery(&clock, &s.clock), "timer query");
             check(device->CreateQuery(&stamp, &s.begin), "timer query");
             check(device->CreateQuery(&stamp, &s.end), "timer query");
+            for (auto& marker:s.markers)
+                if (FAILED(device->CreateQuery(&stamp,&marker))) detailed_=false;
         }
     }
-    void begin(ID3D11DeviceContext* ctx, bool scene) {
+    const ReliefRenderer::Markers* markers() const {
+        const auto& s=sets_[next_];
+        return detailed_ && s.scene ? &s.markers : nullptr;
+    }
+    bool economy() const { return budget_.light(); }
+    std::string report() const {
+        if (!measured_) return "GPU passes: no completed stereo timestamps";
+        char text[320];
+        std::snprintf(text,sizeof text,
+            "GPU passes: %s, %llu samples, mean ms setup %.3f, disparity %.3f, matte %.3f, left %.3f, right %.3f, transitions %u",
+            economy()?"economy":"full",static_cast<unsigned long long>(measured_),
+            totals_[0]/measured_,totals_[1]/measured_,totals_[2]/measured_,totals_[3]/measured_,
+            totals_[4]/measured_,changes_);
+        return text;
+    }
+    void begin(ID3D11DeviceContext* ctx, bool scene,double period,bool adapt) {
         Set& s = sets_[next_];
         if (s.pending) collect(ctx, s);
         s.scene = scene;
+        s.period=period;
+        s.adapt=adapt;
+        s.light=economy();
         ctx->Begin(s.clock.Get());
         ctx->End(s.begin.Get());
     }
@@ -92,6 +128,9 @@ public:
         sum_ = recent_ = 0;
         count_ = 0;
         samples_ = 0;
+        totals_={};
+        measured_=changes_=0;
+        budget_.reset();
         for (auto& s : sets_) s.scene = false;
     }
 
@@ -99,8 +138,15 @@ private:
     static constexpr int kSets = 8;
     struct Set {
         ComPtr<ID3D11Query> clock, begin, end;
-        bool pending = false, scene = false;
+        ReliefRenderer::Markers markers;
+        double period=0;
+        bool pending = false, scene = false, adapt=false, light=false;
     };
+    AutoBudget budget_;
+    bool detailed_=true;
+    std::array<double,5> totals_{};
+    uint64_t measured_=0;
+    unsigned changes_=0;
     void collect(ID3D11DeviceContext* ctx, Set& s) {
         D3D11_QUERY_DATA_TIMESTAMP_DISJOINT clock;
         UINT64 a = 0, b = 0;
@@ -114,6 +160,24 @@ private:
         const double ms = double(b - a) * 1000.0 / double(clock.Frequency);
         sum_ += ms;
         ++count_;
+        if (s.scene && detailed_) {
+            UINT64 marks[6]={};
+            bool valid=true;
+            for (size_t i=0;i<6;++i) {
+                if (ctx->GetData(s.markers[i].Get(),&marks[i],sizeof(UINT64),flags)!=S_OK ||
+                    marks[i]<(i?marks[i-1]:a) || marks[i]>b) { valid=false; break; }
+            }
+            if (valid) {
+                ++measured_;
+                const double tick=1000.0/double(clock.Frequency);
+                for (size_t i=0;i<5;++i) totals_[i]+=double(marks[i+1]-marks[i])*tick;
+                // Eight frames can still be in flight when the policy changes.
+                if (s.adapt && s.light==economy()) {
+                    budget_.observe(ms,double(marks[5]-marks[2])*tick,s.period);
+                    if (s.light!=economy()) ++changes_;
+                }
+            }
+        }
         // A single slow picture (a shader reload, for instance) cannot set
         // the budget for the following ones. Flat pictures never set it.
         if (s.scene) {
@@ -219,6 +283,8 @@ struct Controls {
     HdrSettings hdr;
     bool hud_in_relief = false;   // H: left in the picture, as the game drew it
     Signal signal = Signal::Sbs1080;
+    bool full_quality = false;
+    bool cuda_gaps = false;
     bool leia = false;         // display-dependent output, never a fixed HDMI timing
     bool flat = false;         // 0: the plain picture in both eyes
     bool changed = true;       // redraw even without a new picture
@@ -361,7 +427,24 @@ struct Stage {
     std::optional<LayerAnalysis> layer_sample;
     LayerChoice applied_layers;
     std::unique_ptr<EmbeddedHud> embedded;
+    LearnedMemory* lessons = nullptr;       // of the game being shown
     std::unique_ptr<AutoCorrect> autocorrect;
+    bool steady = true;
+#ifdef SJ3D_CUDA_GAPS
+    std::unique_ptr<CudaGap> gaps;
+    unsigned gap_pairs = 0;
+    bool last_gap = false;
+    void start_gaps() {
+        gaps.reset();
+        if (!controls.cuda_gaps || gpu.warp) return;
+        try {
+            gaps = std::make_unique<CudaGap>(gpu.device.Get(), shaders);
+            journal("CUDA stereo: ready on the rendering adapter");
+        } catch (const std::exception& e) {
+            journal("CUDA stereo unavailable: %s", e.what());
+        }
+    }
+#endif
     std::filesystem::path correction_file;
     double frame_budget = 1000.0 / 60;
     bool embedded_failed = false;
@@ -404,6 +487,7 @@ struct Stage {
           packer(std::make_unique<Packer>(gpu.device.Get(), shaders)),
           timer(gpu.device.Get()),
           signal(first) {
+        if (controls.relief.bubbles) relief->prepare_bubbles();
         ComPtr<IDXGIDevice> dxgi;
         ComPtr<IDXGIAdapter> card;
         ComPtr<IDXGIFactory2> factory;
@@ -432,6 +516,9 @@ struct Stage {
             leia = std::make_unique<LeiaOutput>(std::move(device), gpu.ctx.Get(), window, panel->place);
         can_present = chain->GetFrameLatencyWaitableObject();
         if (!can_present) throw GpuError("no frame latency waitable object");
+#ifdef SJ3D_CUDA_GAPS
+        start_gaps();
+#endif
     }
     ~Stage() {
         if (can_present) CloseHandle(can_present);
@@ -496,6 +583,7 @@ struct Stage {
         stamp = now;
         try {
             auto r = std::make_unique<ReliefRenderer>(gpu.device.Get(), shaders);
+            if (controls.relief.bubbles) r->prepare_bubbles();
             auto p = std::make_unique<Packer>(gpu.device.Get(), shaders);
             auto h = std::make_unique<InterfaceLayer>(gpu.device.Get(), shaders);
             auto probe = std::make_unique<LayerProbe>(gpu.device.Get(), shaders);
@@ -504,6 +592,7 @@ struct Stage {
             if (generator) generator = std::make_unique<FrameGenerator>(gpu.device.Get(), shaders);
             reset_history();
             embedded.reset();
+            if (lessons) lessons->detach();
             embedded_failed = false;
             relief = std::move(r);
             packer = std::move(p);
@@ -512,6 +601,9 @@ struct Stage {
             layer_reports = 0;
             colour = std::move(c);
             if (autocorrect) start_corrections(correction_file);
+#ifdef SJ3D_CUDA_GAPS
+            start_gaps();
+#endif
             std::printf("shaders reloaded\n");
             return true;
         } catch (const GpuError& e) {
@@ -544,16 +636,15 @@ struct Stage {
         const int64_t now = qpc();
         const double since = double(now - last_draw) / qpc_per_ms();
         last_draw = now;
-        // A flat picture has no distances to follow.
+        // A missing map pauses convergence. Flat slots may have stale bytes.
         ReliefSettings s = settings;
-        s.follow = s.follow && !frame.info.flat;
         if (since > 500.0) relief->restart();
         auto* scene = apart ? clean : whole;
-        auto* z = frame.depth.Get();
+        auto* z = frame.info.flat ? nullptr : frame.depth.Get();
         bool linear_hud=false;
         applied_layers={};
         layer_sample.reset();
-        if (layers && z && !frame.info.flat && s.relief>0) {
+        if (layers && z && !frame.info.flat && !s.excluded_region && s.relief>0) {
             const auto prior=layers->choice();
             try {
                 const auto source=!apart ? LayerSource::Composite :
@@ -579,22 +670,36 @@ struct Stage {
                 if (embedded) embedded->reset();
             }
         }
-        const bool infer = !apart && !controls.hud_in_relief && !frame.info.flat &&
-                           z && s.relief > 0 && !embedded_failed;
-        if (infer) {
+        const auto route = hud_route(apart,native_reported,!controls.hud_in_relief && !embedded_failed,
+                                     !frame.info.flat && !s.excluded_region && z && s.relief > 0);
+        const bool infer = route.separate, detect = route.separate || route.observe;
+        const auto remember = [&](EmbeddedHud* eyes) {
+            if (lessons && lessons->picture(eyes,frame.width,frame.height))
+                journal("Learned game: %u interface cells, %s depth recipe",lessons->hud().count(1),
+                        lessons->recipe().valid() ? "a" : "no");
+        };
+        if (!detect) remember(nullptr);
+        if (detect) {
             try {
                 if (!embedded) {
                     embedded = std::make_unique<EmbeddedHud>(gpu.device.Get(),shaders);
                     journal("Embedded HUD: analysing composited images");
                 }
-                if (since > 150) embedded->reset();
-                scene = embedded->separate(gpu.ctx.Get(),whole,z,layout.reversed,frame.info.frame_id);
+                if (since > 2000) embedded->reset();
+                remember(embedded.get());
+                // A flat picture still tells what stays still on the screen.
+                if (infer) scene = embedded->separate(gpu.ctx.Get(),whole,z,layout.reversed,frame.info.frame_id);
+                else embedded->observe(gpu.ctx.Get(),whole,frame.info.frame_id);
             } catch (const GpuError& e) {
                 embedded_failed = true;
                 embedded.reset();
                 journal("Embedded HUD disabled: %s",e.what());
             }
         } else if (embedded) embedded->reset();
+        if (lessons) {
+            lessons->tick(gpu.ctx.Get(),embedded.get(),double(now)/qpc_per_ms());
+            if (const auto why=lessons->trouble(); !why.empty()) journal("Learned game not saved: %s",why.c_str());
+        }
         const bool protected_hud = infer && embedded;
         // Only a newly acquired original may advance the history. Repaints,
         // captures and the second presentation of B must never feed back.
@@ -625,13 +730,48 @@ struct Stage {
                 }
             }
         }
-        relief->render(gpu.ctx.Get(), scene, z, layout, s, float(since));
+        s.economy=timer.economy() && s.two_layers && !s.fixed_point;
+        // A generated midpoint has no independent capture or source time.
+        // Keep both halves of a generated pair on the same legacy path.
+        s.bubbles = s.bubbles && !generator;
+        if(applied_layers.flip_y || !s.bubbles || frame.info.flat || !z)s.surfaces=nullptr;
+        // Use the same unaltered guide on either side of an exclusion.
+        // Toggling embedded HUD separation must not restart all 12 regions.
+        const unsigned source_kind = unsigned(space)*4 +
+            (apart ? (frame.clean ? 1u : 2u) : protected_hud && !s.regional ? 3u : 0u);
+        // A generated picture sits between two trembles: it has none of its own.
+        s.steady = steady && !generator;
+        relief->render(gpu.ctx.Get(), scene, z, layout, s, float(since),timer.markers(),
+                       {frame.info.frame_id, double(frame.info.qpc)/qpc_per_ms(),source_kind,original},
+                       s.regional && !apart ? whole : nullptr);
+#ifdef SJ3D_CUDA_GAPS
+        // Only refine a protected stereo pair. Keep the same path for both
+        // halves of a frame-generation sequence. AutoCorrect observes the
+        // result and remains the last repair before HUD composition.
+        bool refined = false;
+        if (gaps && !generator && z && !s.excluded_region && !frame.info.flat && !controls.flat && s.relief > 0 &&
+            s.two_layers && !s.fixed_point && !s.economy && !controls.hud_in_relief &&
+            (apart || protected_hud)) {
+            try {
+                gaps->process(gpu.ctx.Get(), *relief, s,
+                              protected_hud ? embedded->scene().srv.Get() : nullptr);
+                refined = true;
+                if (++gap_pairs == 1) journal("CUDA stereo: first pair processed");
+            } catch (const std::exception& e) {
+                gpu.ctx->ClearState();
+                gaps.reset();
+                journal("CUDA stereo disabled: %s", e.what());
+            }
+        }
+        if (last_gap != refined && autocorrect) autocorrect->reset();
+        last_gap = refined;
+#endif
         if (autocorrect) {
-            if (!z || frame.info.flat || s.relief <= 0 || !s.two_layers || s.fixed_point ||
+            if (!z || frame.info.flat || s.excluded_region || s.relief <= 0 || !s.two_layers || s.fixed_point ||
                 controls.hud_in_relief || (!apart && !protected_hud)) {
                 autocorrect->reset();
             } else try {
-                const unsigned kind = unsigned(space)*16 + (layout.reversed ? 8u : 0u) +
+                const unsigned kind = (s.economy?256u:0u) + unsigned(space)*16 + (layout.reversed ? 8u : 0u) +
                     (applied_layers.flip_y ? 4u : 0u) + (apart ? (frame.clean ? 1u : 2u) : 0u);
                 autocorrect->process(gpu.ctx.Get(),
                     {whole, z, protected_hud ? embedded->scene().srv.Get() : nullptr,
@@ -683,7 +823,9 @@ struct Stage {
         check(gpu.device->CreateRenderTargetView(back.Get(), &view, &target), "target");
         if (frame) {
             if (refresh_pair) {
-                timer.begin(gpu.ctx.Get(), !frame->info.flat && settings.relief > 0);
+                timer.begin(gpu.ctx.Get(), !frame->info.flat && settings.relief > 0 && frame->depth,
+                            frame_budget,!gpu.warp && !controls.full_quality && settings.two_layers &&
+                                         !settings.fixed_point && original);
                 draw(*frame, settings, target.Get(), refresh_ms, original);
             }
             if (leia) {
@@ -721,6 +863,10 @@ struct Stage {
 
 ReliefSettings effective(const std::optional<BridgeFrame>& frame) {
     ReliefSettings s = controls.relief;
+    if(frame) {
+        s.excluded_region=frame->info.excluded_region;
+        s.double_exclusion=frame->info.double_exclusion;
+    }
     if (controls.flat || (frame && frame->info.flat)) s.relief = 0.0f;
     return s;
 }
@@ -764,7 +910,10 @@ int main(int argc, char** argv) try {
             if (!device) return 10;
         }
         int index = 0;
-        for (auto& s : screens()) {
+        auto all = screens();
+        const bool edid = args.flag("--edid");
+        const auto keys = edid ? display_keys(all) : std::vector<std::string>{};
+        for (auto& s : all) {
             ++index;
             const bool panel = device && matches_panel(*device, s.place, s.width(), s.height());
             if (leia_info) {
@@ -773,14 +922,23 @@ int main(int argc, char** argv) try {
                 return 0;
             }
             BorrowedMode mode(s);
-            std::printf("%d %llu %d %d %d %d %d %d %d %d %d %d %d\n", index, s.identity,
+            std::printf("%d %llu %d %d %d %d %d %d %d %d %d %d %d", index, s.identity,
                         int(s.main), s.width(), s.height(), s.hz(),
                         int(mode.has(1920,2205,24)), int(mode.has(1280,1470,50)),
                         int(mode.has(1920,1080,24)), int(mode.has(1920,1080,50)), int(panel),
                         int(mode.has(1280,1470,60)), int(mode.has(1920,1080,60)));
+            if (edid) std::printf(" %s",keys[index-1].empty() ? "-" : keys[index-1].c_str());
+            std::putchar('\n');
         }
         if (leia_info) std::puts("No matching Windows monitor in physical pixels");
         return leia_info ? 10 : 0;
+    }
+    if (args.flag("--restore-packing")) {
+        const auto* rates = args.value("--restore-packing");
+        const auto* monitor = args.value("--monitor");
+        const auto* key = args.value("--edid");
+        if (!rates || !monitor || !key || argc != 7 || !args.rest().empty()) return 2;
+        return restore_packing(monitor,key,rates);
     }
     if (const char* name = args.value("--signal")) {
         controls.leia = std::strcmp(name, "leiasr") == 0;
@@ -790,11 +948,20 @@ int main(int argc, char** argv) try {
         }
     }
     const char* session = args.value("--session");
+    // A folder game may have a generic basename shared by several installations.
+    // Only the launcher's fixed-format identifier may become a profile filename.
+    const char* local_profile = args.value("--local-profile");
+    if (local_profile && (!session || std::strlen(local_profile) != 38 ||
+        std::strncmp(local_profile, "local-", 6) ||
+        std::strspn(local_profile + 6, "0123456789ABCDEF") != 32)) return 2;
     const char* monitor = args.value("--monitor");
+    const char* expected_edid = args.value("--display-edid");
+    if (expected_edid && (!monitor || std::strlen(expected_edid) != 64)) return 2;
     const bool no_markers = args.flag("--no-markers");
     const bool auto_requested = args.flag("--autocalibrate");
     const bool auto_disabled = args.flag("--no-autocalibrate");
     const bool correct = !args.flag("--no-autocorrect");
+    const bool steady = !args.flag("--no-steady");
     const bool retrain = args.flag("--retrain");
     const bool framegen = args.flag("--framegen");
     const bool french = args.flag("--fr");
@@ -810,8 +977,15 @@ int main(int argc, char** argv) try {
     const HANDLE owner = owner_id ? OpenProcess(SYNCHRONIZE, FALSE, owner_id) : nullptr;
     if (owner_id && !owner) return 2;
     const bool hidden_test = args.flag("--test-session");
+    char requested_game[MAX_PATH]{};
+    const auto requested_length=GetEnvironmentVariableA("SYPLAY_GRID_SESSION",requested_game,MAX_PATH);
+    const bool archive_grids=!hidden_test && (args.flag("--depth-grids") ||
+        (session && requested_length && requested_length<MAX_PATH && !_stricmp(session,requested_game)));
     if (hidden_test) disable_test_journal();
-    else if (!controls.leia) return_forgotten_mode();
+    else if (!controls.leia) {
+        return_forgotten_mode();
+        if (packing_in_progress()) return 3;
+    }
     const int frames = int(args.number("--frames", 0));
     const double patience = args.number("--wait", 0);   // seconds without a game
     const bool show_stats = args.flag("--stats");
@@ -821,6 +995,21 @@ int main(int argc, char** argv) try {
     // Given here, they win over the game's profile.
     const double wanted_relief = args.number("--relief", -1);
     const double wanted_convergence = args.number("--convergence", -1);
+    controls.relief.regional = args.flag("--regional-depth") && !framegen;
+    controls.relief.bubbles = args.flag("--relief-bubbles") || controls.relief.regional;
+    controls.relief.audit_power = controls.relief.regional && archive_grids;
+    char scanner_game[MAX_PATH]{};
+    const auto scanner_length=GetEnvironmentVariableA("SYPLAY_SCANNER_SESSION",scanner_game,MAX_PATH);
+    const bool adaptive=controls.relief.regional && (args.flag("--relief-scanner") ||
+        (session && scanner_length && scanner_length<MAX_PATH && !_stricmp(session,scanner_game)));
+    if(adaptive) journal("Relief scanner: adaptive damping enabled, current originals only");
+    char surface_game[MAX_PATH]{};
+    const auto surface_length=GetEnvironmentVariableA("SYPLAY_SURFACE_SESSION",surface_game,MAX_PATH);
+    const bool remember=controls.relief.regional && (args.flag("--surface-memory") ||
+        (session && surface_length && surface_length<MAX_PATH && !_stricmp(session,surface_game)));
+    if(remember)journal("Surface memory: requested, fresh regional originals only");
+    if(controls.relief.regional) journal("Regional depth enabled: progressive 74 ms, local exclusion");
+    if (controls.relief.bubbles) journal("Surface-local relief enabled for original pairs without FrameGen");
     const auto settle_controls = [&](const Profile& p) {
         controls.plane_adjusted = controls.markers_adjusted = false;
         const ReliefSettings relief;
@@ -865,6 +1054,19 @@ int main(int argc, char** argv) try {
         if (p.hdr_peak) controls.hdr.peak = *p.hdr_peak;
         controls.changed = true;
     };
+    controls.full_quality=args.flag("--full-quality");
+    // The launcher can opt into a local comparison without changing a game profile.
+    char cuda_env[2]{};
+    controls.cuda_gaps=args.flag("--cuda-gaps") ||
+        (GetEnvironmentVariableA("SYPLAY_CUDA_GAPS",cuda_env,2)==1 && cuda_env[0]=='1');
+#ifdef SJ3D_CUDA_GAPS
+    if (controls.cuda_gaps && (warp || framegen)) {
+        journal("CUDA stereo bypassed with WARP or FrameGen");
+        controls.cuda_gaps = false;
+    }
+#else
+    if (controls.cuda_gaps) journal("CUDA stereo unavailable in this build");
+#endif
     const char* dump = args.value("--dump");
     const char* capture = args.value("--capture");
     const double record_every = args.number("--record", 0);     // seconds
@@ -886,6 +1088,7 @@ int main(int argc, char** argv) try {
         }
         if (!wanted_screen || (!controls.leia && hz != 24 && hz != 50 && hz != 60)) return 3;
         if (controls.signal==Signal::Fp1080 && hz==60) return 3;
+        if (expected_edid && display_keys(all_screens)[wanted_screen-1] != expected_edid) return 3;
     }
     if (args.flag("--screens") || wanted_screen < 0 ||
         wanted_screen > int(all_screens.size())) {
@@ -900,9 +1103,9 @@ int main(int argc, char** argv) try {
     if (!args.rest().empty()) {
         std::fprintf(stderr,
                      "sj3d_engine [--signal fp720|fp1080|tab1080|sbs1080|anaglyph|leiasr] "
-                     "[--relief 0.015] [--convergence 0.025]\n            [--screen N [--hz 24|50|60] [--create-mode]] [--screens] [--record seconds] [--frames N] "
-                     "[--wait seconds] [--dump file.png] [--capture file.sj3d] "
-                     "[--stats] [--warp] [--framegen] [--leiasr-info] [--no-autocorrect] [--autocalibrate [--retrain] | --no-autocalibrate]\n%s\n",
+                     "[--relief 0.015] [--regional-depth [--relief-scanner] [--surface-memory]] [--convergence 0.025]\n            [--screen N [--hz 24|50|60] [--create-mode]] [--screens] [--record seconds] [--frames N] "
+                     "[--full-quality] [--cuda-gaps] [--wait seconds] [--dump file.png] [--capture file.sj3d] "
+                     "[--stats] [--warp] [--framegen] [--leiasr-info] [--no-autocorrect] [--no-steady] [--autocalibrate [--retrain] | --no-autocalibrate]\n%s\n",
                      kKeys);
         return 2;
     }
@@ -978,14 +1181,108 @@ int main(int argc, char** argv) try {
     auto stage = std::make_unique<Stage>(window, warp, nullptr, controls.signal, panel, std::move(device));
     std::string priority = warp || in_turn ? "" : go_first(stage->gpu.device.Get());
     BridgeConsumer bridge;
+    GeometryLog scores;
+    DepthLifecycleLog lifecycle;
+    RouteLog route_log;
+    bool reading_routes=false;
+    SignalLog signal_log;
+    CornerLog corner_log;
+    bool reading_corner=false;
+    ContinuityLog passive_log;
+    bool reading_passive=false;
+    bool reading_signals=false;
+    DepthHistory history;
+    ReliefScanner scanner;
+    auto surfaces=remember ? std::make_unique<SurfaceReader>() : nullptr;
+    char lab_game[MAX_PATH]{};
+    const auto lab_length=GetEnvironmentVariableA("SYPLAY_LAB_SESSION",lab_game,MAX_PATH);
+    const bool live_lab=remember && !hidden_test && (args.flag("--bubble-lab") ||
+        (session && lab_length && lab_length<MAX_PATH && !_stricmp(session,lab_game)));
+    auto laboratory=live_lab?std::make_unique<BubblePanel>():nullptr;
+    if(laboratory)journal("Bubble lab: Ctrl+Alt+J panel, B reference/experiment, K select, U/I adjust");
+    RouteLog scanner_routes;
+    bool scanner_attached=false;
+    uint64_t scanner_missed=0,scanner_ahead=0;
+    const bool scanning=adaptive || controls.relief.audit_power;
+    unsigned scanner_generation=0;
+    const auto finish_scanner=[&] {
+        const auto& t=scanner.totals();
+        if(t.stereo || t.flat) {
+            journal("Relief scanner: live %llu flat %llu losses %llu returns %llu "
+                    "warnings %llu matched %llu late %llu meters %llu empty %llu zero %llu "
+                    "unpaired %llu mask_errors %llu squared %.8f reference %.8f trials %llu",
+                    t.stereo,t.flat,t.global.losses,t.returns,t.timely,t.warningLosses,t.late,
+                    t.meters,t.zeroBefore,t.zeroAfter,t.unpaired,t.maskErrors,
+                    t.squared,t.referenceSquared,t.global.trials);
+            for(unsigned k=0;k<ReliefScanner::Count;++k)
+                journal("Relief scanner: phase %u losses %llu trials %llu",
+                        k,t.phases[k].losses,t.phases[k].trials);
+            if(adaptive) journal("Relief scanner: damped %llu before_loss %llu missed %llu ahead %llu",
+                                 t.damped,t.dampedLosses,scanner_missed,scanner_ahead);
+        }
+        scanner.reset();
+        scanner_missed=scanner_ahead=0;
+    };
+    GridDiagnostics diagnostics;
+    const auto flush_grids=[&] {
+        diagnostics.flush([](const std::string& line){journal("%s",line.c_str());});
+    };
+    bool observing=false;
+    const auto start_lifecycle=[&] {
+        if(surfaces)surfaces->attach(bridge.producer_id(),bridge.engine_generation());
+        if(adaptive && !scanner_attached) scanner_attached=scanner_routes.attach(bridge.producer_id());
+        if(!diagnostics.running() && diagnostics.start(bridge.producer_id(),bridge.engine_generation(),
+           archive_grids ? captures()/"DepthGrids" : std::filesystem::path{}))
+            journal("Depth contrast: D3D12 320x180 observation only, grid saving %s",archive_grids?"requested":"off");
+        if (!reading_corner && corner_log.attach(bridge.producer_id())) {
+            reading_corner=true;
+            journal("Depth corner: D3D12 bottom-left 80x60, observation only");
+        }
+        if (!reading_passive && passive_log.attach(bridge.producer_id())) {
+            reading_passive=true;
+            journal("Depth passive: D3D12 spatial persistence and renewal, observation only");
+        }
+        if (!reading_signals && signal_log.attach(bridge.producer_id())) {
+            reading_signals=true;
+            journal("Depth signals: D3D12 observer 160x90, original neighbours only");
+        }
+        if(!reading_routes && route_log.attach(bridge.producer_id())) {
+            reading_routes=true;
+            journal("Depth route: D3D12 token changes and GPU receipts, observation only");
+        }
+        if (!observing && lifecycle.attach(bridge.producer_id())) {
+            observing=true;
+            journal("Depth lifecycle: watching D3D12 originals");
+        }
+    };
+    const auto write_lifecycle=[](const std::string& line) {
+        journal("Depth lifecycle: %s",line.c_str());
+    };
+    const auto drain_lifecycle=[&] {
+        const auto lost=lifecycle.drain(bridge.engine_generation(),[&](const DepthFrame& f) {
+            history.record(f);
+        });
+        if (lost) write_lifecycle("channel missed "+std::to_string(lost));
+    };
+    LearnedMemory lessons;
+    bool forgotten = false;              // --retrain clears the past once
+    RecipeChannel recipes;
+    int64_t next_recipe = 0;
     std::unique_ptr<LiveCalibration> calibration;
     std::optional<LayerReview> review;
     std::future<bool> reviewed;
     std::optional<CalibrationProgress> last_progress;
+    ReliefShare relief_share;
+    DepthHint hint = DepthHint::None;
+    bool intermittent = false, told_intermittent = false;
+    const auto profile_saved = [&] {
+        return last_progress && (last_progress->phase == CalibrationPhase::Loaded ||
+                                 last_progress->phase == CalibrationPhase::Applied);
+    };
     const auto report_progress = [&](CalibrationProgress p) {
         if (last_progress == p) return;
         last_progress = p;
-        stage->calibration_display.set(p,french);
+        stage->calibration_display.set(p,french,hint);
         const auto text = p.message();
         journal("AutoCalibrate: %s",text.c_str());
         std::printf("SYPLAY CALIBRATION %s\n",text.c_str());
@@ -997,6 +1294,7 @@ int main(int argc, char** argv) try {
     Latency latency;
     uint64_t last_id = 0;
     StableDepth stable_depth;
+    GameFrameGen game_fg;
     int64_t last_pickup = 0;
     bool may_present = false, black_shown = false, captured = false;
     bool panel_visible = false;
@@ -1006,8 +1304,25 @@ int main(int argc, char** argv) try {
     // Sample the capture's decision on a sustained loss or recovery, even
     // without a manual capture. Log only the depth summary, never pixels.
     bool survey_pending=false, survey_flat=false, survey_reported=false;
+    std::string depth_notice;
+    const auto notify_depth=[&](std::string code) {
+        if (code=="READY" && intermittent) code="INTERMITTENT";
+        hint=depth_hint(code,false);
+        // A finished banner is gone: it comes back once, to say this.
+        const bool warn=hint==DepthHint::Intermittent && !told_intermittent;
+        if (last_progress && (!last_progress->done() || warn)) {
+            stage->calibration_display.set(*last_progress,french,hint);
+            told_intermittent=told_intermittent || warn;
+        }
+        if (!session || code==depth_notice || (code=="READY" && depth_notice.empty())) return;
+        std::printf("SYPLAY DEPTH STATUS %s\n",code.c_str());
+        std::fflush(stdout);
+        depth_notice=code=="READY" ? "" : code;
+    };
     int64_t survey_since=0, survey_next=0;
     std::string layer_note;
+    auto flat_capture = std::make_unique<FlatCapture>();    // holds a whole grid
+    std::filesystem::path flat_report;
     std::string game_name;
     int recorded = 0, told_flat = 0;
     std::future<void> saving;           // a capture being written: 44 MB, not in our way
@@ -1033,13 +1348,66 @@ int main(int argc, char** argv) try {
         if (!n) return {};
         const auto note = "Embedded HUD: " + std::to_string(*n) + " protected pixels in sampled frame " +
             std::to_string(stage->embedded->sample_id()) + ", stationary " +
-            std::to_string(stage->embedded->stationary_sample());
+            std::to_string(stage->embedded->stationary_sample()) + ", solid " +
+            std::to_string(stage->embedded->solid_sample());
         journal("%s", note.c_str());
         if (show_stats) std::printf("%s\n",note.c_str());
         return note;
     };
+    // Independent cursor. The journal only drains about twice a second.
+    // No formatting, I/O or wait for GPU completion in this read.
+    const auto sample_route = [&](uint64_t id) {
+        const auto generation=bridge.engine_generation();
+        if(scanner_generation!=generation) {
+            finish_scanner();
+            scanner_generation=generation;
+        }
+        const auto missed=scanner_routes.drain(generation,[&](const RouteEvent& e) {
+            if(e.picture>id) { ++scanner_ahead; return; }
+            if(e.decision>=0)
+                scanner.watch(e.token,e.picture,e.tick,e.next.state!=GeometryState::Validated);
+            else if(std::strcmp(e.action,"pair-output")==0 && e.proof_picture<=id)
+                scanner.publication(e.token,e.proof_picture,e.tick,e.proof_stamp);
+            else if(std::strcmp(e.action,"hold-denied")==0)
+                scanner.denied(e.proof_picture);
+        });
+        if(missed) { scanner_missed+=missed; scanner.clear_route(); }
+    };
+    const auto log_geometry = [&] {
+        drain_lifecycle();
+        flush_grids();
+        const auto route_gaps=route_log.drain(bridge.engine_generation(),[&](const RouteEvent& e) {
+            if(!adaptive && scanning && std::strcmp(e.action,"hold-denied")==0)
+                scanner.denied(e.proof_picture);
+            journal("%s",e.report().c_str());
+        });
+        if(route_gaps) journal("Depth route: %llu events missed",static_cast<unsigned long long>(route_gaps));
+        const auto lost=scores.drain(bridge.engine_generation(),[](const GeometrySample& sample){
+            journal("%s",sample.report(GetTickCount64()).c_str());
+        });
+        if (lost) journal("Depth geometry: %llu measurements missed",static_cast<unsigned long long>(lost));
+        const auto gaps=signal_log.drain(bridge.engine_generation(),[](const DepthSignals& s) {
+            journal("%s",s.report().c_str());
+        });
+        if (gaps) journal("Depth signals: %llu records missed",static_cast<unsigned long long>(gaps));
+        const auto skipped=corner_log.drain(bridge.engine_generation(),[](const CornerSample& s) {
+            journal("%s",s.report().c_str());
+        });
+        if (skipped) journal("Depth corner: %llu records missed",static_cast<unsigned long long>(skipped));
+        const auto missing=passive_log.drain(bridge.engine_generation(),[](const ContinuitySample& s) {
+            journal("%s",s.report().c_str());
+        });
+        if (missing) journal("Depth passive: %llu records missed",static_cast<unsigned long long>(missing));
+    };
     const auto tell_session = [&] {
+        log_geometry();
         const CaptureStats c = bridge.take_stats();
+        const auto timing=stage->timer.report();
+#ifdef SJ3D_CUDA_GAPS
+        if (stage->gap_pairs) journal("CUDA stereo: %u pairs processed on this adapter",stage->gap_pairs);
+#endif
+        journal("%s",timing.c_str());
+        if (show_stats) std::puts(timing.c_str());
         if (stage->autocorrect) {
             const auto summary = stage->autocorrect->report();
             journal("AutoCorrect: %s",summary.c_str());
@@ -1064,10 +1432,18 @@ int main(int argc, char** argv) try {
                 shown ? (total.age_sum - told.age_sum) / shown : 0.0, total.age_worst_lately,
                 stage->timer.mean_ms(), c.sent, c.busy, c.settling, c.failed, c.flat, c.apart,
                 c.mean_ms, c.worst_us / 1000.0, c.worst_copy_us / 1000.0, c.slow);
-        if (c.repeated > c.sent / 5) {
-            journal("    %u pictures were shown without a draw", c.repeated);
-            say_once("this game shows made-up pictures between its own: turn its frame "
-                     "generation off, the engine only wants the real ones");
+        if (c.repeated) journal("    %u pictures were shown without a draw",c.repeated);
+        const auto previous=game_fg.state();
+        const auto detection=game_fg.sample(c.sent,c.busy,c.flat,c.repeated);
+        if (detection!=previous) {
+            const char* status=detection==GameFrameGen::State::Quiet ? "CLEAR" :
+                detection==GameFrameGen::State::DepthLoss ? "DEPTH_LOSS" : "LIKELY";
+            journal("Game FG: %s, estimated cadence x%u, repeated %u, sent %u, flat %u",
+                    status,game_fg.factor(),c.repeated,c.sent,c.flat);
+            if (session) {
+                std::printf("SYPLAY GAME_FG %s\n",status);
+                std::fflush(stdout);
+            }
         }
         if (own_screen && pacer.ready()) {
             journal("    screen at %.3f Hz, lead %.1f ms, recent GPU %.2f ms, "
@@ -1120,6 +1496,11 @@ int main(int argc, char** argv) try {
                 session_result = 3;
                 break;
             }
+            if (bridge.connected()) {
+                scores.attach(bridge.producer_id());
+                start_lifecycle();
+                log_geometry();
+            }
             if (bridge.connected() && now >= next_journal) {
                 next_journal = now + journal_period;
                 tell_session();
@@ -1127,12 +1508,32 @@ int main(int argc, char** argv) try {
             if (stage->reload()) controls.changed = true;
             if (bridge.connected() && !bridge.producer_alive()) {
                 std::printf("the game has closed\n");
+                diagnostics.close();
                 tell_session();
                 stage->finish_corrections();
+                history.finish(write_lifecycle);
+                finish_scanner();
+                lifecycle.close();
+                route_log.close();
+                scanner_routes.close();
+                if(laboratory)laboratory->disconnect();
+                if(surfaces)surfaces->close();
+                scanner_attached=false;
+                reading_routes=false;
+                signal_log.close();
+                corner_log.close();
+                reading_corner=false;
+                passive_log.close();
+                reading_passive=false;
+                reading_signals=false;
+                observing=false;
                 journal("the game has closed");
                 calibration.reset();
                 review.reset();
                 last_progress.reset();
+                relief_share.reset();
+                hint=DepthHint::None;
+                intermittent=told_intermittent=false;
                 stage->calibration_display.clear();
                 stage->reset_history();
                 stage->generator.reset();
@@ -1140,6 +1541,7 @@ int main(int argc, char** argv) try {
                 stage->embedded_failed = false;
                 hide_panel();
                 frame.reset();
+                scores.close();
                 bridge.disconnect();
                 if (session) break;
                 black_shown = false;
@@ -1182,21 +1584,39 @@ int main(int argc, char** argv) try {
                     may_present = false;
                 }
                 if (bridge.connect(stage->gpu.device.Get(), kDefaultBridge, err)) {
+                    stage->relief->restart();
+                    stage->steady = steady;
                     const std::string name = bridge.game_name();
                     if (session && _stricmp(name.c_str(), session)) {
                         session_result = 6;
                         break;
                     }
+                    if(controls.relief.regional)bridge.regional_depth(true);
+                    scores.attach(bridge.producer_id());
+                    start_lifecycle();
                     game_name = name;
+                    const std::string profile_key = local_profile ? local_profile : name;
                     stable_depth = {};
+                    game_fg = {};
                     if (correct) {
                         std::filesystem::path memory;
                         if (!hidden_test && !name.empty() && _stricmp(name.c_str(),"sj3d_source.exe") &&
                             name.find_first_of("\\/:*?\"<>|\r\n\t") == std::string::npos)
-                            memory = profile_path(name, captures() / "AutoCorrect");
+                            memory = profile_path(profile_key, captures() / "AutoCorrect");
                         stage->start_corrections(memory);
                     }
                     stage->native_reported = false;
+                    {
+                        const bool keep = !hidden_test && !auto_disabled && !name.empty() &&
+                                          _stricmp(name.c_str(),"sj3d_source.exe");
+                        if (keep && retrain && !std::exchange(forgotten,true)) {
+                            lessons.start({},{});
+                            forget_learned(captures(),profile_key);
+                            journal("Learned game: forgotten, learning again");
+                        }
+                        lessons.start(keep ? captures() : std::filesystem::path{},profile_key);
+                        stage->lessons = &lessons;
+                    }
                     if (stage->embedded) stage->embedded->reset();
                     if (framegen) {
                         stage->reset_history();
@@ -1209,7 +1629,7 @@ int main(int argc, char** argv) try {
                         }
                     }
                     next_record = now + int64_t(record_every * 1000.0 * qpc_per_ms());
-                    const auto path = profile_path(name);
+                    const auto path = profile_path(profile_key);
                     Profile profile;
                     const bool known = std::filesystem::exists(path);
                     if (!load_profile(path, profile, err)) std::printf("%s\n", err.c_str());
@@ -1225,7 +1645,7 @@ int main(int argc, char** argv) try {
                     } else if (!auto_disabled && (auto_requested || !known) && !name.empty() &&
                         _stricmp(name.c_str(), "sj3d_source.exe")) {
                         try {
-                            const auto learned = calibration_path(name);
+                            const auto learned = calibration_path(profile_key);
                             // Keep the previous local profile until a full replacement
                             // is ready. An interrupted or inconclusive run changes nothing.
                             if (!retrain && std::filesystem::exists(learned)) {
@@ -1334,7 +1754,16 @@ int main(int argc, char** argv) try {
                          bridge.acquire(stage->gpu.ctx.Get(), fresh, panel ? 0 : 4);
         const int64_t taken = got ? qpc() : 0;
         if (got) {
+            // The producer only certifies partial masks in upright sensor
+            // order. Reject any incompatible local override before rendering.
+            if (fresh.info.excluded_region && (controls.relief.fixed_point ||
+                (stage->layers && stage->layers->choice().flip_y))) fresh.info.flat=true;
             frame = std::move(fresh);
+            relief_share.add(!frame->info.flat);
+            if (const bool now_so=profile_saved() && relief_share.intermittent(); now_so!=intermittent) {
+                intermittent=now_so;
+                if (!frame->info.flat) notify_depth("READY");
+            }
         } else if (bridge.connected()) {
             say_once(bridge.last_error());
         }
@@ -1352,7 +1781,28 @@ int main(int argc, char** argv) try {
         const bool refresh_pair = got || delayed || (controls.changed && frame);
         const bool redraw = panel ? frame.has_value() : refresh_pair || (!frame && !black_shown);
         if (redraw) {
-            const ReliefSettings settings = effective(frame);
+            ReliefSettings settings = effective(frame);
+            if(surfaces && got && frame) {
+                settings.surfaces=surfaces->find(frame->info.frame_id);
+                if(laboratory)laboratory->tick(bridge.producer_id(),bridge.engine_generation(),
+                    settings.surfaces,frame->info.flat!=0,journal);
+                if(archive_grids) {
+                    if(settings.surfaces) {
+                        const auto& t=settings.surfaces->tag;
+                        journal("Surface memory: original %llu stamp %llu token %llu flat %u "
+                                "sync %03x tracks %u hidden %u restored %u usable %u wall %u lower %u upper %u near %u",
+                                t.picture,t.stamp,t.token,unsigned(frame->info.flat),t.sync,t.tracked,
+                                t.hidden,t.restored,t.usable,t.walls,t.lower,t.upper,t.near_count);
+                    } else journal("Surface memory: original %llu unavailable",frame->info.frame_id);
+                }
+            }
+            ReliefScanner::Plan plan;
+            if(adaptive && got && frame) sample_route(frame->info.frame_id);
+            if(adaptive && frame && settings.relief>0 && frame->depth && !settings.fixed_point) {
+                plan=scanner.prepare(frame->info.frame_id,double(frame->info.qpc)/qpc_per_ms(),
+                                     frame->info.excluded_region);
+                settings.scanner_damping=plan.damping;
+            }
             if (panel && !panel_visible) {
                 ShowWindow(window, SW_SHOWNOACTIVATE);
                 panel_visible = true;
@@ -1384,6 +1834,38 @@ int main(int argc, char** argv) try {
                 last_id = frame->info.frame_id;
                 total.add(age, skipped);
             }
+            if (scanning && (got || delayed) && !stage->real_due) {
+                if(controls.relief.audit_power) journal("Regional presentation: original %llu present %ld flat %u mask %03x",
+                        frame->info.frame_id,long(presented),unsigned(frame->info.flat),frame->info.excluded_region);
+                if(presented!=S_OK || controls.flat || controls.relief.relief<=0) scanner.gap();
+                else {
+                    const bool live=!frame->info.flat && frame->depth;
+                    const auto e=scanner.shown(frame->info.frame_id,live,frame->info.excluded_region,plan);
+                    const auto& p=scanner.current();
+                    if(adaptive && controls.relief.audit_power && e.accepted && live)
+                        journal("Relief forecast: original %llu capture_ms %.3f phase %u risk %.7f baseline %.7f damping %.5f witness %llu",
+                                frame->info.frame_id,plan.ms,unsigned(p.phase),p.risk,p.baseline,plan.damping,plan.witness);
+                    if(e.loss || e.returned || e.warning)
+                        journal("Relief scanner: original %llu prev %llu loss %u return %u "
+                                "warning %u prior_risk %.6f next_risk %.6f history %llu/%llu",
+                                frame->info.frame_id,e.previous,unsigned(e.loss),unsigned(e.returned),
+                                unsigned(e.warning),e.forecast.risk,p.risk,p.history.losses,p.history.trials);
+                }
+                ReliefRenderer::PowerSample sample;
+                while(stage->relief->read_power(stage->gpu.ctx.Get(),sample)) {
+                    scanner.power(sample.original,sample.excluded,sample.cells);
+                    std::ostringstream line;
+                    for(unsigned k=0;k<36;k+=3)
+                        line<<" "<<sample.cells[k]<<"/"<<sample.cells[k+1]<<"/"<<sample.cells[k+2];
+                    journal("Regional power: original %llu mask %03x count/before64/after64%s",
+                            sample.original,sample.excluded,line.str().c_str());
+                }
+            }
+            if (observing && (got || delayed) && !stage->real_due && presented==S_OK) {
+                drain_lifecycle();
+                history.shown(frame->info.frame_id,GetTickCount64(),
+                              !frame->info.flat && frame->depth,write_lifecycle);
+            }
             if (session && (got || delayed) && !stage->real_due &&
                 stable_depth.observe(last_id, double(last_pickup) / qpc_per_ms(),
                     presented == S_OK && !frame->info.flat && frame->depth && settings.relief > 0)) {
@@ -1404,7 +1886,7 @@ int main(int argc, char** argv) try {
         }
         if (calibration) {
             try {
-                auto result = calibration->tick(got ? &*frame : nullptr, double(now) / qpc_per_ms());
+                auto result = calibration->tick(got && !frame->info.excluded_region ? &*frame : nullptr, double(now) / qpc_per_ms());
                 report_progress(calibration->progress());
                 if (result) {
                     if (result->usable()) {
@@ -1473,18 +1955,41 @@ int main(int argc, char** argv) try {
                 if (!sample.empty()) correction_note += "\n" + sample;
             }
         }
-        if (controls.capture && frame && frame->info.flat && !capture) {
+        if (controls.capture && frame && (frame->info.flat || frame->info.excluded_region) && !capture) {
             // A flat bridge slot can still contain depth bytes from an older
             // picture. Never write these next to today's colour as a pair.
             controls.capture=false;
-            bridge.ask_diary();
-            asked_at=now;
-            account=capture_name(game_name);
-            layer_note="No depth supplied for the requested frame." + correction_note;
-            account.replace_filename(account.stem().string()+"_flat.txt");
-            std::ofstream(account,std::ios::binary)<<layer_note<<'\n';
+            if (!flat_capture->busy()) {
+                bridge.ask_diary();
+                asked_at=now;
+                account=capture_name(game_name);
+                layer_note="No depth supplied for the requested frame." + correction_note;
+                account.replace_filename(account.stem().string()+"_flat.txt");
+                std::ofstream(account,std::ios::binary)<<layer_note<<'\n';
+                flat_report=account;
+                FlatPicture picture;
+                ComPtr<ID3D11Resource> shown;
+                ComPtr<ID3D11Texture2D> texture;
+                frame->color->GetResource(&shown);
+                if (SUCCEEDED(shown.As(&texture))) {
+                    D3D11_TEXTURE2D_DESC desc;
+                    texture->GetDesc(&desc);
+                    picture={desc.Width,desc.Height,desc.Format,frame->info.color_space,
+                             read_back(stage->gpu.device.Get(),stage->gpu.ctx.Get(),texture.Get())};
+                }
+                auto stem=account;
+                flat_capture->start(bridge.producer_id(),bridge.engine_generation(),stem.replace_extension(),
+                                    double(now)/qpc_per_ms(),std::move(picture));
+            }
         }
-        if (controls.capture || due) {
+        if (flat_capture->tick(double(now)/qpc_per_ms())) {
+            const auto& text=flat_capture->report();
+            journal("%s",text.substr(0,text.find('\n')).c_str());
+            // The diary rewrites the file with the note, whenever it arrives.
+            if (account==flat_report) layer_note+="\n"+text;
+            std::ofstream(flat_report,std::ios::binary|std::ios::app)<<'\n'<<text<<'\n';
+        }
+        if ((controls.capture || due) && frame && !frame->info.excluded_region) {
             controls.capture = false;
             captured = captured || due;
             if (frame) {
@@ -1530,27 +2035,49 @@ int main(int argc, char** argv) try {
                     std::printf("capture: %s\n", err.c_str());
             }
         }
+        // The sensor is told what was learned, and says what it found. One that
+        // is older than this has no such channel: nothing happens.
+        if (now >= next_recipe && bridge.connected()) {
+            next_recipe = now + int64_t(1000 * qpc_per_ms());
+            if (recipes.attach(bridge.producer_id())) {
+                const auto generation = bridge.engine_generation();
+                if (lessons.remembered().valid()) recipes.offer(lessons.remembered(),generation);
+                if (const auto r = recipes.reported(generation); r.valid() && !(r == lessons.recipe())) {
+                    lessons.found(r);
+                    journal("Depth recipe: %s%s, format %u, %.3f x %.3f of the picture%s%s",
+                            site_name(DepthSite(r.site)),r.two_queues?", two queues":"",r.format,
+                            r.width_ratio/1000.,r.height_ratio/1000.,r.reversed?", reversed":"",r.flipped?", flipped":"");
+                }
+            }
+        }
         if (got && !hidden_test && !capture && !record_every) {
             if (!survey_since || survey_flat!=frame->info.flat) {
                 survey_since=now;
                 survey_flat=frame->info.flat;
+                if (!survey_flat) notify_depth("READY");
                 survey_reported=false;
             }
-            if (!survey_pending && !survey_reported && account.empty() && now>=survey_next &&
+            if (!survey_pending && (!survey_reported || survey_flat) && account.empty() && now>=survey_next &&
                 now-survey_since>=int64_t((survey_flat?5000:2000)*qpc_per_ms())) {
                 bridge.ask_diary();
                 asked_at=now;
                 survey_pending=survey_reported=true;
-                survey_next=now+int64_t(8000*qpc_per_ms());
+                survey_next=now+int64_t((survey_flat?15000:8000)*qpc_per_ms());
             }
         }
         // How the game makes its pictures comes a little after the capture.
         if (std::string text; (!account.empty() || survey_pending) && bridge.read_diary(text)) {
-            for (const char* label : {"depth survey: ","stereo continuity: "}) {
+            for (const char* label : {"depth status: ","depth survey: ","depth skipped: ","stereo continuity: ","submission wait: "}) {
                 const auto start=text.find(label);
                 if (start==std::string::npos) continue;
                 const auto end=text.find_first_of("\r\n",start);
                 journal("%s",text.substr(start,end-start).c_str());
+                if (survey_flat && std::strcmp(label,"depth status: ")==0) {
+                    const auto from=start+std::strlen(label);
+                    const auto code=text.substr(from,end-from);
+                    // The diary is asynchronous. Let a real stereo frame clear the warning.
+                    if (code!="READY") notify_depth(code);
+                }
             }
             if (!account.empty()) {
                 std::ofstream diary(account, std::ios::binary);
@@ -1569,7 +2096,16 @@ int main(int argc, char** argv) try {
     timeEndPeriod(1);
     if (saving.valid()) saving.wait();
     calibration.reset();
-    if (bridge.connected()) tell_session();
+    diagnostics.close();
+    flush_grids();
+    if (bridge.connected()) {
+        tell_session();
+        history.finish(write_lifecycle);
+        finish_scanner();
+    }
+    stage->lessons = nullptr;
+    lessons.finish();
+    if (const auto why=lessons.trouble(); !why.empty()) journal("Learned game not saved: %s",why.c_str());
     if (total.shown) journal("the engine leaves");
     if (dump && frame) stage->dump(*frame, effective(frame), dump);
     stage->finish_corrections();

@@ -30,7 +30,7 @@ namespace {
 
 constexpr char kShaders[] = R"(
 cbuffer View : register(b0) {
-    float4 camera;        // x, 0, 1 = reversed depth, 0
+    float4 camera;        // x, 0, 1 = reversed depth, darkness
     float4 look;          // colour phase, scale, first row, the square's colour
 };
 struct Out { float4 pos : SV_Position; float3 world : WORLD; };
@@ -50,7 +50,7 @@ Out VS(uint vertex : SV_VertexID, uint row : SV_InstanceID) {
     return o;
 }
 float4 PS(Out i) : SV_Target {
-    return float4(0.5 + 0.5 * sin(i.world * float3(5, 9, 3) + look.x + float3(0, 2, 4)), 1);
+    return float4((0.5 + 0.5 * sin(i.world * float3(5, 9, 3) + look.x + float3(0, 2, 4))) * (1 - camera.w), 1);
 }
 Out FullVS(uint vertex : SV_VertexID) {
     Out o;
@@ -61,7 +61,7 @@ Out FullVS(uint vertex : SV_VertexID) {
 }
 float4 SquarePS(Out i) : SV_Target { return float4(look.www, 1); }
 Texture2D<float4> picture : register(t0);
-float4 FinishPS(Out i) : SV_Target { return picture[int2(i.pos.xy)]; }
+float4 FinishPS(Out i) : SV_Target { return picture[int2(i.pos.xy - float2(look.x, 0))]; }
 Texture2D<float4> layer : register(t1);
 float4 LayPS(Out i) : SV_Target {
     const float4 over = layer[int2(i.pos.xy)];
@@ -106,7 +106,16 @@ public:
     bool late_command() const {
         return trick_=="indirect_queue" || trick_=="empty_queue" || trick_=="zero_count_queue";
     }
-    bool stamped() const { return trick_=="stamp_queue" || trick_=="gap_queue" || late_command(); }
+    bool other_read_=false;
+    bool early() const { return trick_=="early_queue" || trick_=="early_partial_queue"; }
+    bool competing() const { return early() || trick_=="multi_queue" || trick_=="multi_stamp_queue" || trick_=="missing_stamp_queue"; }
+    // Valor Mortis: the scene's depth comes from a pool. Two textures take
+    // turns, a third of the same shape has a small job, one picture in three
+    // has no complete copy, and empty presents come in between.
+    bool pool() const { return trick_.rfind("pool",0)==0; }
+    bool in_the_dark() const { return trick_=="dark_queue" || trick_=="lost_queue"; }
+    bool stamped() const { return early() || trick_=="multi_stamp_queue" || trick_=="missing_stamp_queue" || trick_=="stamp_queue" || trick_=="gap_queue" || in_the_dark() ||
+                                trick_=="lifecycle_queue" || late_command() || pool(); }
 
     Game(HWND window, std::string trick, bool debug) : trick_(std::move(trick)), debug_(debug) {
         if (debug) {
@@ -120,7 +129,7 @@ public:
              "D3D12CreateDevice");
         const D3D12_COMMAND_QUEUE_DESC queue = {};
         must(device_->CreateCommandQueue(&queue, IID_PPV_ARGS(&queue_)), "the queue");
-        if (trick_=="other_queue" || trick_=="mixed_queue" || trick_=="worker_queue" ||
+        if (competing() || trick_=="other_queue" || trick_=="mixed_queue" || trick_=="worker_queue" ||
             trick_=="alias_queue" || trick_=="partial_queue" || stamped())
             must(device_->CreateCommandQueue(&queue,IID_PPV_ARGS(&render_)),"scene queue");
         must(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_)), "a fence");
@@ -146,7 +155,7 @@ public:
         must(factory->CreateSwapChainForHwnd(queue_.Get(), window, &desc, nullptr, nullptr,
                                              &chain), "the swap chain");
         must(chain.As(&chain_), "IDXGISwapChain3");
-        if (trick_ == "hdr")
+        if (trick_ == "hdr" || trick_=="pool_hdr")
             must(chain_->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020),
                  "SetColorSpace1");
         for (auto& picture : pictures_)
@@ -165,6 +174,25 @@ public:
         depths_ = heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 4, false);
         reads_ = heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2, true);
         make_pipelines();
+        if (trick_=="bundle") {
+            // Reuse two immutable bundles while the direct parents are
+            // re-recorded every frame. End with a non-writing PSO, then issue
+            // another parent draw without rebinding the graphics pipeline.
+            for (UINT i=0;i<2;++i) {
+                must(device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_BUNDLE,
+                    IID_PPV_ARGS(&bundle_allocators_[i])),"bundle allocator");
+                must(device_->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_BUNDLE,
+                    bundle_allocators_[i].Get(),nullptr,IID_PPV_ARGS(&bundles_[i])),"bundle");
+                auto* b=bundles_[i].Get();
+                b->SetGraphicsRootSignature(signature_.Get());
+                b->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                b->SetPipelineState(scene_pso_.Get());
+                rows(b,i*50,50,0,1);
+                b->SetPipelineState(over_pso_.Get());
+                rows(b,i*50,10,0,1);
+                must(b->Close(),"close bundle");
+            }
+        }
         shadow_ = texture(1024, 1024, DXGI_FORMAT_D32_FLOAT,
                           D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, kWrite, far_value());
         device_->CreateDepthStencilView(shadow_.Get(), nullptr, at(depths_, 0));
@@ -186,6 +214,10 @@ public:
                      "SetColorSpace1 at startup");
                 resize(640, 360, true);
             }
+        }
+        if (pool()) {
+            std::swap(scene_,spare_);
+            view_scene();
         }
         Pending& now = pictures_[count_ % kPictures];
         wait_for(now.fence);
@@ -234,9 +266,10 @@ public:
                     must(queue_->Signal(fence_.Get(),++value_),"first half ready");
                     must(render_->Wait(fence_.Get(),value_),"second half ready");
                     render_->ExecuteCommandLists(1,submitted+2);
-                } else if (trick_=="gap_queue" && index>=90 && index%31==0) {
-                    // Same queues, but the writer moves to another thread.
-                    // This invalidates the entire route for one picture.
+                } else if ((trick_=="gap_queue" && index>=90 && index%31==0) ||
+                           (trick_=="lifecycle_queue" && index>=100 && index<145)) {
+                    // Move the writer to another thread for one picture or
+                    // a sustained outage. Keep the same depth allocation.
                     render_->ExecuteCommandLists(2,submitted);
                     std::thread([&]{render_->ExecuteCommandLists(1,submitted+2);}).join();
                 } else if (stamped()) {
@@ -262,7 +295,7 @@ public:
         if (trick_ == "worker" || trick_=="worker_queue" || separate_lists()) std::thread(submit).join();
         else submit();
         must(chain_->Present(0, 0), "Present");
-        if (trick_ == "generated") must(chain_->Present(0, 0), "Present");    // made of nothing
+        if (trick_ == "generated" || pool()) must(chain_->Present(0, 0), "Present");    // made of nothing
         queue_->Signal(fence_.Get(), ++value_);
         if (render_) must(render_->Wait(fence_.Get(),value_),"presentation done");
         now.fence = value_;
@@ -413,6 +446,7 @@ private:
         const auto scene_ps = code("PS", "ps_5_0"), hud_ps = code("HudPS", "ps_5_0");
         shadow_pso_ = make(scene_vs, nullptr, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_D32_FLOAT,
                            Test::Scene, false);
+        if (early() || pool()) competing_pso_=make(scene_vs,nullptr,DXGI_FORMAT_UNKNOWN,scene_format,Test::Scene,false);
         scene_pso_ = make(scene_vs, scene_ps, kShown, scene_format, Test::Scene, false);
         if (stamped())
             read_pso_=make(full_vs,nullptr,DXGI_FORMAT_UNKNOWN,scene_format,Test::Read,false);
@@ -482,7 +516,7 @@ private:
         picture_ = texture(width, height, kShown, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         device_->CreateRenderTargetView(picture_.Get(), nullptr, at(targets_, 3));
-        if (trick_=="other_queue" || trick_=="alias_queue" || trick_=="partial_queue" ||
+        if (competing() || trick_=="other_queue" || trick_=="alias_queue" || trick_=="partial_queue" ||
             stamped()) {
             composed_=texture(width,height,kShown,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,kTarget);
             device_->CreateRenderTargetView(composed_.Get(),nullptr,at(targets_,6));
@@ -492,17 +526,18 @@ private:
             reversed() ? DXGI_FORMAT_R32G8X24_TYPELESS : DXGI_FORMAT_R24G8_TYPELESS;
         scene_ = texture(width, height, format, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
                          between(), far_value());
+        if (pool()) spare_ = texture(width, height, format, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                                     between(), far_value());
+        view_scene();
         D3D12_DEPTH_STENCIL_VIEW_DESC view = {};
         view.Format = depth_view_format(format);
         view.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
-        device_->CreateDepthStencilView(scene_.Get(), &view, at(depths_, 1));
+        const bool same_format = early() || pool();
         stencil_ = between();
-        other_ = texture(width, height, DXGI_FORMAT_D32_FLOAT,
+        other_read_=false;
+        other_ = texture(width, height, same_format?format:DXGI_FORMAT_D32_FLOAT,
                          D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, kWrite, far_value());
-        device_->CreateDepthStencilView(other_.Get(), nullptr, at(depths_, 2));
-        view.Flags = D3D12_DSV_FLAG_READ_ONLY_DEPTH | D3D12_DSV_FLAG_READ_ONLY_STENCIL;
-        if (trick_=="readonly") view.Flags=D3D12_DSV_FLAG_READ_ONLY_DEPTH;
-        device_->CreateDepthStencilView(scene_.Get(), &view, at(depths_, 3));
+        device_->CreateDepthStencilView(other_.Get(), same_format?&view:nullptr, at(depths_, 2));
 
         // The interface's layer, and a smaller copy of it.
         D3D12_RESOURCE_DESC d = {};
@@ -533,6 +568,16 @@ private:
         read.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         read.Texture2D.MipLevels = 1;
         device_->CreateShaderResourceView(layer_.Get(), &read, at(reads_, 1));
+    }
+
+    void view_scene() {
+        D3D12_DEPTH_STENCIL_VIEW_DESC view = {};
+        view.Format = depth_view_format(scene_->GetDesc().Format);
+        view.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+        device_->CreateDepthStencilView(scene_.Get(), &view, at(depths_, 1));
+        view.Flags = D3D12_DSV_FLAG_READ_ONLY_DEPTH | D3D12_DSV_FLAG_READ_ONLY_STENCIL;
+        if (trick_=="readonly") view.Flags=D3D12_DSV_FLAG_READ_ONLY_DEPTH;
+        device_->CreateDepthStencilView(scene_.Get(), &view, at(depths_, 3));
     }
 
     // Where the scene's depth is left from one picture to the next.
@@ -574,9 +619,9 @@ private:
         list->RSSetScissorRects(1, &all);
     }
 
-    void rows(ID3D12GraphicsCommandList4* list, UINT first, UINT count, float x, float scale) {
+    void rows(ID3D12GraphicsCommandList4* list, UINT first, UINT count, float x, float scale, float dark = 0) {
         for (UINT row = first; row < first + count; row += 10) {
-            const float values[8] = {x, 0, reversed() ? 1.0f : 0.0f, 0,
+            const float values[8] = {x, 0, reversed() ? 1.0f : 0.0f, dark,
                                      0.4f, scale, float(row), 0};
             list->SetGraphicsRoot32BitConstants(0, 8, values, 0);
             list->DrawInstanced(1200, (std::min)(10u, first + count - row), 0, 0);
@@ -585,6 +630,13 @@ private:
 
     // The first list: the shadows, and the scene's surfaces made ready.
     void begin(ID3D12GraphicsCommandList4* list) {
+        if (competing() && other_read_) {
+            if (trick_=="early_partial_queue") barrier(list,other_.Get(),kLayerRead,kWrite,1);
+            else barrier(list,other_.Get(),kLayerRead,kWrite);
+        }
+        other_read_=true;
+        if (trick_=="multi_stamp_queue")
+            list->ClearDepthStencilView(at(depths_,2),D3D12_CLEAR_FLAG_DEPTH,far_value(),0,0,nullptr);
         const auto depth = at(depths_, 0);
         list->OMSetRenderTargets(0, nullptr, FALSE, &depth);
         place(list, 1024, 1024);
@@ -673,7 +725,11 @@ private:
             list->OMSetRenderTargets(1, &target, FALSE, &depth);
         }
         place(list, float(width_), float(height_));
-        if (menu) {
+        if (trick_=="bundle") {
+            list->SetPipelineState(scene_pso_.Get());
+            list->ExecuteBundle(bundles_[which].Get());
+            rows(list,which*50,10,0,1);
+        } else if (menu) {
             list->SetPipelineState(scene_pso_.Get());
             if (!which) rows(list, 0, 1, 0, 1);     // 1200 vertices
             // A large interface, with the depth buffer bound for nothing.
@@ -684,7 +740,10 @@ private:
             if (trick_=="alias_queue" || stamped()) {
                 // Concentrate the scene in the early list. Only a tiny late
                 // writer puts the matching frame marker into both textures.
-                if (!which) rows(list,0,100,0,1);
+                // The walk into a dark room: nothing left to measure in the colours.
+                const bool walk=in_the_dark();
+                const float dark=walk ? .985f*std::clamp((index-150)/30.f,0.f,1.f) : 0.f;
+                if (!which) rows(list,0,100,walk?.003f*index:0.f,1,dark);
             } else rows(list, which * 50, 50, 0, 1);
         }
         if (which && trick_ == "weapon") {
@@ -698,11 +757,50 @@ private:
             if (which) square(list,index,true);
             return;
         }
-        if (which && !menu) square(list, index);
+        const bool missed_copy=which && ((trick_=="multi_stamp_queue" && index>=90 && index%11==0) ||
+                                         (pool() && index%3==0));
+        if (which && !menu && !missed_copy) square(list, index);
+        if (which && competing()) {
+            // Hellraiser: two full-resolution depth surfaces on the render
+            // queue. The more expensive, later one has the wrong geometry.
+            const auto other=at(depths_,2);
+            list->OMSetRenderTargets(0,nullptr,FALSE,&other);
+            place(list,float(width_),float(height_));
+            if (trick_!="multi_stamp_queue")
+                list->ClearDepthStencilView(other,D3D12_CLEAR_FLAG_DEPTH,far_value(),0,0,nullptr);
+            list->SetPipelineState(early()?competing_pso_.Get():shadow_pso_.Get());
+            for (int i=0;i<3;++i) rows(list,0,100,6.f,.25f);
+            if (early()) {
+                // Hellraiser 12:28:35. Full clear and geometry on one list,
+                // immediately followed by separate depth/stencil barriers.
+                if (trick_=="early_queue") barrier(list,other_.Get(),kWrite,kLayerRead,0);
+                barrier(list,other_.Get(),kWrite,kLayerRead,1);
+                list->OMSetRenderTargets(0,nullptr,FALSE,nullptr);
+            } else {
+                list->OMSetRenderTargets(0,nullptr,FALSE,nullptr);
+                barrier(list,other_.Get(),kWrite,kLayerRead);
+            }
+        }
+        if (which && pool()) {
+            // Four draws over what the last picture left there.
+            const auto other=at(depths_,2);
+            list->OMSetRenderTargets(0,nullptr,FALSE,&other);
+            place(list,float(width_),float(height_));
+            list->SetPipelineState(competing_pso_.Get());
+            rows(list,0,40,6.f,.25f);
+        }
         if (which && stamped()) {
             // StarRupture 00:12:28, list 60. One triangle writes, the next
             // only tests the same DSV. A barrier immediately ends the pass.
-            if (trick_!="gap_queue" || index<90 || index%11) {
+            // Lose a single scene copy while the weaker, independently
+            // validated full-size surface is still available.
+            if (missed_copy) {
+                // Invalidate the snapshot taken at the earlier DSV switch.
+                list->OMSetRenderTargets(1,&target,FALSE,&depth);
+                square(list,index);
+            } else if ((trick_!="gap_queue" || index<90 || index%11) &&
+                       // Hellraiser 13:38:53: two originals in a row without any depth.
+                       (trick_!="lost_queue" || index<240 || index%60>1)) {
                 list->OMSetRenderTargets(0,nullptr,FALSE,&depth);
                 list->SetPipelineState(read_pso_.Get());
                 list->DrawInstanced(3,1,0,0);
@@ -867,6 +965,11 @@ private:
         ID3D12DescriptorHeap* const heaps[] = {reads_.Get()};
         list->SetDescriptorHeaps(1, heaps);
         list->SetGraphicsRootDescriptorTable(1, reads_->GetGPUDescriptorHandleForHeapStart());
+        if (!apart_from_it) {
+            // The picture one probe cell to the right of its depth.
+            const float values[8]={0,0,0,0,trick_=="pool_wrong"?2.0f:0.0f,0,0,0};
+            list->SetGraphicsRoot32BitConstants(0,8,values,0);
+        }
         list->SetPipelineState(apart_from_it ? lay_pso_.Get() : finish_pso_.Get());
         list->DrawInstanced(3, 1, 0, 0);
         if (!apart_from_it) {
@@ -977,13 +1080,15 @@ private:
     UINT64 value_ = 0, count_ = 0;
     ComPtr<IDXGISwapChain3> chain_;
     Pending pictures_[kPictures];
+    ComPtr<ID3D12CommandAllocator> bundle_allocators_[2];
+    ComPtr<ID3D12GraphicsCommandList4> bundles_[2];
     ComPtr<ID3D12GraphicsCommandList4> lists_[kLists],post_;
     ComPtr<ID3D12DescriptorHeap> targets_, depths_, reads_;
     ComPtr<ID3D12RootSignature> signature_;
     ComPtr<ID3D12PipelineState> shadow_pso_, scene_pso_, over_pso_, square_pso_, finish_pso_,
-        hud_pso_, idle_pso_, layer_pso_, half_pso_, lay_pso_, read_pso_;
+        hud_pso_, idle_pso_, layer_pso_, half_pso_, lay_pso_, read_pso_, competing_pso_;
     ComPtr<ID3D12CommandSignature> dispatch_,indirect_draw_;
-    ComPtr<ID3D12Resource> backs_[3], picture_, scene_, shadow_, other_, arguments_,
+    ComPtr<ID3D12Resource> backs_[3], picture_, scene_, spare_, shadow_, other_, arguments_,
         layer_,composed_;
     D3D12_RESOURCE_STATES stencil_ = D3D12_RESOURCE_STATE_COMMON;
     UINT width_ = 0, height_ = 0;
