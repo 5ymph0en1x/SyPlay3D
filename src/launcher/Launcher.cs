@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
@@ -17,17 +18,19 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("SyPlay3D")]
 [assembly: AssemblyProduct("SyPlay3D")]
-[assembly: AssemblyVersion("0.3.0.0")]
-[assembly: AssemblyInformationalVersion("0.3.0")]
+[assembly: AssemblyVersion("0.4.0.0")]
+[assembly: AssemblyInformationalVersion("0.4.0")]
 
 namespace SyPlay {
-    internal sealed class Launcher {
+    internal sealed partial class Launcher {
         internal static readonly string Version = Assembly.GetExecutingAssembly().GetCustomAttribute<AssemblyInformationalVersionAttribute>().InformationalVersion;
         public readonly Window View;
         Preferences prefs;
         readonly LibrarySettings lib;
         readonly string learnedFolder;
+        // Keep every installation for profile and EXE collision checks, even when hidden.
         List<Game> catalog=new List<Game>();
+        ObservableCollection<Game> visibleGames=new ObservableCollection<Game>();
         Game game;
         TextBox activeSearch;
         CancellationTokenSource scan;
@@ -100,11 +103,27 @@ namespace SyPlay {
                 button.ContextMenu.IsOpen=true;
             });
             Target.SelectionChanged+=(s,e)=>{ if(!loading) Choose(""); };
-            Mode.SelectionChanged+=(s,e)=>{ if(!loading) Chosen(); };
+            Mode.SelectionChanged+=(s,e)=>{
+                if(loading) return;
+                string code=Mode.SelectedIndex<0?null:modeCodes[Mode.SelectedIndex];
+                if(code=="sequential") SwitchOutput(true);
+                else Chosen(code);
+            };
+            Mode.PreviewMouseLeftButtonDown+=(s,e)=>{
+                if(!Mode.IsDropDownOpen) PrepareFormatMenu(Keyboard.Modifiers);
+            };
+            Mode.DropDownClosed+=(s,e)=>PrepareFormatMenu(ModifierKeys.None);
             Picker.SelectionChanged+=(s,e)=>{
                 var selected=Picker.SelectedItem as Game;
                 if(!loading && selected!=null && selected!=game) Run(()=>SelectGame(selected));
             };
+            Picker.AddHandler(Button.ClickEvent,new RoutedEventHandler((s,e)=>{
+                var button=e.OriginalSource as Button;
+                if(button==null || button.Name!="HideGame") return;
+                e.Handled=true;
+                var row=button.DataContext as Game;
+                Run(()=>SetHidden(row,true));
+            }));
             Picker.DropDownOpened+=(s,e)=>{
                 SetupSearch();
                 View.Dispatcher.BeginInvoke(new Action(()=>{if(Picker.IsDropDownOpen) activeSearch.Focus();}));
@@ -121,6 +140,8 @@ namespace SyPlay {
             On("Shortcut",Shortcut);
             On("Report",Report);
             On("Remove",Remove);
+            BindGlasses();
+            BindLeia();
             On("Demo",()=>Start(true));
             On("Play",()=>{ if (session==null) Start(false); else session.Stop(); });
             View.Closing+=(s,e)=>{
@@ -157,7 +178,7 @@ namespace SyPlay {
                             StringComparison.CurrentCultureIgnoreCase)>=0;
                     });
                     hint.Visibility=Show(filter.Text.Length==0);
-                    empty.Visibility=Show(Picker.Items.Count==0);
+                    UpdateSearchResult();
                 } finally { loading=false; }
             };
             filter.PreviewKeyDown+=(s,e)=>{
@@ -168,6 +189,10 @@ namespace SyPlay {
                     e.Handled=true;
                 }
             };
+        }
+        void UpdateSearchResult() {
+            var empty=(TextBlock)Picker.Template.FindName("NoMatch",Picker);
+            empty.Visibility=Show(Picker.Items.Count==0);
         }
         void Describe(Game item) {
             Preferences saved;
@@ -205,19 +230,20 @@ namespace SyPlay {
             B("LocalBadge").Visibility=Visibility.Collapsed;
             foreach(var item in catalog) Describe(item);
             Text("Store").Text=Scanning?T("SCANNING LIBRARIES…"):
-                String.Format(T("GAME LIBRARY   /   {0} GAME{1}"),catalog.Count,catalog.Count==1?"":T("S"));
+                String.Format(T("GAME LIBRARY   /   {0} GAME{1}"),visibleGames.Count,visibleGames.Count==1?"":T("S"));
             Text("EmptyLibrary").Text=Scanning?T("Finding games…"):
-                T("Add a game folder");
+                catalog.Count>0?T("All games are hidden"):T("Add a game folder");
             Text("EmptyLibrary").Visibility=Show(game==null);
-            Picker.IsEnabled=!Scanning && catalog.Count>0;
+            Picker.IsEnabled=!Scanning && visibleGames.Count>0;
             B("Browse").Content=T("+  Add folder");
-            B("Manage").IsEnabled=!Scanning && (lib.Folders.Count>0 || lib.GameFolders.Count>0 || game!=null && game.Eligible);
+            B("Manage").IsEnabled=!Scanning && (lib.Folders.Count>0 || lib.GameFolders.Count>0 ||
+                catalog.Count>visibleGames.Count || game!=null && game.Eligible);
             B("Manage").Content=T("Manage  ▾");
             Find<CheckBox>("Markers").Visibility=Show(game!=null && game.Cyberpunk);
             Find<CheckBox>("AutoCalibrate").IsEnabled=game!=null && game.Eligible;
             loading=true;
             try {
-                Picker.ItemsSource=catalog;
+                Picker.ItemsSource=visibleGames;
                 Picker.SelectedItem=game;
                 Find<Slider>("Strength").Value=prefs.Strength;
                 Find<CheckBox>("Markers").IsChecked=prefs.Markers;
@@ -227,13 +253,48 @@ namespace SyPlay {
         }
         void SelectGame(Game selected) {
             game=selected;
-            if(game!=null) prefs=lib.For(game,prefs);
+            prefs=game==null?new Preferences{Language=lib.Language}:lib.For(game,prefs);
             ShowLibrary();
             loading=true;
             try {
                 Target.SelectedItem=PackingPolicy.Resolve(Target.Items.Cast<Output>(),prefs,packing);
             } finally { loading=false; }
             Choose(prefs.Format);
+        }
+        ObservableCollection<Game> VisibleGames() {
+            var hidden=new HashSet<string>(lib.HiddenGames);
+            return new ObservableCollection<Game>(catalog.Where(g=>!hidden.Contains(g.Key)));
+        }
+        void SetHidden(Game row,bool hide) {
+            if(Scanning || session!=null || !Find<Border>("LibraryPane").IsEnabled ||
+               row==null || !catalog.Contains(row) || visibleGames.Contains(row)!=hide) return;
+            var next=hide?game:row;
+            if(hide && row==game) {
+                // Prefer a neighbour in the search results, then in the full list.
+                var rows=Picker.Items.Count>1 ? Picker.Items.Cast<Game>().ToList() : visibleGames.ToList();
+                int index=rows.IndexOf(row);
+                next=rows.Count<2?null:rows[index+1<rows.Count?index+1:index-1];
+            }
+            string previous=lib.Selected;
+            lib.Selected=next==null?null:next.Key;
+            if(hide) lib.HiddenGames.Add(row.Key);
+            else lib.HiddenGames.Remove(row.Key);
+            try { if(!preview) Save(); }
+            catch {
+                lib.Selected=previous;
+                if(hide) lib.HiddenGames.Remove(row.Key);
+                else lib.HiddenGames.Add(row.Key);
+                throw;
+            }
+            loading=true;
+            try {
+                if(hide) visibleGames.Remove(row);
+                else visibleGames=VisibleGames();
+            } finally { loading=false; }
+            if(next!=game) SelectGame(next);
+            else ShowLibrary();
+            if(visibleGames.Count==0) Picker.IsDropDownOpen=false;
+            UpdateSearchResult();
         }
         void Populate(List<Game> items,string requested,string added,List<Output> outputs=null) {
             catalog=items;
@@ -243,16 +304,21 @@ namespace SyPlay {
                    entry.Choices.Contains(saved.Game)) entry.Exe=saved.Game;
             }
             ReadProfiles();
+            string prefix=added==null?null:added.TrimEnd('\\')+"\\";
             Game selected=null;
             if(requested!=null) selected=items.FirstOrDefault(g=>g.ShortcutId==requested);
-            else if(added!=null) {
-                var prefix=added.TrimEnd('\\')+"\\";
-                selected=items.FirstOrDefault(g=>(g.Root+"\\").StartsWith(prefix,StringComparison.OrdinalIgnoreCase) ||
-                    prefix.StartsWith(g.Root+"\\",StringComparison.OrdinalIgnoreCase));
-            }
+            else if(prefix!=null)
+                selected=items.Where(g=>prefix.StartsWith(g.Root+"\\",StringComparison.OrdinalIgnoreCase))
+                    .OrderByDescending(g=>g.Root.Length).FirstOrDefault();
+            // An explicit shortcut or re-adding this specific installation restores it.
+            // Scanning a shared parent never brings back its hidden children.
+            if(selected!=null) lib.HiddenGames.Remove(selected.Key);
+            visibleGames=VisibleGames();
+            if(selected==null && prefix!=null)
+                selected=visibleGames.FirstOrDefault(g=>(g.Root+"\\").StartsWith(prefix,StringComparison.OrdinalIgnoreCase));
             bool notFound=selected==null && (added!=null || requested!=null);
-            game=selected ?? items.FirstOrDefault(g=>g.Key==lib.Selected) ?? items.FirstOrDefault();
-            if(game!=null) prefs=lib.For(game,prefs);
+            game=selected ?? visibleGames.FirstOrDefault(g=>g.Key==lib.Selected) ?? visibleGames.FirstOrDefault();
+            prefs=game==null?new Preferences{Language=lib.Language}:lib.For(game,prefs);
             Refresh(true,outputs);
             if(notFound) Status(requested==null ?
                 T("No game found in this folder."):
@@ -268,14 +334,14 @@ namespace SyPlay {
             View.Dispatcher.BeginInvoke(new Action(RecheckDisplay));
         }
         async void RecheckDisplay() {
-            if(!View.IsLoaded || session!=null || restoring || Scanning) return;
+            if(!View.IsLoaded || session!=null || advancedGlasses || restoring || Scanning) return;
             int serial=++displayEvent;
             await Task.Delay(1500);
             if(serial==displayEvent && View.IsLoaded && session==null && !restoring && !Scanning)
                 Scan(null,displaysOnly:true);
         }
         public async void Scan(string requested,string added=null,bool displaysOnly=false) {
-            if(preview || session!=null || restoring) return;
+            if(preview || session!=null || advancedGlasses || restoring) return;
             ++displayEvent;
             if(scan!=null) scan.Cancel();
             var source=scan=new CancellationTokenSource();
@@ -372,6 +438,7 @@ namespace SyPlay {
         void Refresh() { Refresh(true); }
         void Refresh(bool readDisplays,List<Output> outputs=null) {
             B("Lang").Content=T("Français");
+            TranslateGlasses();
             ShowLibrary();
             Text("TargetLabel").Text=T("Output display");
             Text("ModeLabel").Text=T("3D format");
@@ -403,29 +470,56 @@ namespace SyPlay {
                 case "fp1080":return "Frame packing   ·   1080p   ·   24 Hz";
                 case "fp720":return "Frame packing   ·   720p   ·   "+code.Split(':')[1]+" Hz";
                 case "anaglyph":return T("Red / cyan anaglyph");
+                case "katanga":return "Katanga   ·   VRScreenCap";
+                case "sequential":return T("Shutter Glasses   ·   Leap Motion");
+                case "fsbs":return code=="fsbs" ? T("Full-SBS   ·   Borderless window") :
+                    code=="fsbs:desktop" ? T("Full-SBS   ·   Fit desktop") : "Full-SBS   ·   3840 × 1080   ·   60 Hz";
                 case "leiasr":return T("LeiaSR   ·   Glasses-free");
                 default:return (code.StartsWith("sbs")?T("Side by side"):T("Top and bottom"))+
                            "   ·   1080p   ·   "+code.Split(':')[1]+" Hz";
             }
         }
-        void Choose(string previous) {
+        List<string> modeCodes=new List<string>();
+        void SetFormats(string selected,bool reveal) {
             loading=true;
             try {
-                Mode.ItemsSource=Screen==null?null:Screen.Formats.Select(Label).ToList();
-                Mode.SelectedIndex=Screen==null?-1:Screen.Selection(previous);
+                modeCodes=Screen==null?new List<string>():Screen.Formats.Where(f=>f!="sequential").ToList();
+                if(reveal) modeCodes.Insert(0,"sequential");
+                Mode.ItemsSource=modeCodes.Select(Label).ToList();
+                Mode.SelectedIndex=modeCodes.IndexOf(selected);
             } finally { loading=false; }
-            Chosen();
         }
-        void Chosen() {
-            missing=Screen==null || Mode.SelectedIndex<0;
+        // Only a Ctrl-click on the format picker exposes glasses, for that opening.
+        // The saved format is independent of the items shown in this popup.
+        internal void PrepareFormatMenu(ModifierKeys modifiers) {
+            if(loading) return;
+            bool reveal=(modifiers&ModifierKeys.Control)!=0 && !Scanning && !restoring && session==null &&
+                Target.Items.Cast<Output>().Any(o=>o.Id=="window" && o.Formats.Contains("sequential"));
+            if(reveal!=modeCodes.Contains("sequential")) SetFormats(missing?null:prefs.Format,reveal);
+        }
+        void Choose(string previous) {
+            int index=Screen==null?-1:Screen.Selection(previous);
+            string code=index<0?null:Screen.Formats[index];
+            SetFormats(code,false);
+            Chosen(code);
+        }
+        void Chosen(string code) {
+            missing=Screen==null || code==null;
             if (!missing) {
                 prefs.Target=Screen.Id;
                 prefs.TargetEdid=Screen.Edid;
-                prefs.Format=Screen.Formats[Mode.SelectedIndex];
+                prefs.Format=code;
             }
+            ShowOutput();
+            ShowLeia();
             Text("Hint").Text=missing?T("Choose an available display and format."):
                 prefs.Format=="anaglyph"?T("Red and cyan glasses. Desktop mode stays unchanged."):
-                prefs.Format=="leiasr"?T("Use borderless mode. Ctrl+Alt+End stops 3D."):
+                prefs.Format=="fsbs"?T("Capture the 3840 × 1080 window in Full-SBS. Ctrl+Alt+End stops 3D."):
+                prefs.Format=="fsbs:desktop"?T("Stream the main display in Full-SBS. Keep the game in focus. Ctrl+Alt+End stops 3D."):
+                prefs.Format=="fsbs:60"?T("Set your XR glasses to 3D. Each eye gets 1920 × 1080."):
+                prefs.Format=="katanga"?T("Start VRScreenCap once the mono preview appears. Ctrl+Alt+End stops 3D."):
+                prefs.Format=="sequential"?T("Play directly or calibrate here. In game, Ctrl+Alt+T shows the card and Ctrl+Alt+End stops 3D."):
+                prefs.Format=="leiasr"?LeiaHint():
                 prefs.Format.EndsWith(":60")?T("60 Hz on launch. Check that the HDMI link is stable."):
                 prefs.Format.StartsWith("fp")?T("Automatic 3D on a compatible projector."):
                 T("Select the matching 3D format on the TV or projector.");
@@ -438,6 +532,7 @@ namespace SyPlay {
         }
         void Inspect() {
             bool complete=AppFiles.Complete();
+            B("CalibrateGlasses").IsEnabled=AppFiles.RendererReady() && !Scanning && !missing && session==null;
             B("Play").Visibility=Visibility.Visible;
             B("Play").IsEnabled=B("Shortcut").IsEnabled=false;
             B("Remove").Visibility=B("Fix").Visibility=Visibility.Collapsed;
@@ -513,7 +608,8 @@ namespace SyPlay {
             string message;
             switch(check) {
                 case Check.MissingGame:
-                    message=T("Add a folder or choose an installed game."); break;
+                    message=game==null && catalog.Count>0?T("Choose Manage → Hidden games to show a game again."):
+                        T("Add a folder or choose an installed game."); break;
                 case Check.BadSource:
                     message=issue+T(" is missing or incompatible in SyPlay3D. Extract the package again."); break;
                 case Check.Blocked:
@@ -649,7 +745,7 @@ namespace SyPlay {
                 var interpolation=new MenuItem {
                     Header=T("NVIDIA 3D interpolation · beta"),
                     IsCheckable=true,IsChecked=prefs.FrameGeneration,
-                    IsEnabled=driver || prefs.FrameGeneration,
+                    IsEnabled=prefs.Format!="sequential" && (driver || prefs.FrameGeneration),
                     ToolTip=driver?
                         T("Uses NVIDIA Optical Flow when timing allows. May add latency and artifacts. Turn off in-game frame generation."):
                         T("NVIDIA Optical Flow driver not found.")
@@ -659,17 +755,33 @@ namespace SyPlay {
                 interpolation.Click+=(s,e)=>selected.FrameGeneration=interpolation.IsChecked;
                 menu.Items.Add(interpolation);
             }
-            if((lib.Folders.Count>0 || lib.GameFolders.Count>0) && menu.Items.Count>0) menu.Items.Add(new Separator());
-            foreach(var path in lib.Folders.Concat(lib.GameFolders)) {
-                var forget=new MenuItem{Header=T("Forget  ·  ")+path,
-                    ToolTip=T("Forget this folder without deleting any files. Steam libraries are still detected automatically.")};
-                forget.Click+=(s,e)=>Run(()=>{
-                    lib.Folders.Remove(path);
-                    lib.GameFolders.Remove(path);
-                    if(!preview) Save();
-                    Scan(null);
-                });
-                menu.Items.Add(forget);
+            int hiddenCount=catalog.Count-visibleGames.Count;
+            if((hiddenCount>0 || lib.Folders.Count>0 || lib.GameFolders.Count>0) && menu.Items.Count>0)
+                menu.Items.Add(new Separator());
+            if(hiddenCount>0) {
+                var hidden=new MenuItem{Header=String.Format(T("Hidden games ({0})"),hiddenCount)};
+                foreach(var entry in catalog.Except(visibleGames)) {
+                    var restore=new MenuItem{Header=entry.Title.Replace("_","__"),
+                        ToolTip=T("Show this game in the library again.")+"\n"+entry.Root};
+                    restore.Click+=(s,e)=>Run(()=>SetHidden(entry,false));
+                    hidden.Items.Add(restore);
+                }
+                menu.Items.Add(hidden);
+            }
+            if(lib.Folders.Count>0 || lib.GameFolders.Count>0) {
+                var folders=new MenuItem{Header=T("Remove folder")};
+                foreach(var path in lib.Folders.Concat(lib.GameFolders)) {
+                    var remove=new MenuItem{Header=path.Replace("_","__"),
+                        ToolTip=T("Stop scanning this folder. Files and settings are kept. Steam libraries may still be detected automatically.")};
+                    remove.Click+=(s,e)=>Run(()=>{
+                        lib.Folders.Remove(path);
+                        lib.GameFolders.Remove(path);
+                        if(!preview) Save();
+                        Scan(null);
+                    });
+                    folders.Items.Add(remove);
+                }
+                menu.Items.Add(folders);
             }
             return menu;
         }
@@ -821,6 +933,8 @@ namespace SyPlay {
                 "Remembered mode "+(prefs.WorkingMode.HasValue?prefs.WorkingMode.ToString():"-"),
                 "Markers "+prefs.Markers,"AutoCalibrate "+prefs.AutoCalibrate,
                 "SyPlay3D interpolation "+prefs.FrameGeneration,"Last issue "+lastIssue};
+            if(prefs.Format=="leiasr" && prefs.Leia!=null)
+                lines.Add("LeiaSR "+(prefs.Leia.Enabled?prefs.Leia.Arguments().Trim():"display defaults"));
             if(game!=null && GameFrameGen.Configured(game.Exe,
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData)))
                 lines.Add("In-game frame generation enabled in settings");
@@ -906,22 +1020,31 @@ namespace SyPlay {
             B("Play").Content=busy?T("Stop 3D"):T("Play in 3D");
         }
         public void Start(bool demo) {
-            if(session!=null || preview || Scanning || restoring) return;
+            if(session!=null || advancedGlasses || preview || Scanning || restoring) return;
             Inspect();
             if (missing || !(demo?B("Demo"):B("Play")).IsEnabled) return;
-            if (new[]{"sj3d_engine","sj3d_source"}.Any(n=>Process.GetProcessesByName(n).Length>0)) {
-                Status(T("A renderer or test is already running."),false);
-                return;
-            }
+            if (RendererRunning()) return;
             Save();
             if(!demo && prefs.RetrainExe!=null) { ReadProfiles(); Describe(game); }
-            string arguments=Screen.Arguments(prefs,demo,Process.GetCurrentProcess().Id,Retraining);
+            string arguments=Screen.Arguments(prefs,demo,Process.GetCurrentProcess().Id,Retraining,glasses);
             if(!demo && game.Standalone) arguments+=" --local-profile "+game.ProfileName;
             interpolationUnavailable=false;
             var selected=game;
             var activeMode=installedMode;
             var active=new Session(View.Dispatcher,arguments,()=>Session.StartGame(game,demo,prefs.Format),
                 phase=>{
+                    if (phase=="leia:panel" || phase=="leia:image") {
+                        LeiaCapability(phase=="leia:panel");
+                        return;
+                    }
+                    if (phase.StartsWith("leap:",StringComparison.Ordinal)) {
+                        LeapStatus(phase.Substring(5));
+                        return;
+                    }
+                    if (phase=="katanga") {
+                        Status(T("Stereo pair ready · Open VRScreenCap"),true);
+                        return;
+                    }
                     if (phase.StartsWith("game-fg-",StringComparison.Ordinal)) {
                         if(!demo) ShowGameFrameGen(phase);
                         return;
@@ -984,6 +1107,7 @@ namespace SyPlay {
                 case 8: Status(T("Connected but no frames received. Check the add-on."),false);return;
                 case 9: Status(T("Display mode not restored. Reconnect the same display and restart the renderer."),false);return;
                 case 10: Status(T("LeiaSR unavailable. Check your display software, then refresh."),false);return;
+                case 11: Status(T("Katanga unavailable. Close other stereo senders and check the GPU log."),false);return;
                 default: Status(T("Renderer failed. Check format and files."),false);return;
             }
         }

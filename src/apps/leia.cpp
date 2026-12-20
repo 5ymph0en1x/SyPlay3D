@@ -43,7 +43,7 @@ OpenLeia load_adapter(const char*& reason) {
     }
     reason = "incompatible SyPlayLeiaSR.dll";
     return reinterpret_cast<OpenLeia>(reinterpret_cast<void*>(
-        GetProcAddress(module, "SyPlayOpenLeiaV1")));
+        GetProcAddress(module, "SyPlayOpenLeiaV2")));
 }
 
 }  // namespace

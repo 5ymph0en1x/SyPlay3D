@@ -1,6 +1,6 @@
 # Testing and reporting issues
 
-Reports from different projectors, TVs and GPUs are especially useful for this beta.
+If the orange ball came out in front of the blue one, we would like to know what you plugged in. If the blue one came out in front, we would very much like to know what you plugged in.
 
 ## Before opening an issue
 
@@ -11,12 +11,23 @@ Reports from different projectors, TVs and GPUs are especially useful for this b
 
 If the problem involves an existing mod or a different ReShade version, list it. Leave the existing installation intact while reporting the conflict.
 
+## Which picture reached which eye?
+
+Use the [display report](.github/ISSUE_TEMPLATE/display_report.yml) for a working setup too. Give the model, connection, resolution and refresh rate. Tell us what happened in the ten-second test and what changed once the game took over.
+
+| Output | The detail that helps |
+| --- | --- |
+| Full-SBS | Which app took the picture? Did it capture one window or the whole desktop? For XR glasses, did Windows offer 3840 × 1080 at 60 Hz? |
+| Katanga | Name the reader and version. Did it see both eyes after the one-eye preview appeared? Were both programs on the same GPU? |
+| Shutter Glasses | Give the monitor refresh, glasses and emitter, 48 or 60 beats/s, lit refreshes and Windows HDR state. Did the [card](docs/SHUTTER.md#optional-calibration) give white on the left and black on the right? |
+| LeiaSR | Give the panel and software version, **Panel + image** or **Image only**, and what changed on the same bright edge with **Ctrl+Alt+G**. Did the desktop go back to 2D? |
+
 ## What to share
 
-**Export diagnostics** creates a local text file. Review it before attaching relevant lines to an issue. Remove personal identifiers, account names and local paths. Never attach credentials, save files, full game captures, game binaries or third-party DLLs.
+**Export diagnostics** creates a local text file. Review it before attaching relevant lines to an issue. Remove personal identifiers, account names, local paths and display fingerprints. Never attach credentials, save files, full game captures, game binaries or third-party DLLs.
 
 ## Developing locally
 
 See [Building SyPlay3D](docs/BUILDING.md). For a proposed change, explain the problem and provide a repeatable test. Identify software-only checks and physical display tests separately. For a renderer change, compile and execute the relevant shaders through the native test harness.
 
-Keep the English interface strings and the [French translation](src/launcher/locales/fr.json) in sync. Keep build products, profiles containing personal settings and recorded frames out of version control.
+Keep the English interface strings and the [French translation](src/launcher/locales/fr.json) in sync. The [advanced glasses pages](src/oled/Texts.cs) carry both languages together. Keep build products, profiles containing personal settings and recorded frames out of version control.

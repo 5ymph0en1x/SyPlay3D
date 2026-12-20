@@ -1,6 +1,8 @@
 #include "apps/calibration_display.h"
 
 #include <algorithm>
+#include <cmath>
+#include <DirectXPackedVector.h>
 
 namespace sj3d {
 
@@ -35,7 +37,7 @@ namespace {
 
 // Rasterize only when the counters change. No window, screen DC or font installation.
 ComPtr<ID3D11Texture2D> make_card(ID3D11Device* device, const CalibrationProgress& p,
-                                 bool fr, DepthHint hint, int w, int h) {
+                                 bool fr, DepthHint hint, int w, int h, bool linear) {
     const auto label = calibration_caption(p,fr,hint);
     const bool warning = hint == DepthHint::Intermittent || p.phase == CalibrationPhase::NoDepth || p.phase == CalibrationPhase::Error ||
                          p.phase == CalibrationPhase::Inconclusive;
@@ -97,7 +99,21 @@ ComPtr<ID3D11Texture2D> make_card(ID3D11Device* device, const CalibrationProgres
     desc.Height = h;
     desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
     desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    const D3D11_SUBRESOURCE_DATA data{rgba.data(),UINT(w)*4,0};
+    D3D11_SUBRESOURCE_DATA data{rgba.data(),UINT(w)*4,0};
+    using namespace DirectX::PackedVector;
+    std::vector<HALF> light;
+    if (linear) {
+        desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        HALF table[256];
+        for (int i = 0; i < 256; ++i) {
+            const float x = float(i)/255;
+            table[i] = XMConvertFloatToHalf(x <= .04045f ? x/12.92f : std::pow((x+.055f)/1.055f,2.4f));
+        }
+        light.reserve(4*rgba.size());
+        for (const auto pixel : rgba)
+            for (int shift = 0; shift < 32; shift += 8) light.push_back(table[(pixel >> shift) & 255]);
+        data = {light.data(), UINT(w)*8, 0};
+    }
     ComPtr<ID3D11Texture2D> result;
     device->CreateTexture2D(&desc,&data,&result);
     return result;
@@ -128,10 +144,12 @@ void CalibrationDisplay::draw(const Gpu& gpu,const Texture& left,const Texture& 
     left.tex->GetDesc(&d);
     if (d.Width < 320 || d.Height < 160) return;
     const UINT w = std::clamp(d.Width/5,300u,640u);
-    if (width_ != w) {
+    const bool linear = d.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+    if (width_ != w || linear != linear_) {
+        linear_ = linear;
         width_ = w;
         height_ = w/6;
-        card_ = make_card(gpu.device.Get(),*state_,french_,hint_,width_,height_);
+        card_ = make_card(gpu.device.Get(),*state_,french_,hint_,width_,height_,linear);
     }
     if (!card_) return;
     for (auto* eye : {left.tex.Get(),right.tex.Get()})

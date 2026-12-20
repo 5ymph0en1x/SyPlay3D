@@ -42,6 +42,56 @@
             <Setter Property="Padding" Value="8,6"/>
             <Setter Property="FontSize" Value="13"/>
         </Style>
+        <Style x:Key="Segment" TargetType="RadioButton">
+            <Setter Property="Foreground" Value="#BDD0E7"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="FontSize" Value="13"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="RadioButton">
+                        <Border Name="Surface" Background="Transparent" CornerRadius="6"
+                                BorderThickness="1" BorderBrush="Transparent" Padding="10,6">
+                            <ContentPresenter VerticalAlignment="Center" HorizontalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Surface" Property="Background" Value="#273953"/>
+                            </Trigger>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="Surface" Property="Background" Value="#245058"/>
+                                <Setter Property="Foreground" Value="#83FFE1"/>
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="Surface" Property="BorderBrush" Value="White"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="Surface" Property="Opacity" Value=".55"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="Switch" TargetType="Border">
+            <Setter Property="Background" Value="#182537"/>
+            <Setter Property="CornerRadius" Value="8"/>
+            <Setter Property="Padding" Value="3"/>
+        </Style>
+        <Style x:Key="HideGameButton" TargetType="Button" BasedOn="{StaticResource Small}">
+            <Setter Property="Width" Value="30"/>
+            <Setter Property="Height" Value="30"/>
+            <Setter Property="Padding" Value="0"/>
+            <Setter Property="Margin" Value="8,0,0,0"/>
+            <Setter Property="Focusable" Value="False"/>
+            <Setter Property="Foreground" Value="#9CB1CB"/>
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="Background" Value="#703840"/>
+                    <Setter Property="Foreground" Value="#FFE4DF"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
         <Style TargetType="ComboBox">
             <Setter Property="Height" Value="38"/>
             <Setter Property="Foreground" Value="#F3F8FF"/>
@@ -128,6 +178,7 @@
     </Window.Resources>
     <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
       <StackPanel Margin="26,16,26,14">
+       <StackPanel Name="MainPane">
         <DockPanel Margin="0,0,0,17">
             <Button DockPanel.Dock="Right" Name="Lang" Style="{StaticResource Small}"/>
             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
@@ -169,9 +220,35 @@
                     <Grid>
                         <ComboBox Name="Games" Tag="Library" Height="60" TextSearch.TextPath="Title"
                                   IsTextSearchEnabled="True" MaxDropDownHeight="370">
+                            <ComboBox.ItemContainerStyle>
+                                <Style TargetType="ComboBoxItem">
+                                    <Setter Property="Template">
+                                        <Setter.Value>
+                                            <ControlTemplate TargetType="ComboBoxItem">
+                                                <Border Name="Row" Background="Transparent" Padding="9,7" CornerRadius="4">
+                                                    <DockPanel Width="370">
+                                                        <Button Name="HideGame" DockPanel.Dock="Right" Style="{StaticResource HideGameButton}"
+                                                                ToolTip="{Binding HideLabel}" AutomationProperties.Name="{Binding HideLabel}">
+                                                            <Path Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                                                  StrokeThickness="1.6" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                                                  Data="M 0,0 L 10,10 M 10,0 L 0,10"/>
+                                                        </Button>
+                                                        <ContentPresenter/>
+                                                    </DockPanel>
+                                                </Border>
+                                                <ControlTemplate.Triggers>
+                                                    <Trigger Property="IsHighlighted" Value="True">
+                                                        <Setter TargetName="Row" Property="Background" Value="#324967"/>
+                                                    </Trigger>
+                                                </ControlTemplate.Triggers>
+                                            </ControlTemplate>
+                                        </Setter.Value>
+                                    </Setter>
+                                </Style>
+                            </ComboBox.ItemContainerStyle>
                             <ComboBox.ItemTemplate>
                                 <DataTemplate>
-                                    <Grid Width="370" ToolTip="{Binding Tip}">
+                                    <Grid MaxWidth="370" ToolTip="{Binding Tip}">
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/>
                                         </Grid.ColumnDefinitions>
@@ -215,7 +292,7 @@
             </Grid>
         </Border>
         <StackPanel Name="PreferencesPane" Margin="0,20,0,0">
-            <Grid>
+            <Grid Name="DisplayPane">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="1*"/><ColumnDefinition Width="16"/><ColumnDefinition Width="1*"/>
                 </Grid.ColumnDefinitions>
@@ -228,7 +305,106 @@
                     <ComboBox Name="Mode"/>
                 </StackPanel>
             </Grid>
+            <StackPanel Name="ShutterPane" Visibility="Collapsed">
+              <DockPanel Margin="0,-5,0,9">
+                <Button Name="OtherOutputs" DockPanel.Dock="Right" Style="{StaticResource Small}"/>
+                <Button Name="AdvancedGlasses" DockPanel.Dock="Right" Style="{StaticResource Small}" Foreground="#79EFDA"/>
+                <Path Stroke="#65EED1" StrokeThickness="1.6" VerticalAlignment="Center" Margin="0,0,9,0"
+                      StrokeLineJoin="Round"
+                      Data="M1,5 H10 L9,10 Q8,13 5,13 Q2,13 1,10 Z M14,5 H23 L22,10 Q21,13 18,13 Q15,13 14,10 Z M10,7 Q12,5 14,7 M1,5 L4,1 M23,5 L20,1"/>
+                <TextBlock Name="GlassesDisplay" Foreground="#80F3D8" FontWeight="SemiBold" VerticalAlignment="Center"/>
+              </DockPanel>
+              <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="160"/><ColumnDefinition Width="142"/>
+                    <ColumnDefinition Width="*"/><ColumnDefinition Width="174"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel>
+                    <TextBlock Name="BeatLabel" Style="{StaticResource Section}"/>
+                    <Border Style="{StaticResource Switch}" HorizontalAlignment="Left">
+                        <StackPanel Orientation="Horizontal">
+                            <RadioButton Name="Beat60" Content="60 Hz" Style="{StaticResource Segment}"/>
+                            <RadioButton Name="Beat48" Content="48 Hz" Style="{StaticResource Segment}"/>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
+                <StackPanel Grid.Column="1">
+                    <TextBlock Name="LightLabel" Style="{StaticResource Section}"/>
+                    <Border Style="{StaticResource Switch}" HorizontalAlignment="Left">
+                        <UniformGrid Rows="1" Width="110">
+                            <RadioButton Name="Light2" Content="2" Style="{StaticResource Segment}"/>
+                            <RadioButton Name="Light16" Style="{StaticResource Segment}"/>
+                        </UniformGrid>
+                    </Border>
+                </StackPanel>
+                <StackPanel Grid.Column="2">
+                    <TextBlock Name="BoostLabel" Style="{StaticResource Section}"/>
+                    <CheckBox Name="Boost" Foreground="#F3F7FD" VerticalContentAlignment="Center" Height="38"/>
+                </StackPanel>
+                <StackPanel Grid.Column="3">
+                    <TextBlock Name="CardLabel" Style="{StaticResource Section}"/>
+                    <Button Name="CalibrateGlasses" Padding="8,7" Height="38"/>
+                </StackPanel>
+              </Grid>
+            </StackPanel>
             <TextBlock Name="Hint" TextWrapping="Wrap" Foreground="#9BB2CD" FontSize="13" Margin="0,8,0,0"/>
+            <Border Name="LeiaPane" Visibility="Collapsed" CornerRadius="9" Padding="12,6" Margin="0,10,0,0" Background="#172335">
+              <StackPanel>
+                <DockPanel Height="30">
+                    <Button Name="LeiaAdjust" DockPanel.Dock="Right" Style="{StaticResource Small}" Foreground="#79EFDA" Padding="7,4"/>
+                    <Button Name="LeiaReset" DockPanel.Dock="Right" Style="{StaticResource Small}" Padding="7,4"/>
+                    <CheckBox Name="LeiaEnable" Foreground="#F3F7FD" VerticalContentAlignment="Center"
+                              FontWeight="SemiBold" Margin="0,0,16,0"/>
+                    <TextBlock Name="LeiaSupport" Foreground="#9BB2CD" VerticalAlignment="Center" FontSize="12"/>
+                </DockPanel>
+                <Grid Name="LeiaAdvanced" Visibility="Collapsed" Margin="0,5,0,4">
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/><ColumnDefinition Width="22"/><ColumnDefinition Width="*"/>
+                  </Grid.ColumnDefinitions>
+                  <StackPanel Name="LeiaPanelControls">
+                    <DockPanel Height="30" Margin="0,0,0,3">
+                        <TextBlock Name="LeiaModeLabel" VerticalAlignment="Center" Width="123" FontWeight="SemiBold" FontSize="13"/>
+                        <ComboBox Name="LeiaMode" Height="29" FontSize="13"/>
+                    </DockPanel>
+                    <DockPanel Height="27">
+                        <TextBlock Name="LeiaStrengthLabel" Width="123" VerticalAlignment="Center" FontSize="13" Foreground="#BDCCDF"/>
+                        <TextBlock Name="LeiaStrengthValue" DockPanel.Dock="Right" Width="54" TextAlignment="Right"
+                                   VerticalAlignment="Center" FontSize="13" Foreground="#75EBD8"/>
+                        <Slider Name="LeiaStrength" Minimum="0" Maximum="300" IsSnapToTickEnabled="True"
+                                VerticalAlignment="Center" TickFrequency="5" SmallChange="5" LargeChange="10"/>
+                    </DockPanel>
+                    <DockPanel Height="27">
+                        <TextBlock Name="LeiaContrastLabel" Width="123" VerticalAlignment="Center" FontSize="13" Foreground="#BDCCDF"/>
+                        <TextBlock Name="LeiaContrastValue" DockPanel.Dock="Right" Width="54" TextAlignment="Right"
+                                   VerticalAlignment="Center" FontSize="13" Foreground="#75EBD8"/>
+                        <Slider Name="LeiaContrast" Minimum="50" Maximum="100" IsSnapToTickEnabled="True"
+                                VerticalAlignment="Center" TickFrequency="1" SmallChange="1" LargeChange="2"/>
+                    </DockPanel>
+                  </StackPanel>
+                  <TextBlock Name="LeiaPanelHelp" TextWrapping="Wrap" Foreground="#BDCCDF" VerticalAlignment="Center"
+                             FontSize="13" Margin="0,0,14,0"/>
+                  <Border Grid.Column="1" Width="1" Background="#364760" Margin="0,3"/>
+                  <StackPanel Grid.Column="2">
+                    <TextBlock Name="LeiaImage" FontWeight="SemiBold" FontSize="13" VerticalAlignment="Center"
+                               Margin="0,6,0,9"/>
+                    <DockPanel Height="27">
+                        <TextBlock Name="LeiaSqueezeLabel" Width="123" VerticalAlignment="Center" FontSize="13" Foreground="#BDCCDF"/>
+                        <TextBlock Name="LeiaSqueezeValue" DockPanel.Dock="Right" Width="54" TextAlignment="Right"
+                                   VerticalAlignment="Center" FontSize="13" Foreground="#75EBD8"/>
+                        <Slider Name="LeiaSqueeze" Minimum="70" Maximum="100" IsSnapToTickEnabled="True"
+                                VerticalAlignment="Center" TickFrequency="1" SmallChange="1" LargeChange="2"/>
+                    </DockPanel>
+                    <DockPanel Height="27">
+                        <TextBlock Name="LeiaLiftLabel" Width="123" VerticalAlignment="Center" FontSize="13" Foreground="#BDCCDF"/>
+                        <TextBlock Name="LeiaLiftValue" DockPanel.Dock="Right" Width="54" TextAlignment="Right"
+                                   VerticalAlignment="Center" FontSize="13" Foreground="#75EBD8"/>
+                        <Slider Name="LeiaLift" Minimum="0" Maximum="10" IsSnapToTickEnabled="True"
+                                VerticalAlignment="Center" TickFrequency="1" SmallChange="1" LargeChange="2"/>
+                    </DockPanel>
+                  </StackPanel>
+                </Grid>
+              </StackPanel>
+            </Border>
             <Grid Margin="0,18,0,0">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="1*"/><ColumnDefinition Width="24"/><ColumnDefinition Width="1*"/>
@@ -247,7 +423,22 @@
                 </StackPanel>
             </Grid>
         </StackPanel>
-        <Border Margin="0,20,0,0" CornerRadius="8" Padding="14,12" Background="#172335">
+       </StackPanel>
+       <StackPanel Name="CardPane" Visibility="Collapsed">
+            <DockPanel>
+                <Button Name="Done" DockPanel.Dock="Right" Padding="16,7"/>
+                <TextBlock Name="CardTitle" FontSize="18" FontWeight="SemiBold" Foreground="#80F3D8" VerticalAlignment="Center"/>
+            </DockPanel>
+            <TextBlock Name="CardHelp" Margin="0,8,0,14" TextWrapping="Wrap" Foreground="#BDD0E7"/>
+            <DockPanel Name="CardControls">
+                <Button Name="SwapEyes" DockPanel.Dock="Right"/>
+                <Button Name="Earlier" Content="−" Width="44" FontSize="18" Padding="4,5"/>
+                <TextBlock Name="Offset" Width="104" TextAlignment="Center" VerticalAlignment="Center" FontWeight="SemiBold" FontSize="17"/>
+                <Button Name="Later" Content="+" Width="44" FontSize="18" Padding="4,5"/>
+                <TextBlock Name="EyeOrder" TextAlignment="Center" VerticalAlignment="Center"/>
+            </DockPanel>
+       </StackPanel>
+        <Border Margin="0,17,0,0" CornerRadius="8" Padding="14,12" Background="#172335">
             <StackPanel>
               <DockPanel LastChildFill="True">
                 <Ellipse Name="Lamp" Width="9" Height="9" Fill="#64F3D0" Margin="0,0,10,0" VerticalAlignment="Center"/>
@@ -257,13 +448,14 @@
                            Foreground="#65EED1" Background="#314665" Visibility="Collapsed"/>
             </StackPanel>
         </Border>
-        <Grid Margin="0,18,0,0">
+        <Button Name="CardPlay" Visibility="Collapsed" Margin="0,14,0,0" Background="#65EED1" Foreground="#0B2031" FontSize="17" MinHeight="44"/>
+        <Grid Name="LaunchActions" Margin="0,18,0,0">
             <Grid.ColumnDefinitions><ColumnDefinition Width="2*"/><ColumnDefinition Width="12"/><ColumnDefinition Width="1*"/></Grid.ColumnDefinitions>
             <Button Name="Play" Background="#65EED1" Foreground="#0B2031" FontSize="17" MinHeight="49"/>
             <Button Name="Fix" Background="#65EED1" Foreground="#0B2031" FontSize="17" MinHeight="49" Visibility="Collapsed"/>
             <Button Name="Demo" Grid.Column="2" FontSize="14"/>
         </Grid>
-        <WrapPanel Margin="-7,8,0,0">
+        <WrapPanel Name="Footer" Margin="-7,8,0,0">
             <Button Name="Shortcut" Style="{StaticResource Small}"/>
             <Button Name="Refresh" Style="{StaticResource Small}"/>
             <Button Name="Report" Style="{StaticResource Small}"/>

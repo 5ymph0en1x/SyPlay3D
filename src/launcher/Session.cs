@@ -173,6 +173,9 @@ namespace SyPlay {
         readonly Action startSource;
         const string DepthPrefix="SYPLAY DEPTH STATUS ";
         const string StablePrefix="SYPLAY DEPTH STABLE ";
+        const string KatangaPrefix="SYPLAY KATANGA ";
+        const string LeapPrefix="SYPLAY LEAP ";
+        const string CardPrefix="SYPLAY CARD ";
         readonly Action<string> stable;
         bool started, connected, reported, stopping, ended;
         int failure;
@@ -190,9 +193,13 @@ namespace SyPlay {
             engine.StartInfo.RedirectStandardError=true;
             engine.OutputDataReceived+=(s,e)=> {
                 if (e.Data=="SYPLAY READY" || e.Data=="SYPLAY CONNECTED" ||
+                    e.Data=="SYPLAY LEIA PANEL" || e.Data=="SYPLAY LEIA IMAGE" ||
                     e.Data=="SYPLAY FRAMEGEN UNAVAILABLE" || GameFrameGen.Phase(e.Data)!=null ||
                     (e.Data!=null && e.Data.StartsWith(DepthPrefix,StringComparison.Ordinal)) ||
                     (e.Data!=null && e.Data.StartsWith(StablePrefix,StringComparison.Ordinal)) ||
+                    (e.Data!=null && e.Data.StartsWith(KatangaPrefix,StringComparison.Ordinal)) ||
+                    (e.Data!=null && e.Data.StartsWith(LeapPrefix,StringComparison.Ordinal)) ||
+                    (e.Data!=null && e.Data.StartsWith(CardPrefix,StringComparison.Ordinal)) ||
                     (e.Data!=null && e.Data.StartsWith(CalibrationUpdate.Prefix,StringComparison.Ordinal)))
                     ui.BeginInvoke(new Action(()=>Receive(e.Data)));
             };
@@ -211,7 +218,15 @@ namespace SyPlay {
         }
         void Receive(string line) {
             if (ended || stopping || engine.HasExited) return;
-            if (line=="SYPLAY READY" && !started) {
+            if (startSource==null) {
+                if(line.StartsWith(CardPrefix,StringComparison.Ordinal)) update("card:"+line.Substring(CardPrefix.Length));
+                if(line.StartsWith(LeapPrefix,StringComparison.Ordinal)) update("leap:"+line.Substring(LeapPrefix.Length));
+                return;
+            }
+            // The live weaver reports its capabilities before READY and again on GPU changes.
+            if (line=="SYPLAY LEIA PANEL" || line=="SYPLAY LEIA IMAGE") {
+                update(line=="SYPLAY LEIA PANEL"?"leia:panel":"leia:image");
+            } else if (line=="SYPLAY READY" && !started) {
                 started=true;
                 try {
                     startSource();
@@ -225,6 +240,9 @@ namespace SyPlay {
                 connected=true;
                 update("connected");
             }
+            else if(connected && line.StartsWith(KatangaPrefix,StringComparison.Ordinal)) update("katanga");
+            else if(started && line.StartsWith(LeapPrefix,StringComparison.Ordinal))
+                update("leap:"+line.Substring(LeapPrefix.Length));
             else if(connected && line.StartsWith(DepthPrefix,StringComparison.Ordinal))
                 update("depth:"+line.Substring(DepthPrefix.Length));
             else if(connected && line.StartsWith(StablePrefix,StringComparison.Ordinal)) {
@@ -261,7 +279,11 @@ namespace SyPlay {
         static extern uint GetWindowThreadProcessId(IntPtr window,out uint process);
         [DllImport("user32.dll")]
         static extern bool PostMessage(IntPtr window,uint message,IntPtr w,IntPtr l);
-        void RequestClose() {
+        public bool AdjustCard(int key) {
+            return startSource==null && !ended && !stopping && !engine.HasExited &&
+                PostToEngine(0x0312,(IntPtr)key); // WM_HOTKEY
+        }
+        bool PostToEngine(uint message,IntPtr key) {
             // The LeiaSR overlay stays hidden until the game has a picture.
             // CloseMainWindow only knows about visible windows.
             IntPtr w=IntPtr.Zero;
@@ -269,16 +291,16 @@ namespace SyPlay {
                 uint pid;
                 GetWindowThreadProcessId(w,out pid);
                 if (pid==engine.Id) {
-                    PostMessage(w,0x0010,IntPtr.Zero,IntPtr.Zero);
-                    return;
+                    return PostMessage(w,message,key,IntPtr.Zero);
                 }
             }
+            return false;
         }
         void Poll() {
             if (ended) return;
             if (!engine.HasExited) {
                 if (stopping) {
-                    RequestClose();
+                    PostToEngine(0x0010,IntPtr.Zero); // WM_CLOSE
                 }
                 return;
             }
@@ -306,7 +328,8 @@ namespace SyPlay {
         }
         public static void StartGame(Game game,bool demo,string format) {
             if (demo) {
-                string rate=format.EndsWith(":60")?"60":format.EndsWith(":50")?"50":"24";
+                string rate=format.EndsWith(":60") || format.StartsWith("fsbs") || format=="katanga" || format=="sequential"
+                    ? "60" : format.EndsWith(":50")?"50":"24";
                 using (Process.Start(AppFiles.Hidden(AppFiles.Source,
                     "--size 1280x720 --fps "+rate+" --seconds 10 --hud"))) {}
                 return;

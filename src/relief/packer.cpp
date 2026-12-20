@@ -22,7 +22,7 @@ Packer::Packer(ID3D11Device* device, const ShaderLibrary& shaders)
 
 void Packer::render(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* target,
                     Signal signal, ID3D11ShaderResourceView* left,
-                    ID3D11ShaderResourceView* right) {
+                    ID3D11ShaderResourceView* right, const SignalLayout* desktop) {
     ComPtr<ID3D11Resource> resource;
     left->GetResource(&resource);
     ComPtr<ID3D11Texture2D> texture;
@@ -30,12 +30,12 @@ void Packer::render(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* target,
     D3D11_TEXTURE2D_DESC desc;
     texture->GetDesc(&desc);
 
-    const SignalLayout& layout = layout_of(signal);
+    const SignalLayout& layout = desktop ? *desktop : layout_of(signal);
     const double aspect = double(desc.Width) / desc.Height;
     const PackCB cb = {{fit_content(layout.eye[0], aspect),
                         fit_content(layout.eye[1], aspect)},
                        {int32_t(desc.Width), int32_t(desc.Height)},
-                       signal == Signal::Anaglyph,
+                       signal == Signal::Anaglyph && left != right,
                        0};
     ctx->UpdateSubresource(cb_.Get(), 0, nullptr, &cb, 0, 0);
     const D3D11_VIEWPORT vp = {0, 0, float(layout.width), float(layout.height), 0, 1};

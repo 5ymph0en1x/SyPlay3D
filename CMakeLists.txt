@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(SyPlay3D VERSION 0.3.0 LANGUAGES CXX)
+project(SyPlay3D VERSION 0.4.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -57,8 +57,11 @@ foreach(app source engine still record autocalibrate framegen)
 endforeach()
 target_sources(sj3d_engine PRIVATE src/apps/screen.cpp src/apps/nvidia_mode.cpp src/apps/leia.cpp
                                    src/apps/live_calibration.cpp src/apps/learned_memory.cpp src/apps/calibration_display.cpp
-                                   src/apps/leia_output.cpp src/apps/flat_capture.cpp)
-target_link_libraries(sj3d_engine PRIVATE user32 gdi32 winmm advapi32 bcrypt)
+                                   src/apps/leia_output.cpp src/apps/katanga_output.cpp src/apps/flat_capture.cpp)
+add_library(sj3d_shutter STATIC src/apps/vblank_clock.cpp src/apps/sequential_output.cpp
+    src/apps/eye_light.cpp src/apps/leap_glasses.cpp)
+target_link_libraries(sj3d_shutter PUBLIC sj3d_core winusb cfgmgr32)
+target_link_libraries(sj3d_engine PRIVATE sj3d_shutter user32 gdi32 winmm advapi32 bcrypt)
 target_link_libraries(sj3d_source PRIVATE winmm)
 
 # The single release includes this adapter. Keeping the vendor imports in
@@ -109,8 +112,9 @@ add_executable(sj3d_tests src/apps/nvidia_mode.cpp tests/tests.cpp tests/test_de
     tests/test_interface.cpp tests/test_embedded_hud.cpp tests/test_layers.cpp tests/test_steady.cpp tests/test_markers.cpp tests/test_pacer.cpp tests/test_bridge12.cpp
     tests/test_colour.cpp tests/test_address_table.cpp tests/test_autocalibrate.cpp tests/test_learned_game.cpp tests/test_framegen.cpp
     tests/test_plane_state.cpp tests/test_leia.cpp src/apps/leia_output.cpp src/apps/live_calibration.cpp src/apps/learned_memory.cpp
-    src/apps/calibration_display.cpp src/apps/flat_capture.cpp)
-target_link_libraries(sj3d_tests PRIVATE d3d12 sj3d_core sj3d_watch user32 gdi32)
+    src/apps/calibration_display.cpp src/apps/flat_capture.cpp src/apps/katanga_output.cpp
+    tests/test_katanga.cpp tests/test_sequential.cpp tests/test_leap_glasses.cpp)
+target_link_libraries(sj3d_tests PRIVATE d3d12 sj3d_shutter sj3d_core sj3d_watch user32 gdi32)
 
 # The renderer remains buildable without the CUDA toolkit. Only the engine
 # and the hardware tests link the optional pass, never the game's add-on.
@@ -135,9 +139,10 @@ target_link_libraries(sj3d_fakegame PRIVATE sj3d_core user32)
 add_executable(sj3d_fakegame12 tests/fake_game12.cpp)
 target_link_libraries(sj3d_fakegame12 PRIVATE sj3d_core d3d12 user32)
 target_compile_definitions(sj3d_tests PRIVATE
+    SJ3D_OLED_JOURNAL=L"${CMAKE_SOURCE_DIR}/tests/oled_journal.txt"
     SJ3D_RESHADE69=L"${SYPLAY_RESHADE_DIR}/ReShade64-6.9.0.dll"
     SJ3D_RESHADE=L"${SYPLAY_RESHADE_DIR}/ReShade64.dll")
-add_dependencies(sj3d_tests sj3d_fakegame sj3d_fakegame12 sj3d_record)
+add_dependencies(sj3d_tests sj3d_fakegame sj3d_fakegame12 sj3d_record sj3d_engine)
 if(TARGET sylc_jeux3d)
     add_dependencies(sj3d_tests sylc_jeux3d)
 endif()
@@ -151,17 +156,24 @@ if(TARGET sylc_jeux3d)
 endif()
 add_custom_command(OUTPUT "${CMAKE_BINARY_DIR}/$<CONFIG>/SyPlay3D.exe"
                           "${CMAKE_BINARY_DIR}/$<CONFIG>/SyPlayTests.exe"
+                          "${CMAKE_BINARY_DIR}/$<CONFIG>/SyPlayOLEDTests.exe"
     COMMAND "${SYPLAY_PWSH}" -NoProfile -File "${CMAKE_SOURCE_DIR}/tools/build_launcher.ps1"
             -Destination "${CMAKE_BINARY_DIR}/$<CONFIG>"
     DEPENDS tools/build_launcher.ps1 src/launcher/Runtime.cs src/launcher/Session.cs src/launcher/Games.cs
             src/launcher/Addon.cs src/launcher/Profiles.cs profiles/official.txt ${SYPLAY_ADDON_DEPENDENCY}
-            src/launcher/Launcher.cs src/launcher/Launcher.xaml src/launcher/Locale.cs
-            src/launcher/locales/fr.json tests/LauncherChecks.cs
+            src/launcher/Launcher.cs src/launcher/Launcher.xaml src/launcher/Locale.cs src/launcher/Glasses.cs
+            src/launcher/LeiaSettings.cs
+            src/launcher/locales/fr.json tests/LauncherChecks.cs src/oled/ShutterOptions.cs
+            src/oled/Texts.cs src/oled/Model.cs src/oled/Engine.cs src/oled/Oled.cs
+            src/oled/Oled.xaml tests/OledChecks.cs tests/oled_journal.txt
     VERBATIM)
 add_custom_target(syplay_launcher ALL DEPENDS "${CMAKE_BINARY_DIR}/$<CONFIG>/SyPlay3D.exe"
+                                             "${CMAKE_BINARY_DIR}/$<CONFIG>/SyPlayOLEDTests.exe"
                                              "${CMAKE_BINARY_DIR}/$<CONFIG>/SyPlayTests.exe")
 add_dependencies(syplay_launcher sj3d_engine sj3d_source sj3d_autocalibrate)
 if(TARGET sylc_jeux3d)
     add_dependencies(syplay_launcher sylc_jeux3d)
     add_test(NAME syplay_checks COMMAND "${CMAKE_BINARY_DIR}/$<CONFIG>/SyPlayTests.exe")
 endif()
+
+add_test(NAME syplay_oled_checks COMMAND "${CMAKE_BINARY_DIR}/$<CONFIG>/SyPlayOLEDTests.exe")

@@ -41,7 +41,7 @@ Le décalage d’échantillonnage du jeu suit un cycle de huit originaux. Sur le
 
 ### Présentation du dernier original vérifié
 
-Le jeu produit plusieurs originaux pour un seul présenté. Quand le plus récent est plat, le lecteur régional prend maintenant l’original vérifié le plus récent parmi ceux terminés depuis la dernière présentation. Il doit avoir au plus 30 ms d’avance sur l’original plat. Sa couleur et sa profondeur restent ensemble. Le lecteur ne revient jamais avant une image déjà présentée. Sans lecture régionale, l’image la plus récente est toujours choisie. **Depuis la P38, cette règle ne s’applique que si l’image précédente était déjà en relief** : elle prolonge le relief sans créer d’éclairs isolés. Voir [Relief en mouvement](RELIEF-EN-MOUVEMENT.md).
+Le jeu produit plusieurs originaux pour un seul présenté. Quand le plus récent est plat, le lecteur régional prend maintenant l’original vérifié le plus récent parmi ceux terminés depuis la dernière présentation. Il doit avoir au plus 30 ms d’avance sur l’original plat. Sa couleur et sa profondeur restent ensemble. Le lecteur ne revient jamais avant une image déjà présentée. Sans lecture régionale, l’image la plus récente est toujours choisie. **Depuis la P38, cette règle ne s’applique que si l’image précédente était déjà en relief** : elle prolonge le relief sans créer d’éclairs isolés. Le choix se fait dans [BridgeConsumer::prefer_verified](../src/bridge/consumer.cpp), avec la [limite de 30 ms](../src/bridge/consumer.h).
 
 ### Lire le journal
 

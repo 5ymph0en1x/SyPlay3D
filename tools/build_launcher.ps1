@@ -61,7 +61,10 @@ $options = @('/nologo','/platform:x64','/optimize+','/utf8output','/codepage:650
     "$source\Games.cs","$source\Addon.cs","$source\Profiles.cs",
     "/resource:$root\profiles\official.txt,official.txt",
     "/resource:$source\Launcher.xaml,Launcher.xaml","/resource:$source\locales\fr.json,fr.json",
-    "$source\Locale.cs","$source\Runtime.cs","$source\Session.cs","$source\Launcher.cs")
+    "$source\Locale.cs","$source\Runtime.cs","$source\Session.cs","$source\Launcher.cs",
+    "$source\Glasses.cs","$source\LeiaSettings.cs",
+    "$root\src\oled\ShutterOptions.cs","$root\src\oled\Oled.cs","$root\src\oled\Texts.cs",
+    "$root\src\oled\Model.cs","$root\src\oled\Engine.cs","/resource:$root\src\oled\Oled.xaml,Oled.xaml")
 $plugin = Join-Path $Destination 'sylc_jeux3d.addon64'
 if (Test-Path -LiteralPath $plugin -PathType Leaf) {
     $stamp = Join-Path $Destination 'SyPlay3D.plugin.sha256'
@@ -71,4 +74,6 @@ if (Test-Path -LiteralPath $plugin -PathType Leaf) {
 & "$framework\csc.exe" /target:winexe "/win32icon:$icon" "/out:$Destination\SyPlay3D.exe" @options
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 & "$framework\csc.exe" /target:exe /main:SyPlay.LauncherChecks "/out:$Destination\SyPlayTests.exe" @options "$root\tests\LauncherChecks.cs"
+if ($LASTEXITCODE) { exit $LASTEXITCODE }
+& "$framework\csc.exe" /target:exe /main:SyPlay.Oled.OledChecks "/out:$Destination\SyPlayOLEDTests.exe" @options "$root\tests\OledChecks.cs" "/resource:$root\tests\oled_journal.txt,oled_journal.txt"
 exit $LASTEXITCODE

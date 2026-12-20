@@ -17,6 +17,9 @@ namespace SyPlay {
     internal static class Addon {
         public const string Full = "0CEE63F9C9F13F3AC909C5B4903F4DBB4B719A7AB3B4F13B0DEAF83C814B94F7";
         public const string Full69 = "2057AD24F5AADFFA94D58DA9160B8058146E34FBFEAF08AB2C0143AF4EFC563C";
+        internal const string Release030 = "4CF3F40B328F5C00643A1908BD424558B9CC26A6D98C233619EB8CB7BDF2D03F";
+        internal const string LocalSmallPass = "C43FFF4D02F6714132E1422DE6436D9D30D0634D81F80A4703470B1F87D79801";
+        internal const string LocalDepth = "630CADF35C198146E21D1CA97FF29F5D8DA983D62D4B060AEBC6D81155C441A7";
         internal const string BeforeModes = "0CEF24177F72A67FB34D81C3494DEF75850A84AEAEB832A84BD0AB1809F8052F";
         internal const string BeforeQueueReport = "05F7475235113BA9205D7B37FB1F6F6D5878167A9DB312F85C6274EFE7886E22";
         internal const string BeforeCrossQueue = "ABB586E23B75D24D424EE5CD5DF2149BF8BB39177546A5A24823A91198645C89";
@@ -104,7 +107,8 @@ namespace SyPlay {
         static string RuntimeHash(CaptureMode mode) { return mode==CaptureMode.Standard?Full:Full69; }
         static string RuntimePath(CaptureMode mode) { return mode==CaptureMode.Standard?AppFiles.ReShade:AppFiles.ReShade69; }
         static bool SupportsModes(string hash) {
-            return hash!=null && (hash==PluginHash || hash==BeforeQueueReport ||
+            return hash!=null && (hash==PluginHash || hash==Release030 || hash==LocalSmallPass || hash==LocalDepth ||
+                hash==BeforeQueueReport ||
                 hash==BeforeCrossQueue || hash==BeforeQueueAlias || hash==BeforeQueueStamp ||
                 hash==BeforeContinuity || hash==BeforeIndirect || hash==BeforeRename || hash==Release020 ||
                 hash==Preview2 || hash==LocalPreview2 ||
@@ -264,7 +268,9 @@ namespace SyPlay {
                files.Files.ContainsKey(runtime) && files.Files.ContainsKey(addon))
                 files.Mode=mode;
             files.CanPause=files.Mode.HasValue && !old && Current(hash) && !runtimeOff && !captureOff;
+            // These builds already have queue diagnostics. Preserve the local depth fixes.
             files.DiagnosticUpdate=!old && !runtimeOff && !captureOff && hash!=PluginHash &&
+                hash!=Release030 && hash!=LocalSmallPass && hash!=LocalDepth &&
                 Current(hash) && files.Files.ContainsKey(Name) &&
                 (proof.StartsWith("SyPlay 3D v2\n",StringComparison.Ordinal) ||
                  proof.StartsWith(CaptureHeader+"\n",StringComparison.Ordinal));

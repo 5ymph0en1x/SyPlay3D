@@ -1,4 +1,4 @@
-# Building SyPlay3D 0.3.0 on Windows
+# Building SyPlay3D 0.4.0 on Windows
 
 [Player setup](../README.md#quick-start) · [Architecture](ARCHITECTURE.md) · [Contributing](../CONTRIBUTING.md)
 
@@ -50,15 +50,24 @@ The path of `pwsh` is stored at configuration. If PowerShell moved since, pass `
 .\build\Release\sj3d_tests.exe --warp
 .\build\Release\sj3d_tests.exe --warp embedded_hud
 .\build\Release\sj3d_tests.exe --warp depth_order
+.\build\Release\sj3d_tests.exe leia_
+.\build\Release\sj3d_tests.exe --warp leia_
 ```
 
 WARP is the software renderer. The native harness includes hardware-only cases in its final count. Look for `NOT DONE` lines. HLSL compiles at runtime, so build success alone does not validate shaders. The default tests need no game captures.
 
-With the capture add-on and both runtimes available, close other instances before exercising the launcher. The checks use disposable game fixtures and a hidden WARP session. The preview option renders the English, French and LeiaSR windows to PNG.
+With the capture add-on and both runtimes available, close other instances before exercising the launcher. The checks use disposable game fixtures and a hidden WARP session. The preview option renders the library, output choices, glasses and LeiaSR controls in English and French using test data.
 
 ```powershell
 .\build\Release\SyPlayTests.exe --integration --preview
+.\build\Release\SyPlayOLEDTests.exe --render .\build\oled-pages
 ```
+
+The launcher build embeds both WPF windows in `SyPlay3D.exe`. The two test executables stay in the development build. Package validation checks the resources in the shipping executable and exercises the advanced glasses dialog in both languages.
+
+To exercise the upgrade path, point `SYPLAY_TEST_030` at an intact copy of the 0.3.0 `SyPlay3D.addon64` before running `SyPlayTests.exe`. The [launcher checks](../tests/LauncherChecks.cs) verify its hash and use a temporary game folder. Leave the variable unset if you do not have that fixture.
+
+To refresh the public screenshots, use the test data above. In `build\Release`, the previews named `launcher-en.png`, `launcher-library-en.png`, `launcher-shutter.png`, `launcher-katanga.png` and `launcher-leia-tuning.png` correspond to `launcher.png`, `library.png`, `shutter.png`, `katanga.png` and `leiasr.png` in [docs/images](images). Keep real library inventories private.
 
 On a physical GPU, `sj3d_tests.exe autocorrect_bidirectional` checks a moving defect and a depth discontinuity. Check for an unavailable-backend message. `sj3d_tests.exe framegen_nvidia` checks the direction of hardware flow. The optional `sj3d_tests.exe addon` group uses ReShade with synthetic Direct3D applications. No game installation is needed for those tests.
 
@@ -106,18 +115,18 @@ For a live comparison, use the same scene, refresh rate and stereo settings with
 
 ```powershell
 pwsh -NoProfile -File .\tools\package.ps1
-Get-FileHash ..\SyPlay3D-Releases\0.3.0\SyPlay3D-0.3.0-win64.zip -Algorithm SHA256
+Get-FileHash ..\SyPlay3D-Releases\0.4.0\SyPlay3D-0.4.0-win64.zip -Algorithm SHA256
 ```
 
-The script builds Release, validates the launcher version, checks both official profiles against [their manifest](../profiles/official.txt), extracts the ZIP into a fresh path with spaces and non-ASCII characters, compares hashes and tests the extracted program. The ZIP contains the selected runtimes and notices. SDK installations, games, test programs, personal settings and recorded frames stay out.
+The script builds Release, validates the launcher version, checks both official profiles against [their manifest](../profiles/official.txt), extracts the ZIP into a fresh path with spaces and non-ASCII characters, compares hashes and tests the extracted program. The only application at the top level is `SyPlay3D.exe`. Keep `README.txt`, `SHUTTER.md` and the notices alongside it. The renderer, test scene, calibration program, decision replay, adapters, profiles and shaders live under `runtime`. SDK installations, games, test programs, personal settings and recorded frames stay out.
 
-By default the script writes to `..\SyPlay3D-Releases\0.3.0\`, beside the checkout. Use `-Destination` to select another directory. Launcher previews remain in the temporary validation tree under `build`.
+By default the script writes to `..\SyPlay3D-Releases\0.4.0\`, beside the checkout. Use `-Destination` to select another directory. Launcher previews remain in the temporary validation tree under `build`.
 
 | Output | Use on GitHub Releases |
 | --- | --- |
-| `SyPlay3D-0.3.0-win64.zip` | Attach the tested Windows package. |
-| `SyPlay3D-0.3.0-win64.zip.sha256` | Attach the matching checksum. |
-| `SyPlay3D-0.3.0.md` | Paste the contents into the release description. |
+| `SyPlay3D-0.4.0-win64.zip` | Attach the tested Windows package. |
+| `SyPlay3D-0.4.0-win64.zip.sha256` | Attach the matching checksum. |
+| `SyPlay3D-0.4.0.md` | Paste the contents into the release description. |
 
 Keep the version section in [CHANGELOG.md](../CHANGELOG.md) self-contained. Packaging copies that section into the description and appends the archive’s SHA-256. Regenerate all three files together if the package changes. The script does not create a tag or publish a release.
 
@@ -132,7 +141,17 @@ For a signed build, sign the first-party native files in the release build direc
 | Program | Use |
 | --- | --- |
 | `sj3d_engine.exe --outputs` | Read the detected display inventory without changing display modes |
-| `sj3d_engine.exe --outputs --edid` | Append local SHA-256 fingerprints for [projector recovery](ARCHITECTURE.md#projector-recovery). Keep this output private. |
+| `sj3d_engine.exe --outputs --edid` | Append the local display fingerprint and a 3840 × 1080 at 60 Hz availability flag. Keep this output private. |
+| `sj3d_engine.exe --signal fsbs` | Borderless 3840 × 1080 window. Add `--fit-desktop` for whole-desktop streaming. |
+| `sj3d_engine.exe --signal fsbs --screen 2 --hz 60` | Use an existing 3840 × 1080 timing on secondary screen 2. Verify its number with `--screens` first. |
+| `sj3d_engine.exe --signal katanga` | Export a full-size pair on the game GPU and show a mono preview. Start VRScreenCap after the preview appears. |
+| `sj3d_tests.exe katanga` and `sj3d_tests.exe full_sbs` | Exercise both outputs without a headset. Repeat each command with `--warp` for the software renderer. |
+| `sj3d_tests.exe leia_` | Run D3D11 packing and colour tests with a simulated weaver. A physical panel is needed to assess optical crosstalk. |
+| `sj3d_engine.exe --leiasr-info` | Check vendor software and display detection before a panel test. |
+| `sj3d_engine.exe --signal leiasr --leia-mode panel --leia-strength 1.30 --leia-contrast 0.97 --leia-squeeze 0.95 --leia-lift 0.02` | Try the launcher preset. Mode accepts `panel`, `off`, `static` or `dynamic`. The respective numeric ranges are 0–3, 0.50–1, 0.70–1 and 0–0.10. Omit the tuning options to keep the panel defaults and original image. |
+| `sj3d_tests.exe --warp sequential` and `sj3d_tests.exe leap` | Check timing, linear HDR and simulated emitter behaviour. Omit `--warp` for the interactive presentation tests on a real screen. |
+| `SyPlayOLEDTests.exe` | Check both languages, UI rendering, settings and journal parsing. The optional `--engine` test briefly shows a full-screen test card. |
+| `sj3d_engine.exe --signal sequential --clock-leap --seq-hz 60 --seq-lit 2 --stats` | Start the [shutter output](SHUTTER.md) with a prepared Leap. Add `--seq-card` for the flashing alignment card. |
 | `sj3d_source.exe --hud --seconds 10 --fps 24` | Feed a short synthetic scene to the renderer |
 | `sj3d_engine.exe --signal anaglyph` | Preview a connected source in a desktop window |
 | `sj3d_record.exe --every 8 --max 4` | Record a small set of frames locally instead of displaying the game |
@@ -153,7 +172,7 @@ if (!(Test-Path -LiteralPath $data)) { $data = Join-Path $env:LOCALAPPDATA 'SyPl
 .\build\Release\sj3d_decisions.exe --details (Join-Path $data 'captures\engine.log')
 ```
 
-The ZIP includes `tools\sj3d_decisions.exe`. Supply one or more local engine logs. Omit `--details` for one summary per scored session. Redirect output to a text file if needed. Output may include executable names and session timestamps.
+The ZIP includes `runtime\sj3d_decisions.exe`. Supply one or more local engine logs. Omit `--details` for one summary per scored session. Redirect output to a text file if needed. Output may include executable names and session timestamps.
 
 | Field | Reading |
 | --- | --- |

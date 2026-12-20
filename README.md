@@ -2,11 +2,11 @@
 
 ![Illustration of a projector casting a midnight skyline, with an orange sphere floating into the room and a blue one in the distance](docs/images/syplay3d-cinema.png)
 
-**Give your game a second eye.** SyPlay3D uses the depth your game already renders to build a view for each eye. Play on a 3D projector, TV or compatible glasses-free display. Got red/cyan glasses? [Try a real frame right here](#try-it-in-3d).
+**Give your game a second eye.** SyPlay3D uses the depth your game already renders to build a view for each eye. Play on a 3D projector, a TV, a compatible glasses-free display or a virtual screen in your headset. Got red/cyan glasses? [Try a real frame right here](#try-it-in-3d).
 
 [Releases](https://github.com/5ymph0en1x/SyPlay3D/releases) · [Quick start](#quick-start) · [How it works, in pictures](#how-it-works-in-pictures) · [Game support](#what-can-i-play) · [War stories](#war-stories) · [Under the hood](docs/ARCHITECTURE.md) · [Build](docs/BUILDING.md) · [Release notes](CHANGELOG.md)
 
-> **New in 0.3.0.** Relief survives doorways, dark corridors and quick turns. Thin bars and contours stop shimmering. The interface is recognised the way your eye does it, and SyPlay3D remembers what it learned about each game. [Release notes](CHANGELOG.md)
+> **New in 0.4.0.** The Sony can have the evening off. Send two full pictures to [a headset or XR glasses](#vr-headsets-and-xr-glasses), put the [shutter glasses](#shutter-glasses) to work on a fast monitor or give a bright subtitle on [LeiaSR](#leiasr) a little less company. [Release notes](CHANGELOG.md)
 
 ## Why this exists
 
@@ -32,7 +32,7 @@ Try walking through a doorway. The frame should pass close by, the corridor shou
 
 That is all. There is no shader to pick, no depth buffer to hunt for and no slider you have to understand first.
 
-![SyPlay3D 0.3.0 in English, with game selection, display format and stereo depth controls](docs/images/launcher.png)
+![SyPlay3D 0.4.0 with Cyberpunk 2077 ready to play in 1080p frame packing at 24 Hz](docs/images/launcher.png)
 
 <details>
 <summary><b>Good to know before the first game</b></summary>
@@ -40,8 +40,9 @@ That is all. There is no shader to pick, no depth buffer to hunt for and no slid
 - **The display.** For a projector or TV, extend the desktop and leave your monitor primary.
 - **The download.** The build is unsigned. Compare its SHA-256 with the checksum next to it. GitHub’s source archives need a [local build](docs/BUILDING.md).
 - **The setup.** It works offline, includes both tested ReShade builds and can reuse a compatible installation. The launcher can detect some protected games. It cannot certify every one. Stop if a conflict is reported.
-- **Updating.** With the game closed, choose **Manage → Update capture add-on** when offered. ReShade, its mode and your learned profile stay in place.
-- **Outside Steam.** SyPlay3D launches the selected EXE directly. If a game has several, check **Manage → Game executable**. Some games still need their store client. **Manage → Forget** removes a folder from the list and keeps its files.
+- **Updating.** A game prepared with 0.3.0 can go straight to **Play in 3D**. If the launcher offers **Update capture add-on**, close the game before updating. ReShade, its mode and your learned profile stay in place.
+- **Outside Steam.** SyPlay3D launches the selected EXE directly. If a game has several, check **Manage → Game executable**. Some games still need their store client.
+- **[Tidying the library](docs/images/library.png).** Open the list and click **×** beside a title. The game, its files and its settings stay put. **Manage → Hidden games** brings the title back. To stop scanning a whole folder you added, use **Manage → Remove folder**.
 - **Badges.** **Official** means the SyPlay3D author verified this profile. **Local** means this PC learned it. A listing alone says nothing about compatibility.
 - **Frame generation warning.** A saved option can be dormant and a repeated frame can have another cause. If depth drops, switch frame generation off in the game and retry the same scene. You can keep upscaling on. SyPlay3D leaves the game’s configuration alone.
 
@@ -122,18 +123,55 @@ This is a frame from the [synthetic test scene](shaders/scene.hlsl), rendered th
 
 ## Display formats
 
-![Diagram. Frame packing carries two full pictures. Side by side and top and bottom share one picture. Red and cyan mix both in the colours. LeiaSR weaves them into the panel](docs/images/display-formats.svg)
+![Five ways to show the pair on a TV, projector or monitor. Frame packing, half side by side, top and bottom, red/cyan and LeiaSR](docs/images/display-formats.svg)
 
 Not sure which one to pick? On a 3D projector or TV, try frame packing first. If the picture appears doubled, your TV is waiting for you to choose its 3D mode in its own menu.
 
 | Output | Signal |
 | --- | --- |
 | HDMI frame packing | 1080p per eye at 24 Hz, or 720p per eye at 60 Hz with a 50 Hz fallback |
-| Side by side / top and bottom | 1920 × 1080 combined at 24 Hz or 60 Hz with a 50 Hz fallback |
+| Side by side / top and bottom | 1920 × 1080 combined. Each eye gets 960 × 1080 or 1920 × 540 respectively. 24 Hz or 60 Hz with a 50 Hz fallback |
 | Red/cyan anaglyph | Desktop window |
+| Full-SBS | Borderless 3840 × 1080 window or a pair fitted to the primary desktop |
+| Full-SBS for XR glasses | Secondary 3840 × 1080 display at 60 Hz |
+| Katanga · experimental | Full-resolution shared D3D11 texture for VRScreenCap |
+| Shutter Glasses · experimental | Full-resolution alternating eyes on a fixed-refresh primary display with a prepared Leap Motion |
 | LeiaSR · experimental | Compatible glasses-free display at native resolution, vendor software and eye tracking required |
 
-The launcher lists the modes the driver actually exposes. Selecting 60 Hz is explicit. Check the entire HDMI path, including any wireless link. Start with low stereo strength. Stop if viewing feels uncomfortable. The LeiaSR adapter ships in the same archive. Physical panel validation is still pending.
+The launcher lists the modes the driver exposes. Selecting 60 Hz on HDMI is explicit. Check the entire path, including any wireless link. Start with low stereo strength. Stop if viewing feels uncomfortable.
+
+### LeiaSR
+
+Choose the compatible display at its native resolution, turn Windows HDR off and run **Test 3D**. Check eye tracking and the return to 2D. The adapter comes with SyPlay3D. You still need the manufacturer’s software.
+
+Find a white subtitle over a dark scene. If a faint second line has joined it, try **Reduce ghosting**. Leave the camera where it is and press **Ctrl+Alt+G** to compare. Press it again to go back. The correction is off by default. SyPlay3D remembers your choice for each game.
+
+[**Adjust**](docs/images/leiasr.png) lets you change image contrast and black lift. If the shadows look washed out, bring the black lift down a little. After a test or a game, **Panel + image** means the display also lets us adjust its own correction. With **Image only**, the display looks after that part. **Preset** recalls the suggested values. Untick **Reduce ghosting** to return to the display defaults. The effect through a real panel still needs checking.
+
+### Shutter glasses
+
+Hold **Ctrl** while clicking the **3D format** dropdown. Choose **Shutter Glasses · Leap Motion** at the top. A prepared game is ready for **Play in 3D** right there. [The glasses controls](docs/images/shutter.png) take the place of the two display menus. **Other outputs** brings them back. SyPlay3D remembers the choice per game.
+
+Use a fixed-refresh primary display and a borderless game. The reference setup is a 2560 × 1440 OLED at 360 Hz, compatible Sony infrared glasses and a Leap Motion running the glasses emitter. The emitter image and device preparation tools are separate.
+
+Start at **60 Hz** with **2 lit refreshes**. If the wrong eye sees the light, **Calibrate glasses** opens a flashing card with **Swap eyes**, timing controls and its own **Play in 3D** button. **Advanced…** opens the blind comparison and projector controls in the same launcher. The glasses have their own timing. **AutoCalibrate** still has the game to think about.
+
+With Windows HDR enabled, the sequential path keeps HDR games in linear scRGB. SDR compensation is limited by the display's reported peak. If the emitter stops following the screen, the output returns to a single view. [Hardware, projector clock, diagnostics and test procedure](docs/SHUTTER.md).
+
+### VR headsets and XR glasses
+
+For the small print in a cockpit, the other 960 columns make quite a difference. **Full-SBS** puts two 1920 × 1080 pictures next to one another. The old **Side by side** still fits both eyes into the width of one 1080p signal.
+
+Start with **Test 3D · 10 s**. The orange ball should be closer than the blue one. Keep the game in borderless mode. The game appears on a virtual screen. The headset app handles tracking and streaming.
+
+| What your viewer captures | What to choose in SyPlay3D |
+| --- | --- |
+| One window | **Desktop window → Full-SBS · Borderless window**. Capture **SyPlay3D - Full-SBS** and select Full-SBS in the viewer. The window stays at 3840 × 1080 even if part of it falls outside the monitor. |
+| The whole desktop | **Desktop window → Full-SBS · Fit desktop**. Stream the main display with the game in focus. A 2560 × 1440 monitor carries two 1280 × 720 views with black bars. The desktop mode stays unchanged. |
+| A shared GPU texture | [**Desktop window → Katanga · VRScreenCap**](docs/images/katanga.png). Once the left-eye preview appears, start [VRScreenCap](https://github.com/artumino/VRScreenCap/releases). The preview can be minimized. Keep both programs on the same GPU. |
+| XR glasses connected as an extended display | Enable the glasses' 3D mode, refresh the display list and choose their **3840 × 1080 · 60 Hz** format. Windows must already offer that mode on the secondary display. |
+
+Use the first two options with a viewer that supports splitting a Full-SBS image. For Virtual Desktop or Steam Link, check which screen or window the receiving app actually captures and whether it can split the eyes. If you see two images side by side, enable stereo viewing in the receiver. If an edge is missing, try **Fit desktop**. These paths use SDR. The XR display path targets 60 Hz. Headset and glasses compatibility still needs device testing.
 
 ### When Windows gives your projector a new name
 
@@ -142,6 +180,14 @@ Our Sony came back from a reconnect with a new Windows ID, the same EDID and pre
 SyPlay3D now remembers a fingerprint of the display’s EDID with the game’s format. A unique match can follow the projector to a new port. For [an explicitly registered NVIDIA output](docs/ARCHITECTURE.md#projector-recovery), the launcher also checks for missing frame-packing modes at startup, on **Refresh** and after an idle reconnect. The projector may blink as each approved timing is tested. The desktop returns to its previous mode. A side-by-side profile stays side by side.
 
 ## War stories
+
+### The line that took several minutes to cross the screen
+
+A flickering line was climbing the OLED. You could go and make coffee and it would still be on its way up.
+
+At 360 Hz, a pair of glasses running at 60 beats a second gets six refreshes to play with. At 48 it gets seven and a half. Even with six, the top and bottom of the screen light up at different times. Round an opening to a whole refresh and somewhere down the picture two neighbouring rows disagree about which one to use. As the two clocks drift, so does the disagreement.
+
+We now give each row [its share of the light](shaders/sequential.hlsl). The [test](tests/test_sequential.cpp) moves the clocks past one another and checks 97 rows at a time. It takes considerably less time than the coffee.
 
 ### Hellraiser and the art of walking through a door
 
@@ -197,6 +243,10 @@ The [HUD detector](shaders/embedded_hud.hlsl) looks for colours that stay while 
 | **Ctrl + Alt + ↑ / ↓** | Adjust stereo strength |
 | **Ctrl + Alt + ← / →** or **Ctrl + Alt + F** | Adjust convergence or toggle automatic convergence |
 | **Ctrl + Alt + M** | Switch supported Cyberpunk objectives between scene and HUD |
+| **Ctrl + Alt + G** | Compare LeiaSR ghost reduction with the original while correction is enabled |
+| **Ctrl + Alt + T** / **Ctrl + Alt + X** | Show or hide the shutter test card / swap eyes |
+| **Ctrl + Alt + comma** / **Ctrl + Alt + period** | Move shutter timing by −0.1 / +0.1 ms |
+| **Ctrl + Alt + End** | Stop Full-SBS, Katanga, LeiaSR or Shutter Glasses and leave the game running |
 
 **Did the game just go flat?** Every depth measurement goes to `engine.log` by itself. Search for `Depth geometry` to see [how the candidates scored](docs/ARCHITECTURE.md#competing-depth-surfaces). **Ctrl + Alt + C** on a flat picture also saves what the capture saw, with the picture as a PNG. Look at it before you share it.
 

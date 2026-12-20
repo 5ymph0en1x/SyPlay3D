@@ -1,5 +1,14 @@
 SyPlay3D   |   Third-party notices
 
+Katanga and LeiaSR integration references
+Many thanks to oneup03 for the shared texture and anti-crosstalk notes.
+https://github.com/oneup03/3D-Skills
+Weaver settings interface reference
+https://github.com/bo3b/SR-lib/blob/api_expansion/SR.hpp
+
+VRScreenCap, headset software, the Leap preparation utility and the
+emitter image are separate from this download.
+
 LeiaSR native adapter, built with the Simulated Reality SDK
 See LeiaSR-License.txt for the SDK and third-party notices.
 

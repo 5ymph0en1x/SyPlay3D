@@ -25,6 +25,18 @@ ID3D11ShaderResourceView* ColourConverter::to_sdr(ID3D11DeviceContext* ctx,
                                                   ColorSpace space, const HdrSettings& settings,
                                                   int which) {
     if (space == ColorSpace::Sdr || !color) return color;
+    return convert(ctx, color, space, settings, which, false);
+}
+
+ID3D11ShaderResourceView* ColourConverter::to_scrgb(ID3D11DeviceContext* ctx,
+    ID3D11ShaderResourceView* color, ColorSpace space, float white, int which) {
+    if (space == ColorSpace::ScRgb || !color) return color;
+    if (!linear_) prepare_scrgb(ShaderLibrary());
+    return convert(ctx, color, space, HdrSettings{white}, which, true);
+}
+
+ID3D11ShaderResourceView* ColourConverter::convert(ID3D11DeviceContext* ctx,
+    ID3D11ShaderResourceView* color, ColorSpace space, const HdrSettings& settings, int which, bool linear) {
     ComPtr<ID3D11Resource> resource;
     ComPtr<ID3D11Texture2D> texture;
     color->GetResource(&resource);
@@ -33,8 +45,9 @@ ID3D11ShaderResourceView* ColourConverter::to_sdr(ID3D11DeviceContext* ctx,
     texture->GetDesc(&desc);
     Texture& out = out_[which];
     if (out.tex) out.tex->GetDesc(&ours);
-    if (ours.Width != desc.Width || ours.Height != desc.Height)
-        out = make_texture(device_.Get(), desc.Width, desc.Height, DXGI_FORMAT_R8G8B8A8_UNORM,
+    const auto format = linear ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
+    if (ours.Format != format || ours.Width != desc.Width || ours.Height != desc.Height)
+        out = make_texture(device_.Get(), desc.Width, desc.Height, format,
                            D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
     ColourCB cb = {};
     cb.size[0] = int32_t(desc.Width);
@@ -44,7 +57,7 @@ ID3D11ShaderResourceView* ColourConverter::to_sdr(ID3D11DeviceContext* ctx,
     cb.peak = std::clamp(settings.peak, cb.white, 10000.0f);
     ctx->UpdateSubresource(cb_.Get(), 0, nullptr, &cb, 0, 0);
     ctx->ClearState();
-    ctx->CSSetShader(shader_.Get(), nullptr, 0);
+    ctx->CSSetShader(linear ? linear_.Get() : shader_.Get(), nullptr, 0);
     ctx->CSSetConstantBuffers(0, 1, cb_.GetAddressOf());
     ctx->CSSetShaderResources(0, 1, &color);
     ctx->CSSetUnorderedAccessViews(0, 1, out.uav.GetAddressOf(), nullptr);

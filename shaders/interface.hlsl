@@ -18,13 +18,13 @@ cbuffer InterfaceCB : register(b0) {
     int first_markers;
     float2 curve;         // see layer_place()
     float settle_marker_near, settle_marker_far;
-    int linear_hud;
+    int linear_hud, hdr;
 };
 
 // ---- lifted off -----------------------------------------------------------------
 Texture2D<float4> Whole : register(t0);    // the picture as the game shows it
 Texture2D<float4> Clean : register(t1);    // the same without its interface
-RWTexture2D<unorm float4> LayerOut : register(u0);   // rgb times alpha, alpha
+RWTexture2D<float4> LayerOut : register(u0);   // rgb times alpha, alpha
 
 float3 decode_hud(float3 x) {
     return x<=.04045 ? x/12.92 : pow(saturate((x+.055)/1.055),2.4);
@@ -49,7 +49,9 @@ void CS_Lift(uint3 id : SV_DispatchThreadID) {
     float3 room = change > 0.0 ? 1.0 - clean : clean;
     float3 needed = abs(change) < (linear_hud ? .0001 : 0.5 / 255.0) ? 0.0 : abs(change) / max(room, 1e-4);
     float a = saturate(max(needed.r, max(needed.g, needed.b)));
-    LayerOut[p] = float4(saturate(whole - clean * (1.0 - a)), a);
+    // scRGB includes negative primaries and highlights above reference white.
+    float3 ink = whole - clean * (1.0 - a);
+    LayerOut[p] = float4(hdr ? ink : saturate(ink), a);
 }
 
 // ---- when the game only gives the interface alone -----------------------------------
@@ -100,7 +102,7 @@ void CS_Known(uint3 id : SV_DispatchThreadID) {
 
 // Known, with its smaller and smaller copies: each the mean of what is known there.
 Texture2D<float4> Known : register(t1);
-RWTexture2D<unorm float4> UnderOut : register(u0);
+RWTexture2D<float4> UnderOut : register(u0);
 
 [numthreads(8, 8, 1)]
 void CS_Under(uint3 id : SV_DispatchThreadID) {
@@ -249,7 +251,7 @@ void CS_Settle(uint3 id : SV_DispatchThreadID) {
 // ---- laid over one eye --------------------------------------------------------------
 Texture2D<float4> Eye : register(t1);
 StructuredBuffer<float2> Chosen : register(t3);
-RWTexture2D<unorm float4> Out : register(u0);
+RWTexture2D<float4> Out : register(u0);
 
 // The layer moved sideways by whole and parts of a pixel. Outside the picture there
 // is no interface.

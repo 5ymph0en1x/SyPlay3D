@@ -1,5 +1,6 @@
 // Adds a frame-packing mode to one screen through the NVIDIA driver, as its control
-// panel does for a custom resolution. Tested at 1080p and 24 Hz.
+// panel does for a custom resolution. The method is SyLC's (src/sylc/nvidia_display.py),
+// proven there on this projector for 1080p at 24 Hz.
 #pragma once
 
 #include <cstdint>
@@ -27,5 +28,31 @@ const PackedTiming* packed_timing(int width, int height, int hz);
 // for some seconds, and is left in whatever mode the driver chose. Nothing is done
 // when the driver already has it.
 bool add_packed_mode(const wchar_t* device, const PackedTiming& timing, std::string& err);
+
+// Variable refresh (G-Sync), as the driver tells it for one screen. While a screen
+// is in it, it is refreshed when the game in front presents and no longer at its
+// own rate: nothing can then be placed refresh by refresh.
+struct VariableRefresh {
+    bool known = false;       // an NVIDIA card drives this screen and answered
+    bool possible = false, requested = false, enabled = false, in_mode = false;
+    // The screen is being refreshed at a game's pace now.
+    bool on() const { return known && enabled; }
+    // It will be as soon as a game is in front.
+    bool armed() const { return known && in_mode; }
+    std::string text() const;
+};
+
+class VariableRefreshWatch {
+public:
+    explicit VariableRefreshWatch(const wchar_t* device);
+    ~VariableRefreshWatch();
+    VariableRefreshWatch(const VariableRefreshWatch&) = delete;
+    VariableRefreshWatch& operator=(const VariableRefreshWatch&) = delete;
+    VariableRefresh look() const;
+
+private:
+    struct Held;
+    Held* held_;
+};
 
 }  // namespace sj3d

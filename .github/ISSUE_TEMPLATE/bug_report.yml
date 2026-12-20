@@ -4,18 +4,21 @@ title: "[Bug] "
 body:
   - type: markdown
     attributes:
-      value: "Review any diagnostics before posting. Remove personal paths and account names. Do not upload game files or captures."
+      value: "Review any diagnostics before posting. Remove personal paths, account names and display fingerprints. Do not upload game files or captures."
   - type: dropdown
     id: stage
     attributes:
       label: Where did the problem appear?
       options:
-        - Steam discovery or game preparation
+        - Game library, hidden games or preparation
         - AutoCalibrate or local profiles
         - ReShade mode or add-on detection
         - Ten-second test
         - Game launch or connection
         - Stereo image or HUD
+        - Full-SBS or Katanga output
+        - Shutter glasses or emitter timing
+        - LeiaSR or ghost reduction
         - Display recovery
         - Other
     validations:
@@ -23,7 +26,7 @@ body:
   - type: input
     id: software
     attributes:
-      label: SyPlay3D version, game build, Steam AppID and ReShade mode
+      label: SyPlay3D version, game build, Steam AppID or EXE name, and ReShade mode
     validations:
       required: true
   - type: input
@@ -36,6 +39,7 @@ body:
     id: display
     attributes:
       label: Display model, 3D format, resolution and refresh rate
+      description: Include the viewer, headset, emitter or panel software if you use one.
     validations:
       required: true
   - type: textarea

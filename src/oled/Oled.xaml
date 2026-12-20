@@ -1,0 +1,188 @@
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Width="940" Height="680" ResizeMode="CanMinimize"
+        Background="#0C121E" Foreground="#F5F8FF" FontFamily="Segoe UI" FontSize="14"
+        WindowStartupLocation="CenterOwner" ShowInTaskbar="False" UseLayoutRounding="True">
+    <Window.Resources>
+        <Style TargetType="Button">
+            <Setter Property="Background" Value="#213044"/>
+            <Setter Property="Foreground" Value="#F6FAFF"/>
+            <Setter Property="Padding" Value="15,8"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="HorizontalContentAlignment" Value="Center"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Surface" Background="{TemplateBinding Background}"
+                                Padding="{TemplateBinding Padding}" CornerRadius="7"
+                                BorderThickness="1" BorderBrush="Transparent">
+                            <ContentPresenter VerticalAlignment="Center"
+                                              HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Surface" Property="Opacity" Value=".83"/>
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="Surface" Property="BorderBrush" Value="White"/>
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Surface" Property="Opacity" Value=".64"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="Surface" Property="Opacity" Value=".4"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="Primary" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+            <Setter Property="Background" Value="#64F3D0"/>
+            <Setter Property="Foreground" Value="#062019"/>
+            <Setter Property="Padding" Value="20,9"/>
+        </Style>
+        <Style x:Key="Step" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="Foreground" Value="#A9B8CF"/>
+            <Setter Property="FontWeight" Value="Normal"/>
+            <Setter Property="Padding" Value="10,8"/>
+            <Setter Property="Margin" Value="0,1"/>
+            <Setter Property="HorizontalContentAlignment" Value="Left"/>
+        </Style>
+        <Style x:Key="Round" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+            <Setter Property="Width" Value="38"/>
+            <Setter Property="Height" Value="36"/>
+            <Setter Property="Padding" Value="0"/>
+            <Setter Property="FontSize" Value="18"/>
+        </Style>
+        <Style TargetType="RadioButton">
+            <Setter Property="Foreground" Value="#F5F8FF"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Margin" Value="0,5"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="RadioButton">
+                        <Grid Background="Transparent">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <Grid Width="18" Height="18" VerticalAlignment="Top" Margin="0,1,0,0">
+                                <Ellipse x:Name="Ring" Stroke="#5A6F8E" StrokeThickness="1.5"/>
+                                <Ellipse x:Name="Dot" Fill="#64F3D0" Margin="5" Visibility="Collapsed"/>
+                            </Grid>
+                            <ContentPresenter Grid.Column="1" Margin="10,0,0,0" VerticalAlignment="Center"/>
+                        </Grid>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="Dot" Property="Visibility" Value="Visible"/>
+                                <Setter TargetName="Ring" Property="Stroke" Value="#64F3D0"/>
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="Ring" Property="Stroke" Value="White"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style TargetType="CheckBox">
+            <Setter Property="Foreground" Value="#F5F8FF"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="CheckBox">
+                        <Grid Background="Transparent">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <Border x:Name="Box" Width="18" Height="18" CornerRadius="4" BorderBrush="#5A6F8E"
+                                    BorderThickness="1.5" VerticalAlignment="Center">
+                                <Path x:Name="Tick" Data="M3,8 L7,12 L14,4" Stroke="#062019" StrokeThickness="2"
+                                      Visibility="Collapsed"/>
+                            </Border>
+                            <ContentPresenter Grid.Column="1" Margin="10,0,0,0" VerticalAlignment="Center"/>
+                        </Grid>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="Tick" Property="Visibility" Value="Visible"/>
+                                <Setter TargetName="Box" Property="Background" Value="#64F3D0"/>
+                                <Setter TargetName="Box" Property="BorderBrush" Value="#64F3D0"/>
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="Box" Property="BorderBrush" Value="White"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+    <Grid>
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="218"/>
+            <ColumnDefinition Width="*"/>
+        </Grid.ColumnDefinitions>
+        <Border Background="#090E18" BorderBrush="#1B2638" BorderThickness="0,0,1,0">
+            <DockPanel Margin="12,20,12,14">
+                <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="8,0,0,22">
+                    <Viewbox Width="30" Height="26" VerticalAlignment="Center">
+                        <Canvas Width="41" Height="34">
+                            <Polygon Fill="#646DFF" Points="0,11 24,17 24,34 0,28"/>
+                            <Polygon Fill="#318EF3" Points="8,5 32,11 32,28 8,22"/>
+                            <Polygon Fill="#64F3D0" Points="17,0 41,6 41,23 17,17"/>
+                            <Polygon Fill="#0B2336" Points="25,6 34,13 25,16"/>
+                        </Canvas>
+                    </Viewbox>
+                    <TextBlock x:Name="Brand" Margin="11,0,0,0" Width="130" TextWrapping="Wrap" FontWeight="SemiBold"
+                               FontSize="14" LineHeight="18" VerticalAlignment="Center"/>
+                </StackPanel>
+                <DockPanel DockPanel.Dock="Bottom" Margin="10,0,0,0">
+                    <!-- The language: the button names the other one. -->
+                    <Button x:Name="LangButton" DockPanel.Dock="Right" Cursor="Hand" FontSize="12" FontWeight="Normal"
+                            Foreground="#8FB6F0" VerticalAlignment="Center">
+                        <Button.Template>
+                            <ControlTemplate TargetType="Button">
+                                <Border x:Name="Surface" Background="Transparent" BorderBrush="#24324A" BorderThickness="1"
+                                        CornerRadius="6" Padding="8,3,8,4">
+                                    <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                </Border>
+                                <ControlTemplate.Triggers>
+                                    <Trigger Property="IsMouseOver" Value="True">
+                                        <Setter TargetName="Surface" Property="Background" Value="#16233A"/>
+                                    </Trigger>
+                                    <Trigger Property="IsKeyboardFocused" Value="True">
+                                        <Setter TargetName="Surface" Property="BorderBrush" Value="#64F3D0"/>
+                                    </Trigger>
+                                </ControlTemplate.Triggers>
+                            </ControlTemplate>
+                        </Button.Template>
+                    </Button>
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <Ellipse x:Name="EngineDot" Width="8" Height="8" Fill="#6F8099" VerticalAlignment="Center"/>
+                        <TextBlock x:Name="EngineState" Margin="8,0,0,0" FontSize="12" Foreground="#6F8099"/>
+                    </StackPanel>
+                </DockPanel>
+                <Button x:Name="ReturnButton" DockPanel.Dock="Bottom" Margin="0,10,0,14"
+                        Padding="8,8" FontSize="13" Foreground="#64F3D0" Background="#16233A"/>
+                <StackPanel x:Name="Rail"/>
+            </DockPanel>
+        </Border>
+        <Grid Grid.Column="1" Margin="32,24,32,18">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="*"/>
+                <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
+            <ContentControl x:Name="Host" Focusable="False" VerticalAlignment="Top"/>
+            <DockPanel Grid.Row="1" Margin="0,12,0,0">
+                <Button x:Name="NextButton" DockPanel.Dock="Right" Margin="8,0,0,0"/>
+                <Button x:Name="BackButton" DockPanel.Dock="Right"/>
+                <TextBlock x:Name="Status" VerticalAlignment="Center" TextWrapping="Wrap" Foreground="#F3C664"
+                           FontSize="13" Margin="0,0,16,0"/>
+            </DockPanel>
+        </Grid>
+    </Grid>
+</Window>

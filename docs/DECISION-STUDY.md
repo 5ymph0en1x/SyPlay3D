@@ -22,7 +22,7 @@ detailed surface, hold still for a moment, then turn the other way. Include
 a fade if possible. No capture hotkey or profile change is necessary.
 
 ```powershell
-.\tools\sj3d_decisions.exe --reacquire --details engine.log
+.\runtime\sj3d_decisions.exe --reacquire --details engine.log
 ```
 
 The optional Direct3D 12 channel writes `Depth corner` after the live vote.
@@ -281,7 +281,7 @@ The grid and the optional HTML can show private on-screen content. Keep both
 local unless you intentionally choose to share them.
 
 ~~~powershell
-.\tools\sj3d_decisions.exe --grids "FULL_SESSION_FOLDER" --html "new-review.html"
+.\runtime\sj3d_decisions.exe --grids "FULL_SESSION_FOLDER" --html "new-review.html"
 ~~~
 
 Omit --html for numeric output only. The reader checks the version, exact

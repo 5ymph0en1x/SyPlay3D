@@ -15,6 +15,7 @@ if (-not $SkipBuild) {
 $files = [ordered]@{
     'SyPlay3D.exe' = "$bin\SyPlay3D.exe"
     'README.txt' = "$root\docs\beta\README.txt"
+    'SHUTTER.md' = "$root\docs\SHUTTER.md"
     'LICENSE' = "$root\LICENSE"
     'NOTICES.txt' = "$root\docs\beta\NOTICES.txt"
     'ReShade-LICENSE.txt' = "$root\docs\beta\ReShade-LICENSE.txt"
@@ -23,7 +24,7 @@ $files = [ordered]@{
     'runtime/SyPlayLeiaSR.dll' = "$bin\SyPlayLeiaSR.dll"
     'runtime/ReShade64.dll' = "$root\third_party\reshade\ReShade64.dll"
     'runtime/ReShade64-6.9.0.dll' = "$root\third_party\reshade\ReShade64-6.9.0.dll"
-    'tools/sj3d_decisions.exe' = "$bin\sj3d_decisions.exe"
+    'runtime/sj3d_decisions.exe' = "$bin\sj3d_decisions.exe"
     'runtime/sj3d_engine.exe' = "$bin\sj3d_engine.exe"
     'runtime/sj3d_autocalibrate.exe' = "$bin\sj3d_autocalibrate.exe"
     'runtime/sj3d_source.exe' = "$bin\sj3d_source.exe"
@@ -73,7 +74,7 @@ foreach ($line in Get-Content -LiteralPath "$root\profiles\official.txt") {
     if ((Get-FileHash -LiteralPath $file).Hash -ne $hash) { throw "Profile changed since approval: $name" }
     $files["runtime/profiles/$name"] = $file
 }
-foreach ($shader in 'autocorrect','colour','embedded_hud','framegen','interface','layers','markers','pack','relief','scene','steady') {
+foreach ($shader in 'autocorrect','colour','embedded_hud','framegen','interface','layers','markers','pack','relief','scene','sequential','steady') {
     $files["runtime/shaders/$shader.hlsl"] = "$root\shaders\$shader.hlsl"
 }
 $cache = "$root\build\CMakeCache.txt"
@@ -90,7 +91,10 @@ foreach ($file in $files.Values) {
     }
 }
 $release = (Get-Item -LiteralPath $files['SyPlay3D.exe']).VersionInfo.ProductVersion
-if ($release -ne '0.3.0') { throw "Expected SyPlay3D 0.3.0. Rebuild the launcher before packaging." }
+if ($release -ne '0.4.0') { throw "Expected SyPlay3D 0.4.0. Rebuild the launcher before packaging." }
+if ($files.Keys | Where-Object { $_ -match '\.exe$' -and $_ -notmatch '^(SyPlay3D\.exe|runtime/[^/]+\.exe)$' }) {
+    throw "Only SyPlay3D.exe may be distributed outside runtime."
+}
 $version = "SyPlay3D-$release-win64"
 $out = if ($Destination) {
     [IO.Path]::GetFullPath($Destination,$root)
@@ -122,6 +126,9 @@ foreach ($item in $files.GetEnumerator()) {
 Copy-Item -LiteralPath "$bin\SyPlayTests.exe" -Destination $unpacked
 & "$unpacked\SyPlayTests.exe" --integration --preview
 if ($LASTEXITCODE) { throw "Extracted package failed validation" }
+Copy-Item -LiteralPath "$bin\SyPlayOLEDTests.exe" -Destination $unpacked
+& "$unpacked\SyPlayOLEDTests.exe" --render (Join-Path $dir 'oled-pages')
+if ($LASTEXITCODE) { throw "Shutter glasses calibration checks failed" }
 [IO.Directory]::CreateDirectory($out) | Out-Null
 Copy-Item -LiteralPath $zip -Destination $out
 $hash = (Get-FileHash -LiteralPath "$out\$version.zip" -Algorithm SHA256).Hash

@@ -738,7 +738,7 @@ bool ink_pixel(int2 p, float3 c, float v, bool bright, bool stable) {
 
 // Reconstruct only under the strokes. Prefer short paths and the same depth.
 // The alpha bit belongs to SyPlay. It is not the game's alpha channel.
-RWTexture2D<unorm float4> SceneOut : register(u0);
+RWTexture2D<float4> SceneOut : register(u0);
 RWTexture2D<uint> PixelCount : register(u1);
 [numthreads(8,8,1)]
 void Remove(uint3 tid : SV_DispatchThreadID) {
@@ -841,8 +841,8 @@ void Remove(uint3 tid : SV_DispatchThreadID) {
 
 // Already composited text stays at its original screen coordinates, even
 // when an intermediate scene was generated. Never reproject it a second time.
-RWTexture2D<unorm float4> Left : register(u0);
-RWTexture2D<unorm float4> Right : register(u1);
+RWTexture2D<float4> Left : register(u0);
+RWTexture2D<float4> Right : register(u1);
 [numthreads(8,8,1)]
 void Restore(uint3 tid : SV_DispatchThreadID) {
     int2 p = tid.xy;

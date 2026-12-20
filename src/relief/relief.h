@@ -45,7 +45,7 @@ struct ReliefOriginal {
 // An eye's picture: written as plain numbers, read as light by the final filter
 // through `linear`.
 Texture make_eye(ID3D11Device* device, uint32_t width, uint32_t height,
-                 ComPtr<ID3D11ShaderResourceView>& linear);
+                 ComPtr<ID3D11ShaderResourceView>& linear, bool hdr = false);
 
 class ReliefRenderer {
 public:
@@ -74,6 +74,9 @@ public:
     // Test/diagnostic access. Confidence and one-based predecessor on the
     // sampling grid. No CPU readback in the rendering path.
     void prepare_bubbles();
+    void prepare_steady() {
+        if (!steady_) steady_ = std::make_unique<SteadyDepth>(device_.Get(), library_);
+    }
     struct PowerSample {
         uint64_t original=0;
         uint32_t excluded=0;
@@ -99,7 +102,7 @@ public:
     const Texture& own_layer() const { return own_; }
 
 private:
-    void resize(uint32_t width, uint32_t height);
+    void resize(uint32_t width, uint32_t height, bool hdr);
 
     ComPtr<ID3D11Device> device_;
     ComPtr<ID3D11ComputeShader> clear_cs_, gauge_cs_, aim_cs_, close_cs_, disparity_cs_, matte_cs_, eye_cs_, fixed_cs_;
@@ -137,6 +140,7 @@ private:
     void allocate_bubbles(uint32_t w, uint32_t h);
     Texture closed_, held_, disp_, info_, near_, own_, lent_, eye_[2];
     ComPtr<ID3D11ShaderResourceView> eye_linear_[2];
+    bool hdr_ = false;
     uint32_t width_ = 0, height_ = 0;
 };
 

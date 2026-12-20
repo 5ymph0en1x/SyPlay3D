@@ -14,7 +14,15 @@ namespace {
 constexpr uint32_t kInitialize = 0x0150E828, kUnload = 0xD22BDD7E,
                    kDisplayIdByName = 0xAE457190, kEnumCustom = 0xA2072D59,
                    kTryCustom = 0x1F7DB630, kSaveCustom = 0x49882876,
-                   kRevertTrial = 0xCBBD40F0;
+                   kRevertTrial = 0xCBBD40F0, kVariableRefresh = 0xDF8FDA57;
+
+// NV_GET_VRR_INFO_V1.
+struct VrrInfo {
+    uint32_t version;
+    uint32_t flags;   // bit 0 enabled, 1 possible, 2 requested, 3 indicator, 4 display in the mode
+    uint32_t reserved[4];
+};
+static_assert(sizeof(VrrInfo) == 24);
 
 struct TimingExt {
     uint32_t flag;
@@ -83,6 +91,46 @@ constexpr PackedTiming kTimings[] = {
 };
 
 }  // namespace
+
+std::string VariableRefresh::text() const {
+    if (!known) return "not known";
+    if (!possible) return "not possible";
+    // Each of the driver's answers, as given.
+    std::string said = enabled ? "active" : "not active";
+    said += in_mode ? ", the screen is in it" : ", the screen is not in it";
+    if (requested) said += ", asked for";
+    return said;
+}
+
+struct VariableRefreshWatch::Held {
+    Driver driver;
+    uint32_t id = 0;
+    bool found = false;
+};
+
+VariableRefreshWatch::VariableRefreshWatch(const wchar_t* device) : held_(new Held) {
+    if (!held_->driver.ready()) return;
+    char name[32] = "";
+    WideCharToMultiByte(CP_ACP, 0, device, -1, name, sizeof name, nullptr, nullptr);
+    held_->found = held_->driver.call<int (*)(const char*, uint32_t*)>(
+                       kDisplayIdByName, static_cast<const char*>(name), &held_->id) == 0;
+}
+
+VariableRefreshWatch::~VariableRefreshWatch() { delete held_; }
+
+VariableRefresh VariableRefreshWatch::look() const {
+    VariableRefresh v;
+    if (!held_->found) return v;
+    VrrInfo info = {};
+    info.version = uint32_t(sizeof info) | (1u << 16);
+    if (held_->driver.call<int (*)(uint32_t, VrrInfo*)>(kVariableRefresh, held_->id, &info)) return v;
+    v.known = true;
+    v.enabled = info.flags & 1;
+    v.possible = info.flags & 2;
+    v.requested = info.flags & 4;
+    v.in_mode = info.flags & 16;
+    return v;
+}
 
 const PackedTiming* packed_timing(int width, int height, int hz) {
     for (const PackedTiming& t : kTimings)

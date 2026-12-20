@@ -1,4 +1,4 @@
-SyPlay3D  |  Windows x64  |  0.3.0
+SyPlay3D  |  Windows x64  |  0.4.0
 
 Unofficial fan project. CD PROJEKT RED has not endorsed or approved it.
 For Windows 10 or 11 x64 with .NET Framework 4.8. Steam is optional.
@@ -11,9 +11,57 @@ IN THREE STEPS
 3. Turn off frame generation in the game and press Play in 3D.
    Walk around. SyPlay3D learns the rest while you play.
 
-The sections below explain each step and what to do if one fails.
+In Test 3D, the orange ball should be nearer than the blue one. If the
+blue one wins, check which picture each eye is getting.
 
-NEW IN 0.3.0
+UPGRADING FROM 0.3.0
+
+Extract the whole ZIP into a fresh folder. Open SyPlay3D.exe and keep
+runtime beside it. The advanced glasses window is part of the launcher.
+Games prepared with 0.3.0 can keep their capture add-on. Update it only
+if the launcher offers to. Recreate shortcuts if you moved the launcher.
+
+NEW IN 0.4.0 · SHUTTER GLASSES
+
+Use compatible Sony infrared glasses, a prepared Leap Motion and a fast
+fixed-refresh primary monitor. Run the game in borderless mode.
+Hold Ctrl while clicking the 3D format dropdown. Choose Shutter Glasses
+at the top, then Play in 3D. The launcher remembers this choice per game.
+Start with 60 Hz and 2 lit refreshes. Calibrate glasses opens an optional
+flashing card. Use the minus and plus buttons or Swap eyes. Click Play in 3D
+to continue into a prepared game, or Done to return. Choose Advanced
+for blind comparisons or projector timing. Back to SyPlay3D returns
+to the library and keeps your settings.
+Ctrl+Alt+T toggles the card. Ctrl+Alt+X swaps eyes. Ctrl+Alt+comma/period
+adjust timing. Ctrl+Alt+End stops the engine. See SHUTTER.md for details.
+Device preparation and emitter.img are separate from this download.
+The glasses controls remember the beat, lit time and SDR boost together.
+AutoCalibrate learns about the game. It can do nothing about the time it
+takes a lens to open. Use the card for that.
+
+NEW IN 0.4.0 · FULL-SBS AND KATANGA
+
+Select Desktop window, then pick the format your viewer can capture.
+
+* Full-SBS · Borderless window gives you a 3840 x 1080 window named
+  SyPlay3D - Full-SBS. Capture the window itself and enable Full-SBS
+  in your viewer. A smaller monitor may show only part of this window.
+* Full-SBS · Fit desktop puts both eyes on the main screen. Black bars
+  preserve their shape. Use this when streaming the whole desktop.
+  Keep the game in focus and use borderless mode.
+* Katanga · VRScreenCap shares the original size of each eye. Start
+  VRScreenCap after the mono preview appears. Both programs need the
+  same GPU. Close other Katanga senders first.
+
+For XR glasses, extend the desktop and switch the glasses to 3D.
+Refresh the display list and select the glasses and Full-SBS at 60 Hz.
+This requires a secondary screen with a 3840 x 1080 mode.
+The window options leave the desktop mode alone. The glasses mode asks
+Windows to restore the previous mode on exit. All three Full-SBS options
+and Katanga use SDR. Ctrl+Alt+End stops the output. Testing with actual
+headsets and XR glasses is still needed.
+
+WHAT THE GAME REMEMBERS
 
 Relief lasts through doorways, dark places and quick turns.
 Grids, bars, wires and contours are steadied.
@@ -25,7 +73,6 @@ where the depth was found are kept for each game and picture size. The
 next session starts from them, and every picture still has to confirm
 them. Retrain forgets them. Without AutoCalibrate they are neither read
 nor written. They contain no image.
-Games prepared with an earlier version need Manage > Update capture add-on.
 
 TRY STEREO BEFORE INSTALLING THE ADD-ON
 
@@ -38,7 +85,7 @@ TRY STEREO BEFORE INSTALLING THE ADD-ON
    1080p frame packing at 24 Hz.
 3. Select Test 3D for a 10-second synthetic scene without the game.
    For side by side or top and bottom, set the same format on your TV.
-   The desktop window requires red and cyan glasses. Stop and reduce
+   The anaglyph format requires red and cyan glasses. Stop and reduce
    stereo depth if the image feels uncomfortable.
 
 RECONNECTING A PROJECTOR
@@ -68,6 +115,17 @@ and run the following command.
 .\runtime\sj3d_engine.exe --leiasr-info
 Please report the output, monitor model and display software version.
 
+If bright text shows double edges, try Reduce ghosting. The setting is off
+by default and saved per game. With it enabled, press Ctrl+Alt+G during
+play to compare your changes with the original. Press again to switch back.
+Adjust lets you change image contrast and black lift. If Test 3D detects
+panel controls, you can also change the correction mode, strength and
+panel contrast. Preset restores the suggested values. For darker shadows,
+try reducing black lift. Clear Reduce ghosting to use the display defaults.
+Full panel control appears as Panel + image. With Image only, the
+manufacturer's software handles the panel correction. We still need
+a physical panel to judge the result through the lenses.
+
 ONE-TIME GAME SETUP
 
 4. Close the game. Search the library by title, EXE or Steam AppID.
@@ -76,7 +134,12 @@ ONE-TIME GAME SETUP
    You can also add a missing Steam library here.
    Non-Steam games start via their EXE. Check Manage → Game executable
    if there is more than one choice. A store client may still be required.
-   Manage → Forget removes a folder from the list and keeps its files.
+   Click × beside a game in the open list to hide it. Other games in the
+   same folder remain visible. SyPlay3D keeps your files and settings.
+   Choose Manage → Hidden games to show a title again. Adding its specific
+   game folder or opening its SyPlay3D desktop shortcut also restores it.
+   Manage → Remove folder stops scanning a folder you added manually.
+   Steam may still detect its games automatically.
    Official means the author of SyPlay3D verified the profile. Local means
    AutoCalibrate learned a profile on this PC. If both exist, the badge
    stays Official. Hover over the game to see if local settings are enabled.
@@ -151,7 +214,8 @@ game. Keep in-game frame generation off. SyPlay3D uses NVIDIA Optical Flow
 5.0 with a compatible GPU and driver. On a 24 Hz display it only intervenes
 at a steady 10 to about 13 source frames per second. It can add latency
 and distort edges. Uncheck it to return to standard 3D. The 10-second
-demo and AutoCalibrate use original frames.
+demo and AutoCalibrate use original frames. SyPlay3D interpolation is
+unavailable with Shutter Glasses.
 
 SyPlay3D AutoCalibrate defaults to on for games without a supplied profile.
 To try it with Prey or Cyberpunk, check the box before playing. The renderer
@@ -223,7 +287,7 @@ OFFLINE DEPTH REPLAY
 
 From a terminal in this folder, run the following with your own log path.
 
-tools\sj3d_decisions.exe --details "path to your captures\engine.log"
+runtime\sj3d_decisions.exe --details "path to your captures\engine.log"
 
 The tool reads recorded geometry probes and compares three voting windows.
 It never starts the game or changes the display. Counts indicate earlier
@@ -242,6 +306,9 @@ a local text file for your review. When reporting an issue, include your
 hardware, game title and version, 3D format and steps to reproduce it.
 
 REMOVAL
+
+The × beside a title only hides it. If necessary, bring it back with
+Manage → Hidden games before removing the capture add-on.
 
 Close each game, select it and choose Remove 3D. Check the file list and
 confirm. The launcher checks its receipt and the file hashes. It keeps

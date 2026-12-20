@@ -24,6 +24,11 @@
 #include "apps/calibration_display.h"
 #include "apps/flat_capture.h"
 #include "apps/leia_output.h"
+#include "apps/katanga_output.h"
+#include "apps/nvidia_mode.h"
+#include "apps/sequential_journal.h"
+#include "apps/sequential_output.h"
+#include "apps/shutter_display.h"
 #include "apps/live_calibration.h"
 #include "apps/relief_share.h"
 #include "apps/screen.h"
@@ -283,9 +288,17 @@ struct Controls {
     HdrSettings hdr;
     bool hud_in_relief = false;   // H: left in the picture, as the game drew it
     Signal signal = Signal::Sbs1080;
+    std::optional<SignalLayout> desktop;
     bool full_quality = false;
     bool cuda_gaps = false;
     bool leia = false;         // display-dependent output, never a fixed HDMI timing
+    LeiaTuning leia_tuning;
+    bool leia_compare = false;
+    bool katanga = false;
+    bool sequential = false;
+    int sequential_nudge = 0;        // asked by a key: tenths of a millisecond
+    bool sequential_swap = false;    // asked by a key: the other eye first
+    bool sequential_card = false;    // a key: white for the left eye, black for the right
     bool flat = false;         // 0: the plain picture in both eyes
     bool changed = true;       // redraw even without a new picture
     bool capture = false;
@@ -293,6 +306,34 @@ struct Controls {
     bool plane_adjusted = false, markers_adjusted = false;
     bool quit = false;
 } controls;
+
+
+struct SequentialPlan {
+    std::wstring oled, clock;        // `clock` empty: no screen, a simulated beat
+    double oled_period = 0, clock_period = 0;
+    Shutter shutter;
+    std::filesystem::path file;      // where the calibration is kept
+    int ahead = SequentialOutput::kAhead;
+    bool shared_light = true;        // false: refreshes lit whole, to compare
+    bool row_short = false;          // the window leaves the screen's last row uncovered
+    bool leap = false, boost = true;
+    BeatOf ratio;
+} sequential_plan;
+
+bool fixed_output() {
+    return controls.sequential || controls.leia || controls.katanga || controls.signal == Signal::FullSbs;
+}
+
+const char* output_name() {
+    if (controls.katanga) return "katanga";
+    if (controls.sequential) return "sequential";
+    if (controls.desktop) return controls.desktop->name;
+    return controls.leia ? "leiasr" : layout_of(controls.signal).name;
+}
+
+constexpr char kSequentialKeys[] =
+    "sequential: Ctrl+Alt+End to quit | Ctrl+Alt+, and Ctrl+Alt+. move the glasses' offset  "
+    "Ctrl+Alt+X the other eye first  Ctrl+Alt+T card (white left, black right)  Ctrl+Alt+0 flat";
 
 constexpr char kKeys[] =
     "1 fp720  2 fp1080  3 tab1080  4 sbs1080  A anaglyph | up/down relief  "
@@ -307,7 +348,19 @@ void move_plane(float by) {
 }
 
 void on_key(WPARAM key) {
-    if (controls.leia && ((key >= '1' && key <= '4') || key == 'A')) return;
+    if (controls.leia && key == 'G' && controls.leia_tuning != LeiaTuning{}) {
+        controls.leia_compare = !controls.leia_compare;
+        controls.changed = true;
+        return;
+    }
+    if (fixed_output() && ((key >= '1' && key <= '4') || key == 'A')) return;
+    if (controls.sequential &&
+        (key == VK_OEM_COMMA || key == VK_OEM_PERIOD || key == 'X' || key == 'T')) {
+        if (key == 'T') controls.sequential_card = !controls.sequential_card;
+        else if (key == 'X') controls.sequential_swap = !controls.sequential_swap;
+        else controls.sequential_nudge += key == VK_OEM_COMMA ? -1 : 1;
+        return;
+    }
     ReliefSettings& r = controls.relief;
     InterfaceSettings& hud = controls.hud;
     if (key == 'F' || key == VK_LEFT || key == VK_RIGHT) controls.plane_adjusted = true;
@@ -334,7 +387,7 @@ void on_key(WPARAM key) {
         // Right: the screen plane moves away, the scene comes out.
         case VK_RIGHT: move_plane(1.0f / 1.05f); break;
         case VK_LEFT: move_plane(1.05f); break;
-        case VK_END: if (controls.leia) controls.quit = true; break;
+        case VK_END: if (fixed_output()) controls.quit = true; break;
         case VK_ESCAPE: controls.quit = true; break;
         default: return;
     }
@@ -345,7 +398,7 @@ void on_key(WPARAM key) {
     std::printf("relief %.3f  convergence %s  interface %s%.3f  %s%s  signal %s\n", r.relief,
                 plane, controls.hud_in_relief ? "IN THE RELIEF " : "", hud.depth,
                 r.two_layers ? "two layers" : "hard cut", controls.flat ? "  FLAT" : "",
-                controls.leia ? "leiasr" : layout_of(controls.signal).name);
+                output_name());
 }
 
 // The same keys, with Ctrl and Alt, work while the game has the keyboard.
@@ -353,8 +406,22 @@ constexpr UINT kEverywhere[] = {VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_PRIOR, VK_
                                 '0',   'H',     'L',     'C',      'F', 'M'};
 
 void listen_everywhere(HWND window) {
-    if (controls.leia)
+    if (controls.leia && controls.leia_tuning != LeiaTuning{} &&
+        !RegisterHotKey(window, 'G', MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'G'))
+        journal("LeiaSR: Ctrl+Alt+G already taken");
+    if (fixed_output())
         RegisterHotKey(window, VK_END, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_END);
+    if (controls.sequential) {
+        // The two keys right of M on a QWERTY keyboard, right of N on an AZERTY one.
+        bool heard = true;
+        const UINT keys[] = {VK_OEM_COMMA, VK_OEM_PERIOD, 'X', 'T'};
+        for (const UINT key : keys)
+            if (!RegisterHotKey(window, int(key), MOD_CONTROL | MOD_ALT |
+                (key == 'X' || key == 'T' ? MOD_NOREPEAT : 0), key)) heard = false;
+        if (!heard)
+            std::printf("a key of the sequential output is taken by another program: the offset is "
+                        "then set with --seq-offset\n");
+    }
     for (const UINT key : kEverywhere)
         if (!RegisterHotKey(window, int(key), MOD_CONTROL | MOD_ALT |
                             (key == 'M' ? MOD_NOREPEAT : 0), key))
@@ -390,14 +457,16 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM w, LPARAM l) {
     }
 }
 
-// The window's picture keeps the signal's shape, at most 70 % of the desk; on a
-// screen of its own it covers it.
+// Full-SBS window capture needs all 3840 columns, even on a smaller desktop.
+// Ordinary previews fit in 70% of the work area.
 void fit_window(HWND window, const SignalLayout& l, const Screen* own) {
     if (own) {
         const RECT& r = own->place;
-        SetWindowPos(window, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top,
-                     SWP_NOACTIVATE);
-        if (!controls.leia && (own->width() != l.width || own->height() != l.height))
+        const int rows = int(r.bottom - r.top);
+        SetWindowPos(window, HWND_TOPMOST, r.left, r.top, r.right - r.left,
+                     controls.sequential ? rows_of_output(rows, sequential_plan.row_short) : rows, SWP_NOACTIVATE);
+        if (!controls.leia && !controls.sequential &&
+            (own->width() != l.width || own->height() != l.height))
             std::printf("this screen is in %dx%d, the signal %s is %dx%d: it is stretched, "
                         "and the projector will not read it right\n",
                         own->width(), own->height(), l.name, l.width, l.height);
@@ -405,6 +474,21 @@ void fit_window(HWND window, const SignalLayout& l, const Screen* own) {
     }
     RECT desk = {};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &desk, 0);
+    if (controls.signal == Signal::FullSbs) {
+        if (controls.desktop) {
+            if (!SetWindowPos(window, HWND_TOPMOST, 0, 0, controls.desktop->width,
+                              controls.desktop->height, SWP_NOACTIVATE))
+                throw GpuError("Full-SBS desktop placement failed");
+        } else {
+            RECT client{};
+            if (!SetWindowPos(window, nullptr, (desk.left + desk.right - l.width) / 2,
+                              (desk.top + desk.bottom - l.height) / 2, l.width, l.height,
+                              SWP_NOZORDER | SWP_NOACTIVATE) ||
+                !GetClientRect(window, &client) || client.right != l.width || client.bottom != l.height)
+                throw GpuError("Full-SBS window placement failed");
+        }
+        return;
+    }
     const double scale = (std::min)({0.7 * (desk.right - desk.left) / l.width,
                                      0.7 * (desk.bottom - desk.top) / l.height, 1.0});
     RECT r = {0, 0, LONG(std::lround(l.width * scale)),
@@ -463,6 +547,11 @@ struct Stage {
     HANDLE can_present = nullptr;
     Signal signal = Signal::Anaglyph;
     std::unique_ptr<LeiaOutput> leia;
+    std::unique_ptr<KatangaOutput> katanga;
+    std::unique_ptr<SequentialOutput> sequential;
+    // The glasses beaten by a Leap Motion on the screen's own refreshes. After the
+    // output, whose clocks it reads: gone before it.
+    std::unique_ptr<LeapGlasses> leap;
     unsigned weaves = 0;
 
     static LUID luid_of(ID3D11Device* device) {
@@ -473,6 +562,78 @@ struct Stage {
         check(dxgi->GetAdapter(&adapter), "GetAdapter");
         check(adapter->GetDesc(&desc), "GetDesc");
         return desc.AdapterLuid;
+    }
+
+    ShutterDisplay display;
+    void open_shutter(HWND window, const Screen* panel, ShutterDisplay next) {
+        if (sequential) {
+            sequential_plan.shutter = sequential->shutter();
+            leap.reset(); // the pilot reads the presenter's clock
+            sequential.reset();
+            can_present = nullptr;
+        }
+        display = next;
+        const auto start = [&](bool hdr) {
+            const SequentialPlan& plan = sequential_plan;
+            if (hdr) colour->prepare_scrgb(shaders);
+            auto oled = std::make_unique<VBlankClock>(plan.oled.c_str(), plan.oled_period, 0.05);
+            const VBlankClock* const screen = oled.get();
+            auto clock = plan.leap ? VBlankClock::divided(*screen, plan.ratio)
+                         : plan.clock.empty()
+                             ? VBlankClock::simulated(plan.clock_period)
+                             : std::make_unique<VBlankClock>(plan.clock.c_str(), plan.clock_period, 0.2);
+            auto* leap_beat = clock.get();
+            if (plan.leap) {
+                leap_beat->silence(true);   // until the glasses follow
+            }
+            sequential = std::make_unique<SequentialOutput>(
+                gpu.device.Get(), window, panel->width(), panel->height(), std::move(oled), std::move(clock),
+                plan.shutter, plan.ahead, plan.shared_light, hdr);
+            if (plan.leap)
+                leap = std::make_unique<LeapGlasses>(
+                    leap_over_usb(captures() / L"leap" / L"emitter.img"),
+                    [screen, count = plan.ratio] { return divided(screen->now(), count); });
+            if (leap) {
+                leap_beat->follow(leap->followed());
+                leap_beat->silence(false);
+            }
+            // Nothing is presented before the first pair of eyes.
+            sequential->suspend();
+            can_present = sequential->beat();
+        };
+        try {
+            start(next.hdr);
+        } catch (const GpuError& error) {
+            if (!next.hdr) throw;
+            journal("sequential: HDR refused (%s), falling back to SDR", error.what());
+            start(false);
+        }
+        journal("sequential: %s, Windows white %.0f nits, peak %.0f nits, SDR boost %s",
+                sequential->hdr() ? "FP16 scRGB" : "SDR", next.white, next.peak,
+                sequential_plan.boost ? "enabled" : "off");
+    }
+
+    void tune_leia(bool opening) {
+        const auto next = controls.leia_compare ? LeiaTuning{} : controls.leia_tuning;
+        if (!opening && next == leia->tuning()) return;
+        const bool available = leia->adjustable();
+        if (opening) {
+            const auto& d = leia->defaults();
+            journal("LeiaSR: panel defaults %s, mode %d static %.7g dynamic %.7g contrast %.5g",
+                    available ? "available" : "unavailable", d.mode, d.fixed, d.dynamic, d.contrast);
+        }
+        leia->configure(next, shaders);
+        const auto& p = leia->applied();
+        if (leia->adjustable())
+            journal("LeiaSR: mode %d static %.7g dynamic %.7g contrast %.5g", p.mode, p.fixed, p.dynamic, p.contrast);
+        else if (available)
+            journal("LeiaSR: panel rejected settings, requested defaults and disabled further writes");
+        journal("LeiaSR: %s, SDR squeeze %.3f black lift %.3f",
+                controls.leia_compare ? "comparison" : "profile", next.squeeze, next.lift);
+        if (opening || available != leia->adjustable()) {
+            std::puts(leia->adjustable() ? "SYPLAY LEIA PANEL" : "SYPLAY LEIA IMAGE");
+            std::fflush(stdout);
+        }
     }
 
     Stage(HWND window, bool warp, const LUID* on, Signal first, const Screen* panel,
@@ -488,13 +649,22 @@ struct Stage {
           timer(gpu.device.Get()),
           signal(first) {
         if (controls.relief.bubbles) relief->prepare_bubbles();
+        if (controls.sequential) {
+            // Compile before the first capture so the game cannot fill the bridge while we wait.
+            relief->prepare_steady();
+            open_shutter(window, panel, shutter_display(sequential_plan.oled.c_str()));
+#ifdef SJ3D_CUDA_GAPS
+            start_gaps();
+#endif
+            return;
+        }
         ComPtr<IDXGIDevice> dxgi;
         ComPtr<IDXGIAdapter> card;
         ComPtr<IDXGIFactory2> factory;
         check(gpu.device.As(&dxgi), "IDXGIDevice");
         check(dxgi->GetAdapter(&card), "GetAdapter");
         check(card->GetParent(IID_PPV_ARGS(&factory)), "IDXGIFactory2");
-        const SignalLayout& l = layout_of(signal);
+        const SignalLayout& l = controls.desktop ? *controls.desktop : layout_of(signal);
         DXGI_SWAP_CHAIN_DESC1 desc = {};
         desc.Width = panel ? panel->width() : l.width;
         desc.Height = panel ? panel->height() : l.height;
@@ -512,8 +682,12 @@ struct Stage {
         factory->MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER);
         check(made.As(&chain), "IDXGISwapChain2");
         check(chain->SetMaximumFrameLatency(1), "frame latency");
-        if (panel)
+        if (panel) {
             leia = std::make_unique<LeiaOutput>(std::move(device), gpu.ctx.Get(), window, panel->place);
+            tune_leia(true);
+        }
+        if (controls.katanga)
+            katanga = std::make_unique<KatangaOutput>(gpu.ctx.Get(), shaders);
         can_present = chain->GetFrameLatencyWaitableObject();
         if (!can_present) throw GpuError("no frame latency waitable object");
 #ifdef SJ3D_CUDA_GAPS
@@ -521,7 +695,7 @@ struct Stage {
 #endif
     }
     ~Stage() {
-        if (can_present) CloseHandle(can_present);
+        if (can_present && !sequential) CloseHandle(can_present);
     }
     Stage(const Stage&) = delete;
     Stage& operator=(const Stage&) = delete;
@@ -626,12 +800,16 @@ struct Stage {
         ColorSpace space = frame.info.color_space;
         if (frame.color_format == DXGI_FORMAT_R16G16B16A16_FLOAT && space == ColorSpace::Sdr)
             space = ColorSpace::ScRgb;
-        ID3D11ShaderResourceView* const whole =
-            colour->to_sdr(gpu.ctx.Get(), frame.color.Get(), space, controls.hdr, 0);
+        const bool hdr_scene = sequential && sequential->hdr() && space != ColorSpace::Sdr;
+        const auto convert = [&](ID3D11ShaderResourceView* view, int slot) {
+            return hdr_scene ? colour->to_scrgb(gpu.ctx.Get(), view, space, display.white, slot)
+                             : colour->to_sdr(gpu.ctx.Get(), view, space, controls.hdr, slot);
+        };
+        ID3D11ShaderResourceView* const whole = convert(frame.color.Get(), 0);
         ID3D11ShaderResourceView* const clean =
             !apart ? nullptr
             : frame.clean
-                ? colour->to_sdr(gpu.ctx.Get(), frame.clean.Get(), space, controls.hdr, 1)
+                ? convert(frame.clean.Get(), 1)
                 : hud->under(gpu.ctx.Get(), whole, frame.layer.Get(), controls.hud);
         const int64_t now = qpc();
         const double since = double(now - last_draw) / qpc_per_ms();
@@ -749,7 +927,7 @@ struct Stage {
         // halves of a frame-generation sequence. AutoCorrect observes the
         // result and remains the last repair before HUD composition.
         bool refined = false;
-        if (gaps && !generator && z && !s.excluded_region && !frame.info.flat && !controls.flat && s.relief > 0 &&
+        if (!hdr_scene && gaps && !generator && z && !s.excluded_region && !frame.info.flat && !controls.flat && s.relief > 0 &&
             s.two_layers && !s.fixed_point && !s.economy && !controls.hud_in_relief &&
             (apart || protected_hud)) {
             try {
@@ -767,7 +945,8 @@ struct Stage {
         last_gap = refined;
 #endif
         if (autocorrect) {
-            if (!z || frame.info.flat || s.excluded_region || s.relief <= 0 || !s.two_layers || s.fixed_point ||
+            // AutoCorrect stores sampled colours in packed eight-bit channels.
+            if (hdr_scene || !z || frame.info.flat || s.excluded_region || s.relief <= 0 || !s.two_layers || s.fixed_point ||
                 controls.hud_in_relief || (!apart && !protected_hud)) {
                 autocorrect->reset();
             } else try {
@@ -797,8 +976,39 @@ struct Stage {
                                   apart ? hud->eye(1) : relief->eye(1), double(now)/qpc_per_ms());
         auto* left = apart ? hud->eye_linear(0) : relief->eye_linear(0);
         auto* right = apart ? hud->eye_linear(1) : relief->eye_linear(1);
-        if (leia) leia->update(left, right);
-        else packer->render(gpu.ctx.Get(), target, signal, left, right);
+        if (leia) {
+            tune_leia(false);
+            leia->update(apart ? hud->eye(0) : relief->eye(0), apart ? hud->eye(1) : relief->eye(1));
+        }
+        else if (sequential) {
+            float gain = 1;
+            if (sequential->hdr() && !hdr_scene) {
+                const auto& plan = sequential_plan;
+                const Shutter timing = sequential->shutter();
+                const float white = display.white > 0 ? display.white : 80.0f;
+                left = colour->to_scrgb(gpu.ctx.Get(), left, ColorSpace::Sdr, white, 0);
+                right = colour->to_scrgb(gpu.ctx.Get(), right, ColorSpace::Sdr, white, 1);
+                gain = display.gain(plan.boost && (plan.leap || !plan.clock.empty()),
+                                    beat_ms(plan.clock_period, timing) / plan.oled_period, timing.lit);
+            }
+            sequential->update(gpu.ctx.Get(), left, right, double(frame.info.qpc)/qpc_per_ms(), gain);
+        }
+        else if (katanga) {
+            const auto* previous = katanga->pair();
+            katanga->update(apart ? hud->eye(0) : relief->eye(0), apart ? hud->eye(1) : relief->eye(1));
+            if (previous != katanga->pair()) {
+                D3D11_TEXTURE2D_DESC desc{};
+                katanga->pair()->GetDesc(&desc);
+                journal("Katanga: Full-SBS %ux%u BGRA8 on adapter %08lx:%08lx",
+                        desc.Width, desc.Height, DWORD(adapter.HighPart), adapter.LowPart);
+                std::printf("SYPLAY KATANGA %u %u\n", desc.Width, desc.Height);
+                std::fflush(stdout);
+            }
+            // Both channels from the same eye give a mono desktop preview.
+            if (target) packer->render(gpu.ctx.Get(), target, Signal::Anaglyph, left, left);
+        }
+        else packer->render(gpu.ctx.Get(), target, signal, left, right,
+                            controls.desktop ? &*controls.desktop : nullptr);
     }
 
     // What the screen says of its refreshes, and of the pictures made for them.
@@ -814,13 +1024,30 @@ struct Stage {
 
     HRESULT present(const BridgeFrame* frame, const ReliefSettings& settings, UINT interval,
                     bool refresh_pair, double refresh_ms, bool original) {
-        ComPtr<ID3D11Texture2D> back;
-        check(chain->GetBuffer(0, IID_PPV_ARGS(&back)), "GetBuffer");
-        D3D11_RENDER_TARGET_VIEW_DESC view = {};
-        view.Format = leia ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
-        view.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+        if (sequential) {
+            // The pair is handed over; the output shows it at the glasses' next beat.
+            if (frame && refresh_pair) {
+                timer.begin(gpu.ctx.Get(), !frame->info.flat && settings.relief > 0 && frame->depth,
+                            frame_budget, !controls.full_quality && settings.two_layers &&
+                                          !settings.fixed_point && original);
+                draw(*frame, settings, nullptr, refresh_ms, original);
+                timer.end(gpu.ctx.Get());
+                // No Present here to send the timer's last stamp to the card: left
+                // waiting, it would count the whole time until the next pair.
+                gpu.ctx->Flush();
+            }
+            return S_OK;
+        }
+        // A busy or minimized desktop preview must never pace the VR stream.
         ComPtr<ID3D11RenderTargetView> target;
-        check(gpu.device->CreateRenderTargetView(back.Get(), &view, &target), "target");
+        if (!katanga || WaitForSingleObject(can_present, 0) == WAIT_OBJECT_0) {
+            ComPtr<ID3D11Texture2D> back;
+            check(chain->GetBuffer(0, IID_PPV_ARGS(&back)), "GetBuffer");
+            D3D11_RENDER_TARGET_VIEW_DESC view = {};
+            view.Format = leia ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+            view.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+            check(gpu.device->CreateRenderTargetView(back.Get(), &view, &target), "target");
+        }
         if (frame) {
             if (refresh_pair) {
                 timer.begin(gpu.ctx.Get(), !frame->info.flat && settings.relief > 0 && frame->depth,
@@ -833,25 +1060,36 @@ struct Stage {
                 ++weaves;
             }
             if (refresh_pair) timer.end(gpu.ctx.Get());
-        } else {
+        } else if (target) {
             const float black[4] = {0, 0, 0, 1};
             gpu.ctx->ClearRenderTargetView(target.Get(), black);
+        }
+        if (katanga) {
+            if (!target) {
+                gpu.ctx->Flush(); // submit the timer's end timestamp as well
+                return S_OK;
+            }
+            const HRESULT result = chain->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+            return result == DXGI_ERROR_WAS_STILL_DRAWING || result == DXGI_STATUS_OCCLUDED ? S_OK : result;
         }
         return chain->Present(interval, 0);
     }
 
     void dump(const BridgeFrame& frame, const ReliefSettings& settings,
               const std::filesystem::path& path) {
-        if (leia) {
-            // A woven screenshot is only meaningful on the calibrated panel.
-            if (!leia->pair().tex) return;
-            auto* pair = leia->pair().tex.Get();
+        if (leia || katanga) {
+            const auto capture_pair = leia ? leia->capture() : ComPtr<ID3D11Texture2D>{};
+            auto* pair = leia ? capture_pair.Get() : katanga->pair();
+            if (!pair) return;
             D3D11_TEXTURE2D_DESC desc{};
             pair->GetDesc(&desc);
-            save_png(path, desc.Width, desc.Height, read_back(gpu.device.Get(), gpu.ctx.Get(), pair).data());
+            auto pixels = read_back(gpu.device.Get(), gpu.ctx.Get(), pair);
+            if (katanga)
+                for (size_t i = 0; i < pixels.size(); i += 4) std::swap(pixels[i], pixels[i + 2]);
+            save_png(path, desc.Width, desc.Height, pixels.data());
             return;
         }
-        const SignalLayout& l = layout_of(signal);
+        const SignalLayout& l = controls.desktop ? *controls.desktop : layout_of(signal);
         const Texture out = make_texture(gpu.device.Get(), l.width, l.height,
                                          DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
                                          D3D11_BIND_RENDER_TARGET);
@@ -927,7 +1165,8 @@ int main(int argc, char** argv) try {
                         int(mode.has(1920,2205,24)), int(mode.has(1280,1470,50)),
                         int(mode.has(1920,1080,24)), int(mode.has(1920,1080,50)), int(panel),
                         int(mode.has(1280,1470,60)), int(mode.has(1920,1080,60)));
-            if (edid) std::printf(" %s",keys[index-1].empty() ? "-" : keys[index-1].c_str());
+            if (edid) std::printf(" %s %d",keys[index-1].empty() ? "-" : keys[index-1].c_str(),
+                                  int(mode.has(3840,1080,60)));
             std::putchar('\n');
         }
         if (leia_info) std::puts("No matching Windows monitor in physical pixels");
@@ -942,7 +1181,9 @@ int main(int argc, char** argv) try {
     }
     if (const char* name = args.value("--signal")) {
         controls.leia = std::strcmp(name, "leiasr") == 0;
-        if (!controls.leia && !parse_signal(name, controls.signal)) {
+        controls.katanga = std::strcmp(name, "katanga") == 0;
+        controls.sequential = std::strcmp(name, "sequential") == 0;
+        if (!controls.sequential && !controls.leia && !controls.katanga && !parse_signal(name, controls.signal)) {
             std::fprintf(stderr, "unknown signal: %s\n", name);
             return 2;
         }
@@ -955,6 +1196,14 @@ int main(int argc, char** argv) try {
         std::strncmp(local_profile, "local-", 6) ||
         std::strspn(local_profile + 6, "0123456789ABCDEF") != 32)) return 2;
     const char* monitor = args.value("--monitor");
+    const bool full_sbs = controls.signal == Signal::FullSbs;
+    const bool capture_window = full_sbs && !monitor && !args.flag("--screen");
+    const bool fit_desktop = args.flag("--fit-desktop");
+    if (fit_desktop && !capture_window) return 2;
+    if (controls.katanga && (monitor || args.flag("--screen") || args.flag("--hz") || args.flag("--create-mode"))) {
+        std::fprintf(stderr, "Katanga shares the pair without a display mode\n");
+        return 2;
+    }
     const char* expected_edid = args.value("--display-edid");
     if (expected_edid && (!monitor || std::strlen(expected_edid) != 64)) return 2;
     const bool no_markers = args.flag("--no-markers");
@@ -982,7 +1231,7 @@ int main(int argc, char** argv) try {
     const bool archive_grids=!hidden_test && (args.flag("--depth-grids") ||
         (session && requested_length && requested_length<MAX_PATH && !_stricmp(session,requested_game)));
     if (hidden_test) disable_test_journal();
-    else if (!controls.leia) {
+    else if (!controls.leia && (!controls.sequential || args.flag("--clock-screen")) && !capture_window && !controls.katanga) {
         return_forgotten_mode();
         if (packing_in_progress()) return 3;
     }
@@ -1073,11 +1322,79 @@ int main(int argc, char** argv) try {
     int wanted_screen = int(args.number("--screen", 0));
     const int hz = int(args.number("--hz", 0));
     const bool args_create = args.flag("--create-mode");
+    if (full_sbs && (args_create || (capture_window ? args.flag("--hz") : hz != 60))) {
+        std::fprintf(stderr, "Full-SBS uses a desktop window or an existing secondary 3840x1080 mode at --hz 60\n");
+        return 2;
+    }
     if (controls.leia && (args.flag("--hz") || args_create || warp)) {
         std::fprintf(stderr, "LeiaSR uses the current display mode and hardware GPU only\n");
         return 2;
     }
+    for (const char* option : {"--leia-mode", "--leia-strength", "--leia-contrast", "--leia-squeeze", "--leia-lift"}) {
+        if (args.flag(option) && (!controls.leia || !args.value(option))) {
+            std::fprintf(stderr, "%s requires a value and --signal leiasr\n", option);
+            return 2;
+        }
+    }
+    auto& tuning = controls.leia_tuning;
+    if (const char* mode = args.value("--leia-mode")) {
+        if (!std::strcmp(mode, "off")) tuning.mode = 0;
+        else if (!std::strcmp(mode, "static")) tuning.mode = 1;
+        else if (!std::strcmp(mode, "dynamic")) tuning.mode = 2;
+        else if (std::strcmp(mode, "panel")) return 2;
+    }
+    tuning.strength = float(args.number("--leia-strength", 1));
+    tuning.contrast = float(args.number("--leia-contrast", 1));
+    tuning.squeeze = float(args.number("--leia-squeeze", 1));
+    tuning.lift = float(args.number("--leia-lift", 0));
+    if (!tuning.valid()) {
+        std::fprintf(stderr, "LeiaSR: strength 0..3, contrast 0.5..1, squeeze 0.7..1, lift 0..0.1\n");
+        return 2;
+    }
+    // The sequential signal: which screen makes the glasses beat, and how the main
+    // screen's refreshes are given to the eyes.
+    const int clock_screen = int(args.number("--clock-screen", 0));
+    const double clock_simulated = args.number("--clock-simulated", 0);
+    const bool clock_leap = args.flag("--clock-leap");
+    const char* const shutter_file = args.value("--seq-file");
+    // The card from the start, for when its key is taken by another program.
+    controls.sequential_card = args.flag("--seq-card");
+    // The launcher owns a short, card-only session. Its controls must remain
+    // above the card and it must never attach to an unrelated running game.
+    const bool launcher_card = owner && !session && controls.sequential_card && clock_leap;
+    // Reads the eyes back once a second, which holds the relief up for a moment:
+    // only to find out why no relief is seen.
+    const bool probe_eyes = args.flag("--seq-probe");
+    // To compare: how many pictures wait in line for their refresh, and the window
+    // one row short from the start, composed by Windows.
+    sequential_plan.row_short = args.flag("--seq-short-window");
+    sequential_plan.ahead = int(args.number("--seq-ahead", sequential_plan.ahead));
+    sequential_plan.shared_light = !args.flag("--seq-hard-cut");
+    const char* const shutter_names[] = {"--seq-offset", "--seq-lit", "--seq-scan", "--seq-swap",
+                                         "--seq-cycles"};
+    const char* shutter_args[5];
+    const double beat_target = args.number("--seq-hz", 60);
+    sequential_plan.boost = !args.flag("--no-seq-boost");
+    bool shutter_given = shutter_file || controls.sequential_card || probe_eyes || sequential_plan.row_short ||
+        !sequential_plan.boost || !sequential_plan.shared_light || args.flag("--seq-hz") || args.flag("--seq-ahead");
+    for (int i = 0; i < 5; ++i) {
+        shutter_args[i] = args.value(shutter_names[i]);
+        shutter_given = shutter_given || shutter_args[i];
+        if (shutter_args[i]) args.number(shutter_names[i], 0);   // a number, or the program ends
+    }
+    if (!controls.sequential && (args.value("--clock-screen") || clock_simulated != 0 || clock_leap || shutter_given)) {
+        std::fprintf(stderr, "--clock-screen, --clock-leap, --clock-simulated and --seq-... belong to --signal sequential\n");
+        return 2;
+    }
+    if (controls.sequential && (args.flag("--hz") || warp || framegen || monitor || dump || (args_create && !clock_screen)
+        || (session && (!clock_leap || args.flag("--screen") || shutter_file || controls.sequential_card)))) {
+        std::fprintf(stderr, "the sequential signal takes the screen as it is, on the graphics card: "
+                             "not with --hz, --warp, --framegen or --dump. Launcher sessions use the primary Leap output.\n");
+        return 2;
+    }
     auto all_screens = screens();
+    // On the main screen, unless another is named.
+    if (controls.sequential && !wanted_screen && !all_screens.empty()) wanted_screen = 1;
     if (monitor) {
         if (wanted_screen || args_create) return 2;
         for (size_t i = 0; i < all_screens.size(); ++i) {
@@ -1093,24 +1410,59 @@ int main(int argc, char** argv) try {
     if (args.flag("--screens") || wanted_screen < 0 ||
         wanted_screen > int(all_screens.size())) {
         for (size_t i = 0; i < all_screens.size(); ++i)
-            std::printf("screen %zu: %dx%d at %d Hz%s\n", i + 1, all_screens[i].width(),
+            std::printf("screen %zu: %dx%d at %d Hz%s; variable refresh: %s; device %ls\n", i + 1, all_screens[i].width(),
                         all_screens[i].height(), all_screens[i].hz(),
-                        all_screens[i].main ? ", the main one" : "");
+                        all_screens[i].main ? ", the main one" : "",
+                        VariableRefreshWatch(all_screens[i].device).look().text().c_str(), all_screens[i].device);
         return wanted_screen ? 2 : 0;
     }
-    if (session && (args_create || (wanted_screen && !monitor) ||
-                    (!monitor && (controls.leia || controls.signal != Signal::Anaglyph)))) return 3;
+    if (controls.sequential) {
+        if (int(clock_screen != 0) + int(clock_simulated != 0) + int(clock_leap) != 1) {
+            std::fprintf(stderr, "the sequential signal needs what makes the glasses beat, and one only: "
+                                 "--clock-screen N (see --screens), --clock-leap for a Leap Motion, or "
+                                 "--clock-simulated HZ to try without it\n");
+            return 2;
+        }
+        if (!wanted_screen || (!clock_leap && args.flag("--seq-hz")) ||
+            (beat_target != 48 && beat_target != 60) || !std::isfinite(clock_simulated)) return 2;
+        if (clock_leap) {
+            const int rate = all_screens[size_t(wanted_screen) - 1].hz();
+            sequential_plan.leap = true;
+            sequential_plan.ratio = leap_ratio(rate, int(beat_target));
+            if (!sequential_plan.ratio.refreshes) {
+                std::fprintf(stderr, "--clock-leap: need at least four refreshes per beat at %d Hz\n", rate);
+                return 2;
+            }
+        }
+        if (clock_screen && (clock_screen < 1 || clock_screen > int(all_screens.size()) ||
+                             all_screens[size_t(clock_screen) - 1].main || clock_screen == wanted_screen)) {
+            std::fprintf(stderr, "--clock-screen: another screen than the main one and than the one "
+                                 "the picture is shown on (see --screens)\n");
+            return 2;
+        }
+        if (clock_simulated != 0 && (clock_simulated < 20 || clock_simulated > 240)) {
+            std::fprintf(stderr, "--clock-simulated: between 20 and 240 Hz\n");
+            return 2;
+        }
+    }
+    if (session && !controls.sequential && (args_create || (wanted_screen && !monitor) ||
+                    (!monitor && !capture_window && !controls.katanga &&
+                     (controls.leia || controls.signal != Signal::Anaglyph)))) return 3;
     if (!args.rest().empty()) {
         std::fprintf(stderr,
-                     "sj3d_engine [--signal fp720|fp1080|tab1080|sbs1080|anaglyph|leiasr] "
+                     "sj3d_engine [--signal fp720|fp1080|tab1080|sbs1080|fsbs|katanga|anaglyph|leiasr|sequential] [--fit-desktop] "
                      "[--relief 0.015] [--regional-depth [--relief-scanner] [--surface-memory]] [--convergence 0.025]\n            [--screen N [--hz 24|50|60] [--create-mode]] [--screens] [--record seconds] [--frames N] "
                      "[--full-quality] [--cuda-gaps] [--wait seconds] [--dump file.png] [--capture file.sj3d] "
-                     "[--stats] [--warp] [--framegen] [--leiasr-info] [--no-autocorrect] [--no-steady] [--autocalibrate [--retrain] | --no-autocalibrate]\n%s\n",
-                     kKeys);
+                     "[--stats] [--warp] [--framegen] [--leiasr-info] [--no-autocorrect] [--no-steady] [--autocalibrate [--retrain] | --no-autocalibrate]\n"
+                     "[--leia-mode panel|off|static|dynamic] [--leia-strength n] [--leia-contrast n] [--leia-squeeze n] [--leia-lift n]\n"
+                     "            sequential: --clock-screen N [--create-mode] | --clock-leap [--seq-hz 48|60] [--no-seq-boost] | --clock-simulated HZ  "
+                     "[--seq-offset ms] [--seq-lit 0..3] [--seq-scan 0..1] [--seq-swap 0|1] [--seq-cycles 1..3] [--seq-file path] [--seq-card]\n%s\n%s\n",
+                     kKeys, kSequentialKeys);
         return 2;
     }
 
     Screen* own_screen = wanted_screen ? &all_screens[wanted_screen - 1] : nullptr;
+    if (full_sbs && !capture_window && (!own_screen || own_screen->main || hidden_test)) return 3;
     LeiaPtr device;
     if (controls.leia) {
         const char* reason = nullptr;
@@ -1128,12 +1480,70 @@ int main(int argc, char** argv) try {
         journal("LeiaSR display %dx%d at %d Hz, %s", match->width(), match->height(),
                 match->hz(), match->main ? "primary" : "secondary");
     }
-    const Screen* panel = controls.leia ? own_screen : nullptr;
+    const Screen* panel = controls.leia || controls.sequential ? own_screen : nullptr;
+    if (fit_desktop) {
+        if (all_screens.empty() || !all_screens.front().main) return 3;
+        controls.desktop = desktop_sbs(all_screens.front().width(), all_screens.front().height());
+    }
+    const bool overlay = panel || fit_desktop;
     gone = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     SetConsoleCtrlHandler(on_console, TRUE);
     std::optional<BorrowedMode> borrowed;
     // The main screen is the player's desk: its mode is never touched.
     if (!panel && own_screen && !own_screen->main) borrowed.emplace(*own_screen);
+    // The sequential signal: the screen whose glasses beat is lent frame packing at
+    // 60 Hz and shown black. Its glasses then open each eye sixty times a second.
+    Screen* const clock_on = controls.sequential && clock_screen ? &all_screens[size_t(clock_screen) - 1]
+                                                                : nullptr;
+    std::optional<BorrowedMode> clock_mode;
+    if (clock_on) {
+        constexpr int kWidth = 1280, kHeight = 1470, kRate = 60;
+        clock_mode.emplace(*clock_on);
+        if (!clock_mode->has(kWidth, kHeight, kRate) && args_create)
+            clock_mode->create(kWidth, kHeight, kRate);
+        if (!clock_mode->has(kWidth, kHeight, kRate)) {
+            std::fprintf(stderr, "screen %d has no %dx%d mode at %d Hz: add --create-mode once, to ask "
+                                 "the NVIDIA driver for it\n", clock_screen, kWidth, kHeight, kRate);
+            return 3;
+        }
+        if (!clock_mode->want(kWidth, kHeight, kRate) || !clock_on->look()) {
+            std::fprintf(stderr, "screen %d refused %dx%d at %d Hz\n", clock_screen, kWidth, kHeight, kRate);
+            return 3;
+        }
+        // Lending a mode moves the screens: the one the picture is shown on is read again.
+        own_screen->look();
+    }
+    if (controls.sequential) {
+        SequentialPlan& plan = sequential_plan;
+        plan.oled = own_screen->device;
+        plan.oled_period = 1000.0 / true_rate(own_screen->hz());
+        plan.clock = clock_on ? clock_on->device : L"";
+        plan.clock_period = plan.leap ? plan.ratio.each() * plan.oled_period
+                                      : 1000.0 / (clock_on ? true_rate(clock_on->hz()) : clock_simulated);
+        // Another calibration than a projector's, kept apart.
+        if (plan.leap) plan.shutter.offset_ms = leap_offset(plan.oled_period);
+        plan.file = shutter_file ? std::filesystem::path(shutter_file)
+                                 : captures() / (plan.leap ? (beat_target == 48 ? L"sequential-leap-48.ini" : L"sequential-leap.ini") : L"sequential.ini");
+        if (std::ifstream in{plan.file, std::ios::binary}) {
+            const std::string text{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+            plan.shutter = from_ini(text, plan.shutter);
+        }
+        Shutter& s = plan.shutter;
+        if (shutter_args[0]) s.offset_ms = std::atof(shutter_args[0]);
+        if (shutter_args[1]) s.lit = std::atof(shutter_args[1]);
+        if (shutter_args[2]) s.scan = std::atof(shutter_args[2]);
+        if (shutter_args[3]) s.swapped = std::atof(shutter_args[3]) != 0;
+        if (shutter_args[4]) s.cycles = int(std::atof(shutter_args[4]));
+        s = clamped(s);
+        if (plan.leap) s.cycles = 1;
+        if (leave_a_dark(s, plan.oled_period, plan.clock_period))
+            journal("sequential: at %d Hz the lenses need a dark refresh to switch in: %.0f lit per eye",
+                    own_screen->hz(), s.lit);
+        journal("%s", said::begins(own_screen->device, own_screen->width(), own_screen->height(), own_screen->hz(),
+                                   clock_on ? clock_on->device : plan.leap ? L"Leap Motion" : L"simulated",
+                                   1000.0 / plan.clock_period,
+                                   s).c_str());
+    }
     Pacer pacer;
     // Frame packing is a mode of the screen: it is needed, not asked for. The other
     // signals fit an ordinary picture, at the rate the player chose or found.
@@ -1147,15 +1557,15 @@ int main(int argc, char** argv) try {
         if (borrowed && packed && args_create) borrowed->create(l.width, l.height, packed_hz);
         if (borrowed && (packed || hz > 0 || was_packed)) {
             const int rate = packed ? packed_hz : hz;
-            if (session && (!own_screen->look() || !borrowed->has(l.width, l.height, rate)))
+            if ((session || full_sbs) && (!own_screen->look() || !borrowed->has(l.width, l.height, rate)))
                 throw GpuError("display mode unavailable");
-            if (!borrowed->want(l.width, l.height, rate) && session)
+            if (!borrowed->want(l.width, l.height, rate) && (session || full_sbs))
                 throw GpuError("display mode refused");
         }
         pacer.restart(1000.0 / true_rate(own_screen->hz()));
     };
     settle_screen();
-    at_end_of_session = [&] { borrowed.reset(); };
+    at_end_of_session = [&] { clock_mode.reset(); borrowed.reset(); };
     WNDCLASSW cls = {};
     cls.lpfnWndProc = window_proc;
     cls.hInstance = GetModuleHandleW(nullptr);
@@ -1163,23 +1573,54 @@ int main(int argc, char** argv) try {
     cls.lpszClassName = L"SyLCJeux3D";
     RegisterClassW(&cls);
     HWND window = CreateWindowExW(
-        panel ? WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT : 0,
-        cls.lpszClassName, L"SyPlay3D",
-        own_screen ? WS_POPUP : WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, 60,
+        overlay ? WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT :
+        full_sbs ? WS_EX_NOACTIVATE | WS_EX_APPWINDOW : 0,
+        cls.lpszClassName, full_sbs ? L"SyPlay3D - Full-SBS" : controls.katanga ? L"SyPlay3D - Katanga" : L"SyPlay3D",
+        own_screen || full_sbs ? WS_POPUP : WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, 60,
         60, 960, 540,
         nullptr, nullptr, cls.hInstance, nullptr);
     if (!window) throw GpuError("the window could not be created");
-    if (panel && !SetLayeredWindowAttributes(window, 0, 255, LWA_ALPHA))
-        throw LeiaError("cannot create a click-through output");
+    if (overlay && !SetLayeredWindowAttributes(window, 0, 255, LWA_ALPHA)) {
+        if (controls.leia) throw LeiaError("cannot create a click-through output");
+        throw GpuError("cannot create a click-through display output");
+    }
     fit_window(window, layout_of(controls.signal), own_screen);
-    if (!hidden_test && !panel) ShowWindow(window, SW_SHOWNOACTIVATE);
+    if (!hidden_test && !overlay) ShowWindow(window, SW_SHOWNOACTIVATE);
     if (own_screen && !panel) ShowCursor(FALSE);
     std::printf("%s\nwith Ctrl+Alt while the game is played: arrows, page up/down, 0, F, H, L, M, C\n",
-                panel ? "LeiaSR: Ctrl+Alt+End to quit" : kKeys);
+                controls.sequential ? kSequentialKeys : fixed_output() ? "Ctrl+Alt+End to quit" : kKeys);
     if (!hidden_test) listen_everywhere(window);
+    // Black on the screen whose glasses beat: it is only there for its clock.
+    HWND dark = nullptr;
+    const auto cover_clock = [&] {
+        if (!clock_on) return;
+        if (!dark) {
+            WNDCLASSW black = {};
+            black.lpfnWndProc = DefWindowProcW;
+            black.hInstance = cls.hInstance;
+            black.hbrBackground = HBRUSH(GetStockObject(BLACK_BRUSH));
+            black.lpszClassName = L"SyLCJeux3DClock";
+            RegisterClassW(&black);
+            dark = CreateWindowExW(WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                                   black.lpszClassName, L"SyPlay3D (glasses)", WS_POPUP, 0, 0, 16, 16,
+                                   nullptr, nullptr, cls.hInstance, nullptr);
+        }
+        const RECT& r = clock_on->place;
+        SetWindowPos(dark, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                     SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    };
+    cover_clock();
 
     auto stage = std::make_unique<Stage>(window, warp, nullptr, controls.signal, panel, std::move(device));
     std::string priority = warp || in_turn ? "" : go_first(stage->gpu.device.Get());
+    // Among our own work on the card, the pictures shown go before the relief.
+    const auto behind_the_output = [&] {
+        ComPtr<IDXGIDevice> dxgi;
+        if (stage->sequential && SUCCEEDED(stage->gpu.device.As(&dxgi))) dxgi->SetGPUThreadPriority(0);
+    };
+    behind_the_output();
+    if (stage->sequential)
+        journal("sequential: the output goes first on the card at priority %d", stage->sequential->gpu_priority());
     BridgeConsumer bridge;
     GeometryLog scores;
     DepthLifecycleLog lifecycle;
@@ -1329,12 +1770,43 @@ int main(int argc, char** argv) try {
     int64_t next_record = 0, asked_at = 0;
     int64_t next_try = 0, next_check = 0, next_journal = 0, alone_since = qpc();
     int session_result = 0;
+    SequentialStats sequential_told;
+    int64_t next_display = 0;
+    // The output places each refresh of its screen: a screen refreshed at the game's
+    // pace gives it nothing to place.
+    std::unique_ptr<VariableRefreshWatch> refresh_watch;
+    bool refresh_warned = false;
+    StraightWay straight_way;
+    if (controls.sequential) {
+        refresh_watch = std::make_unique<VariableRefreshWatch>(own_screen->device);
+        const VariableRefresh refresh = refresh_watch->look();
+        journal("sequential: variable refresh on the output's screen: %s", refresh.text().c_str());
+        if (refresh.armed())
+            std::printf("variable refresh (G-Sync) is set up on the output's screen: if it takes "
+                        "the game, the screen follows the game's pace and there is no relief. "
+                        "Give the game a fixed refresh in the NVIDIA control panel.\n");
+    }
+    bool sequential_relief = false, clock_gone = false;
+    bool leap_beating = false;
+    const auto report_card = [&] {
+        if (!launcher_card) return;
+        const auto timing = stage->sequential->shutter();
+        std::printf("SYPLAY CARD %.3f %d\n", timing.offset_ms, int(timing.swapped));
+        std::fflush(stdout);
+    };
+    std::string leap_why;
+    long long raised = 0;         // times the output was put back over another window
+    std::string raised_over;
     const auto hide_panel = [&] {
         if (!panel_visible) return;
         stage->reset_history();
         ShowWindow(window, SW_HIDE);
         panel_visible = false;
-        stage->leia->suspend();
+        if (stage->leia) stage->leia->suspend();
+        if (stage->sequential) {
+            stage->sequential->suspend();
+            journal("%s", said::kHidden);
+        }
     };
     if (session) {
         std::puts("SYPLAY READY");
@@ -1451,9 +1923,45 @@ int main(int argc, char** argv) try {
                     stage->timer.recent_ms(), pacer.extra());
             latency.report();
         }
-        if (panel) {
+        if (stage->leia) {
             journal("    LeiaSR: %u weaves for %d game frames", stage->weaves, shown);
             stage->weaves = 0;
+        }
+        if (stage->sequential) {
+            const SequentialStats now_so = stage->sequential->stats();
+            journal("%s", said::turn(now_so, sequential_told).c_str());
+            const SequentialStats told_before = sequential_told;
+            journal("    sequential: capture to scan %.2f ms, recent Windows input to scan %.2f ms, "
+                    "%lld superseded pairs, SDR gain x%.2f", now_so.capture_ms, now_so.input_ms,
+                    now_so.superseded - told_before.superseded, now_so.gain);
+            const auto first = (std::max)(told_before.slips, now_so.slips - now_so.kSlips);
+            for (auto n = first; n < now_so.slips; ++n) {
+                const Slip& slip = now_so.slip[n % now_so.kSlips];
+                journal("    sequential: DXGI slip at QPC %.2f ms (%.1f ms ago), %d refreshes late, "
+                        "max wait %.2f ms, GPU backlog %d", slip.at, clock_ms() - slip.at,
+                        slip.refreshes, slip.sleep_ms, slip.gpu_pending);
+            }
+            sequential_told = now_so;
+            const VariableRefresh refresh = refresh_watch->look();
+            journal("%s", said::refresh(refresh).c_str());
+            // Variable refresh come on: the window gives up the straight way.
+            if (straight_way.give_up(refresh.on(), now_so.shown_ms - told_before.shown_ms) &&
+                !sequential_plan.row_short) {
+                sequential_plan.row_short = true;
+                fit_window(window, layout_of(controls.signal), own_screen);
+                journal("sequential: variable refresh came on: the window is one row short from now on");
+            }
+            // Whether the two eyes differ, and whether the window is where it can be seen.
+            const std::string over = IsWindowVisible(window) ? window_above(window) : "(hidden)";
+            if (now_so.eyes_apart >= 0) journal("    sequential: eyes apart %.2f of 255", now_so.eyes_apart);
+            journal("%s", said::window(over).c_str());
+            journal("%s", said::reached(now_so, told_before).c_str());
+            if (stage->leap) journal("%s", said::leap(stage->leap->told()).c_str());
+            if (refresh.on() && !refresh_warned) {
+                refresh_warned = true;
+                std::printf("variable refresh (G-Sync) is active on the output's screen: it is "
+                            "refreshed at the game's pace, not at its own, and there is no relief\n");
+            }
         }
         told = total;
         total.age_worst_lately = 0;
@@ -1466,24 +1974,93 @@ int main(int argc, char** argv) try {
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
-        if (controls.quit) break;
+        if (controls.quit || (launcher_card && !controls.sequential_card)) break;
         const int64_t now = qpc();
 
         if (now >= next_check) {
             if (owner && WaitForSingleObject(owner, 0) != WAIT_TIMEOUT) break;
             next_check = now + int64_t(500 * qpc_per_ms());
             bool available = true;
+            if (fit_desktop && (!all_screens.front().look() ||
+                all_screens.front().width() != controls.desktop->width ||
+                all_screens.front().height() != controls.desktop->height)) {
+                session_result = 3;
+                break;
+            }
             if (panel) {
                 RECT bounds{};
-                available = own_screen->look() && stage->leia->connected() &&
-                            GetWindowRect(window, &bounds) && EqualRect(&bounds, &panel->place) &&
+                const int rate = own_screen->hz();
+                const int rows = stage->sequential ? rows_of_output(panel->height(), sequential_plan.row_short)
+                                                   : panel->height();
+                RECT expected = panel->place;
+                expected.bottom = expected.top + rows;
+                available = own_screen->look() && (!stage->leia || stage->leia->connected()) &&
+                            (!stage->sequential || own_screen->hz() == rate) &&
+                            GetWindowRect(window, &bounds) && EqualRect(&bounds, &expected) &&
                             bounds.right - bounds.left == panel->width() &&
-                            bounds.bottom - bounds.top == panel->height();
+                            bounds.bottom - bounds.top == rows;
                 if (!available) {
-                    journal("LeiaSR: display lost or geometry changed");
+                    journal("%s", stage->leia ? "LeiaSR: display lost or geometry changed" : said::kDisplayLost);
                     session_result = 10;
                     break;
                 }
+            }
+            if (stage->sequential && (now >= next_display || stage->sequential->failed())) {
+                next_display = now + int64_t(2000 * qpc_per_ms());
+                const auto display = shutter_display(sequential_plan.oled.c_str());
+                if (display != stage->display) {
+                    if (display.hdr != stage->display.hdr) {
+                        hide_panel();
+                        stage->open_shutter(window, panel, display);
+                        sequential_told = {};
+                        may_present = false;
+                    } else stage->display = display;
+                    controls.changed = true;
+                }
+            }
+            if (stage->sequential && stage->sequential->failed()) {
+                std::printf("the sequential output stopped: %s\n", stage->sequential->failure().c_str());
+                journal("%s", said::stopped(stage->sequential->failure()).c_str());
+                session_result = 10;
+                break;
+            }
+            // The screen whose glasses beat was unplugged, switched off, or given
+            // another mode: it is put back, and covered again where it now is.
+            // A game played full screen takes the top when it comes in front, and may
+            // take it again: the output goes back over it.
+            if (stage->sequential && panel_visible && !launcher_card) {
+                if (const std::string over = window_above(window); !over.empty()) {
+                    raise_window(window);
+                    if (!raised++ || over != raised_over)
+                        journal("sequential: the output was under %s: put back on top", over.c_str());
+                    raised_over = over;
+                }
+            }
+            if (stage->leap) {
+                const LeapGlasses::Told leap = stage->leap->told();
+                const std::string why = said::leap_reason(leap.lack);
+                if (leap.beating != leap_beating || why != leap_why) {
+                    leap_beating = leap.beating;
+                    leap_why = why;
+                    const std::string now_so = leap.beating ? said::kLeapBeats
+                                                            : said::leap_gone(leap.there ? "being set" : why);
+                    journal("%s", now_so.c_str());
+                    std::printf("%s\n", now_so.c_str());
+                    if (session || launcher_card) {
+                        std::printf("SYPLAY LEAP %s\n", leap.beating ? "ready" : why.c_str());
+                        std::fflush(stdout);
+                    }
+                }
+            }
+            if (clock_mode) {
+                bool there = true;
+                const bool moved = clock_mode->watch(&there);
+                // Windows may bring a window of a screen that is gone onto another.
+                if (!there && dark) ShowWindow(dark, SW_HIDE);
+                if (there && (moved || clock_gone)) cover_clock();
+                if (there != !clock_gone)
+                    journal("%s", there ? said::kClockBack : said::kClockGone);
+                clock_gone = !there;
             }
             if (borrowed && borrowed->watch(&available)) {
                 stage->reset_history();
@@ -1491,6 +2068,11 @@ int main(int argc, char** argv) try {
                 pacer.restart(1000.0 / true_rate(own_screen->hz()));
                 turn.reset();
                 controls.changed = true;
+            }
+            if (full_sbs && own_screen && (!available || own_screen->width() != 3840 ||
+                own_screen->height() != 1080 || own_screen->hz() != 60)) {
+                session_result = 3;
+                break;
             }
             if (!available && session) {
                 session_result = 3;
@@ -1501,7 +2083,7 @@ int main(int argc, char** argv) try {
                 start_lifecycle();
                 log_geometry();
             }
-            if (bridge.connected() && now >= next_journal) {
+            if ((bridge.connected() || (stage->sequential && stage->sequential->card())) && now >= next_journal) {
                 next_journal = now + journal_period;
                 tell_session();
             }
@@ -1535,6 +2117,7 @@ int main(int argc, char** argv) try {
                 hint=DepthHint::None;
                 intermittent=told_intermittent=false;
                 stage->calibration_display.clear();
+                if (stage->katanga) stage->katanga->disconnect();
                 stage->reset_history();
                 stage->generator.reset();
                 stage->embedded.reset();
@@ -1556,7 +2139,7 @@ int main(int argc, char** argv) try {
                             total.shown, total.missed, total.age_sum / total.shown,
                             total.age_worst, stage->timer.mean_ms());
         }
-        if (!bridge.connected() && now >= next_try) {
+        if (!launcher_card && !bridge.connected() && now >= next_try) {
             next_try = now + int64_t(250 * qpc_per_ms());
             LUID card;
             std::string err;
@@ -1572,8 +2155,9 @@ int main(int argc, char** argv) try {
                 if (!warp && (card.LowPart != stage->adapter.LowPart ||
                               card.HighPart != stage->adapter.HighPart)) {
                     // The game runs on the other card: so must we.
+                    if (stage->sequential) sequential_plan.shutter = stage->sequential->shutter();
                     stage.reset();
-                    if (panel) {
+                    if (controls.leia) {
                         const char* reason = nullptr;
                         device = open_leia(reason);
                         if (!device) throw LeiaError(reason);
@@ -1581,6 +2165,8 @@ int main(int argc, char** argv) try {
                     stage = std::make_unique<Stage>(window, warp, &card, controls.signal,
                                                     panel, std::move(device));
                     if (!in_turn) priority = go_first(stage->gpu.device.Get());
+                    behind_the_output();
+                    sequential_told = {};
                     may_present = false;
                 }
                 if (bridge.connect(stage->gpu.device.Get(), kDefaultBridge, err)) {
@@ -1681,7 +2267,7 @@ int main(int argc, char** argv) try {
                     std::printf("a game is connected: %s%s\n", name.c_str(),
                                 known ? ", with its profile" : "");
                     journal("%s connected%s, signal %s%s", name.c_str(),
-                            known ? " with its profile" : "", panel ? "leiasr" : layout_of(controls.signal).name,
+                            known ? " with its profile" : "", output_name(),
                             own_screen ? " on a screen of its own" : "");
                     if (!priority.empty()) journal("    %s", priority.c_str());
                     next_journal = now + journal_period;
@@ -1715,9 +2301,36 @@ int main(int argc, char** argv) try {
             black_shown = false;
         }
 
-        // Never cover the desktop or a game launcher with the SR overlay.
+        if (stage->sequential) {
+            stage->sequential->probe(probe_eyes);
+            if (stage->sequential->card() != controls.sequential_card) {
+                stage->sequential->show_card(controls.sequential_card);
+                journal("%s", controls.sequential_card ? said::kCardShown : said::kCardAway);
+            }
+            if (controls.sequential_nudge || controls.sequential_swap) {
+                Shutter s = stage->sequential->shutter();
+                s.offset_ms += 0.1 * controls.sequential_nudge;
+                if (controls.sequential_swap) s.swapped = !s.swapped;
+                controls.sequential_nudge = 0;
+                controls.sequential_swap = false;
+                stage->sequential->set(s);
+                s = stage->sequential->shutter();
+                std::printf("sequential: offset %+.1f ms, %s eye first\n", s.offset_ms,
+                            s.swapped ? "right" : "left");
+                journal("%s", said::moved(s).c_str());
+                report_card();
+            }
+            const bool relief_now = stage->sequential->stats().relief;
+            if (relief_now != sequential_relief) {
+                sequential_relief = relief_now;
+                journal("%s", relief_now ? said::kRelief : said::kFlat);
+            }
+        }
+        // Never cover the desktop or a game launcher with a click-through overlay.
         // The synthetic source has no foreground window of its own.
-        if (panel) {
+        // The glasses' card needs no game, in front or not.
+        const bool card_alone = stage->sequential && controls.sequential_card;
+        if (overlay && !card_alone) {
             DWORD foreground = 0;
             GetWindowThreadProcessId(GetForegroundWindow(), &foreground);
             if (!bridge.connected() || (_stricmp(game_name.c_str(), "sj3d_source.exe") &&
@@ -1729,7 +2342,7 @@ int main(int argc, char** argv) try {
         }
         // Wait for the screen first, then take the newest picture: a picture
         // taken before the wait would grow old during it.
-        if (!may_present && (!panel || panel_visible)) {
+        if (!stage->katanga && !may_present && (!overlay || panel_visible)) {
             const DWORD r = MsgWaitForMultipleObjects(1, &stage->can_present, FALSE, 100,
                                                       QS_ALLINPUT);
             may_present = r == WAIT_OBJECT_0;
@@ -1779,7 +2392,15 @@ int main(int argc, char** argv) try {
             ++stage->originals;
         }
         const bool refresh_pair = got || delayed || (controls.changed && frame);
-        const bool redraw = panel ? frame.has_value() : refresh_pair || (!frame && !black_shown);
+        const bool redraw = stage->leia ? frame.has_value() : refresh_pair || (!overlay && !frame && !black_shown);
+        if (card_alone && !panel_visible) {
+            stage->sequential->show_card(true);
+            ShowWindow(window, SW_SHOWNOACTIVATE);
+            raise_window(window);
+            journal("%s", said::kCardAlone);
+            panel_visible = true;
+            report_card();
+        }
         if (redraw) {
             ReliefSettings settings = effective(frame);
             if(surfaces && got && frame) {
@@ -1803,7 +2424,7 @@ int main(int argc, char** argv) try {
                                      frame->info.excluded_region);
                 settings.scanner_damping=plan.damping;
             }
-            if (panel && !panel_visible) {
+            if (overlay && !stage->sequential && !panel_visible && !hidden_test) {
                 ShowWindow(window, SW_SHOWNOACTIVATE);
                 panel_visible = true;
             }
@@ -1814,11 +2435,20 @@ int main(int argc, char** argv) try {
                 const int rate = own_screen ? own_screen->hz() :
                     (all_screens.empty() ? 0 : all_screens.front().hz());
                 stage->frame_budget = 1000.0 / (rate>1 ? true_rate(rate) : 60.0);
+                // One pair per beat of the glasses, not per refresh of the fast screen.
+                if (stage->sequential)
+                    stage->frame_budget = beat_ms(sequential_plan.clock_period, stage->sequential->shutter());
                 if (stage->generator) refresh_ms = stage->frame_budget;
             }
             const HRESULT presented = stage->present(frame ? &*frame : nullptr, settings,
                                                       turn ? 0 : 1, refresh_pair, refresh_ms, got || delayed);
             check(presented, "Present");
+            if (stage->sequential && !panel_visible && stage->sequential->showing()) {
+                ShowWindow(window, SW_SHOWNOACTIVATE);
+                raise_window(window);
+                journal("%s", said::kShown);
+                panel_visible = true;
+            }
             if (panel && presented == DXGI_STATUS_OCCLUDED)
                 MsgWaitForMultipleObjects(0, nullptr, FALSE, 40, QS_ALLINPUT);
             may_present = false;
@@ -2117,15 +2747,38 @@ int main(int argc, char** argv) try {
     frame.reset();
     bridge.disconnect();
     hide_panel();
+    if (stage->sequential) {
+        // What the player found with the glasses on is kept for the next time.
+        std::error_code ignored;
+        std::filesystem::create_directories(sequential_plan.file.parent_path(), ignored);
+        std::ofstream out(sequential_plan.file, std::ios::binary | std::ios::trunc);
+        out << to_ini(stage->sequential->shutter());
+        if (!out.flush()) {
+            journal("sequential: the calibration could not be written");
+            if (launcher_card) session_result = 12;
+        }
+        const SequentialStats all = stage->sequential->stats();
+        journal("sequential: %lld hitches in %lld pictures (kept 2 refreshes: %lld, 3: %lld, more: %lld), "
+                "%lld pairs shown, %lld let go; put back on top %lld times", all.hitches, all.pictures,
+                all.kept[0], all.kept[1], all.kept[2], all.pairs, all.dropped, raised);
+        std::printf("sequential: %lld hitches in %lld pictures\n", all.hitches, all.pictures);
+    }
     stage.reset(); // the weaver must restore its window procedure before DestroyWindow
     DestroyWindow(window);
+    if (dark) DestroyWindow(dark);
     at_end_of_session = nullptr;
     if (borrowed && !borrowed->restore()) session_result = 9;
     borrowed.reset();
+    if (clock_mode && !clock_mode->restore()) session_result = 9;
+    clock_mode.reset();
     if (owner) CloseHandle(owner);
     SetEvent(gone);
     if (session && !session_result && !game_name.empty() && total.shown == 0) return 8;
     return frames > 0 && total.shown < frames ? 1 : session_result;
+} catch (const KatangaError& e) {
+    std::fprintf(stderr, "Katanga: %s\n", e.what());
+    journal("Katanga: %s", e.what());
+    return 11;
 } catch (const LeiaError& e) {
     std::fprintf(stderr, "LeiaSR: %s\n", e.what());
     journal("LeiaSR: %s", e.what());

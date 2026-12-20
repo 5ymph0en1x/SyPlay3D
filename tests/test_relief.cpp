@@ -499,7 +499,7 @@ TEST(pack_each_eye_fills_its_place_and_the_gap_is_black) {
     const Texture red = painted(2560, 1440, kRed, kRed);
     const Texture blue = painted(2560, 1440, kBlue, kBlue);
     for (const Signal signal :
-         {Signal::Fp720, Signal::Fp1080, Signal::Tab1080, Signal::Sbs1080}) {
+         {Signal::Fp720, Signal::Fp1080, Signal::Tab1080, Signal::Sbs1080, Signal::FullSbs}) {
         const SignalLayout& l = layout_of(signal);
         const Image image = packed(signal, red, blue);
         size_t wrong = 0;
@@ -515,6 +515,21 @@ TEST(pack_each_eye_fills_its_place_and_the_gap_is_black) {
             }
         CHECK_MSG(wrong == 0, "%s: %zu pixels", l.name, wrong);
     }
+}
+
+TEST(pack_full_sbs_one_pixel_detail_and_eye_order) {
+    const Texture left = painted(1920, 1080, kRed, kBlue);
+    const Texture right = painted(1920, 1080, kBlue, kRed);
+    const Image image = packed(Signal::FullSbs, left, right);
+    CHECK(image.w == 3840 && image.h == 1080);
+    size_t wrong = 0;
+    for (int y = 0; y < int(image.h); ++y)
+        for (int x = 0; x < int(image.w); ++x) {
+            const auto* p = image.at(x, y);
+            const bool blue = ((x + y) & 1) != (x >= 1920);
+            wrong += p[0] != (blue ? 0 : 255) || p[1] || p[2] != (blue ? 255 : 0) || p[3] != 255;
+        }
+    CHECK_MSG(!wrong, "%zu pixels", wrong);
 }
 
 TEST(pack_fine_detail_does_not_flicker) {

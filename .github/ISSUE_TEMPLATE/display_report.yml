@@ -1,11 +1,14 @@
 name: Display compatibility
-description: Share a successful or partial test of a projector, TV or monitor.
+description: Tell us how a projector, TV, monitor, headset or pair of glasses handled the two views.
 title: "[Display] "
 body:
+  - type: markdown
+    attributes:
+      value: "A working setup is useful too. Please leave out local paths, display fingerprints and game captures."
   - type: input
     id: display
     attributes:
-      label: Display manufacturer and model
+      label: Display, headset or glasses model
     validations:
       required: true
   - type: input
@@ -19,12 +22,21 @@ body:
     id: format
     attributes:
       label: Stereo format, resolution and refresh rate
+      description: Give the desktop mode and the signal sent to the viewer if they differ.
     validations:
       required: true
+  - type: textarea
+    id: viewer
+    attributes:
+      label: How did the pictures get there?
+      description: |
+        For Full-SBS or Katanga, include the app, version and capture method.
+        For shutter glasses, include the emitter, beat rate, lit refreshes and HDR state.
+        For LeiaSR, include the vendor software version and ghost reduction settings.
   - type: textarea
     id: result
     attributes:
       label: What worked?
-      description: Include your SyPlay3D version. Distinguish the test scene from gameplay and mention any manual display settings.
+      description: Include your SyPlay3D version. Which ball looked nearer in Test 3D? What happened in the game and when you stopped 3D?
     validations:
       required: true

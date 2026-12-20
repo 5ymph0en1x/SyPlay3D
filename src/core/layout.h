@@ -1,11 +1,11 @@
-// Geometry of the four signals the projector accepts. Pure arithmetic.
+// Geometry of the fixed-size stereo outputs. Pure arithmetic.
 #pragma once
 
 #include <string_view>
 
 namespace sj3d {
 
-enum class Signal { Fp720, Fp1080, Tab1080, Sbs1080, Anaglyph };
+enum class Signal { Fp720, Fp1080, Tab1080, Sbs1080, Anaglyph, FullSbs };
 
 struct Rect {
     int x, y, w, h;
@@ -27,5 +27,8 @@ bool parse_signal(std::string_view name, Signal& out);
 // Where a picture of `source_aspect` goes inside one eye. An eye always shows
 // a 16:9 picture, squeezed or not, so a 16:9 game fills it.
 Rect fit_content(const Rect& eye, double source_aspect);
+
+// For streamers that split the entire desktop at its midpoint.
+SignalLayout desktop_sbs(int width, int height);
 
 }  // namespace sj3d

@@ -1,5 +1,6 @@
 #include "core/layout.h"
 
+#include <algorithm>
 #include <cmath>
 
 namespace sj3d {
@@ -15,6 +16,7 @@ constexpr SignalLayout kLayouts[] = {
     {"tab1080", 1920, 1080, 60000, {{0, 0, 1920, 540}, {0, 540, 1920, 540}}},
     {"sbs1080", 1920, 1080, 60000, {{0, 0, 960, 1080}, {960, 0, 960, 1080}}},
     {"anaglyph", 1920, 1080, 60000, {{0, 0, 1920, 1080}, {0, 0, 1920, 1080}}},
+    {"fsbs", 3840, 1080, 60000, {{0, 0, 1920, 1080}, {1920, 0, 1920, 1080}}},
 };
 
 }  // namespace
@@ -45,6 +47,15 @@ Rect fit_content(const Rect& eye, double source_aspect) {
         r.x += (eye.w - r.w) / 2;
     }
     return r;
+}
+
+SignalLayout desktop_sbs(int width, int height) {
+    const int half = width / 2;
+    const int w = std::min(half, int(std::lround(height * 16.0 / 9)));
+    const int h = std::min(height, int(std::lround(half * 9.0 / 16)));
+    const int x = (half - w) / 2, y = (height - h) / 2;
+    return {"fsbs-desktop", width, height, 0,
+            {{x, y, w, h}, {width - half + x, y, w, h}}};
 }
 
 }  // namespace sj3d

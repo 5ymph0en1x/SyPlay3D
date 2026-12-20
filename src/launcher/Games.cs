@@ -32,6 +32,7 @@ namespace SyPlay {
         public string Detail { get; set; }
         public string Tint { get; set; }
         public string Tip { get; private set; }
+        public string HideLabel { get; private set; }
         public override string ToString() { return Title; }
         internal void ReadProfiles(string folder,bool unique) {
             Official=Eligible && !Standalone && ProfileCatalog.IsOfficial(SteamId,Exe,AppFiles.Profiles);
@@ -53,6 +54,7 @@ namespace SyPlay {
                                  (Locale.Text(" Local settings disabled.",fr));
             }
             Tip=note.Length==0?Exe:note+"\n"+Exe;
+            HideLabel=String.Format(Locale.Text("Hide {0} from the library",fr),Title);
             if(PropertyChanged!=null) PropertyChanged(this,new PropertyChangedEventArgs(""));
         }
     }
@@ -65,11 +67,14 @@ namespace SyPlay {
         public List<string> Folders { get; set; }
         // Never interpret a missing Steam library as permission to scan loose files.
         public List<string> GameFolders { get; set; }
+        // Steam AppID or local installation key. A folder may supply many games.
+        public List<string> HiddenGames { get; set; }
         public Dictionary<string,Preferences> Profiles { get; set; }
 
         public LibrarySettings() {
             Folders=new List<string>();
             GameFolders=new List<string>();
+            HiddenGames=new List<string>();
             Profiles=new Dictionary<string,Preferences>();
         }
         public static LibrarySettings Load(string path,Preferences legacy) {
@@ -77,7 +82,10 @@ namespace SyPlay {
                 if(File.Exists(path)) {
                     var data=new JavaScriptSerializer().Deserialize<LibrarySettings>(File.ReadAllText(path));
                     if(data!=null && data.Folders!=null && data.GameFolders!=null && data.Profiles!=null &&
-                       (data.Language=="fr" || data.Language=="en")) return data;
+                       (data.Language=="fr" || data.Language=="en")) {
+                        if(data.HiddenGames==null) data.HiddenGames=new List<string>();
+                        return data;
+                    }
                 }
             } catch(ArgumentException) {} catch(InvalidOperationException) {}
             var lib=new LibrarySettings{Language=legacy.Language};
@@ -99,6 +107,8 @@ namespace SyPlay {
             Preferences p;
             if(!Profiles.TryGetValue(game.Key,out p) || p==null || p.Strength<1 || p.Strength>40) {
                 p=new Preferences{Target=previous.Target,TargetEdid=previous.TargetEdid,Format=previous.Format,AutoCalibrate=!game.Official};
+                // Glasses are an explicit choice for each game.
+                if(p.Format=="sequential") p.Format="anaglyph";
                 Profiles[game.Key]=p;
             }
             p.Game=game.Exe;

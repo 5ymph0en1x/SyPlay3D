@@ -46,7 +46,11 @@ EmbeddedHud::EmbeddedHud(ID3D11Device* device, const ShaderLibrary& shaders)
 void EmbeddedHud::fit(ID3D11ShaderResourceView* whole, uint64_t id) {
     const auto c=shape(whole);
     if (id<id_) reset();
-    if (width_==c.Width && height_==c.Height) return;
+    D3D11_SHADER_RESOURCE_VIEW_DESC view{};
+    whole->GetDesc(&view);
+    const bool hdr = view.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+    if (width_==c.Width && height_==c.Height && hdr_==hdr) return;
+    hdr_ = hdr;
     reset();
     const UINT gx=(c.Width+7)/8, gy=(c.Height+7)/8;
     constexpr UINT bind=D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
@@ -55,7 +59,7 @@ void EmbeddedHud::fit(ID3D11ShaderResourceView* whole, uint64_t id) {
     region_=make_texture(device_.Get(),gx,gy,DXGI_FORMAT_R8_UINT,bind);
     labels_=make_texture(device_.Get(),gx,gy,DXGI_FORMAT_R32_UINT,bind);
     positions_=make_texture(device_.Get(),c.Width,c.Height,DXGI_FORMAT_R32_UINT,bind);
-    scene_=make_texture(device_.Get(),c.Width,c.Height,DXGI_FORMAT_R8G8B8A8_UNORM,bind);
+    scene_=make_texture(device_.Get(),c.Width,c.Height,hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM,bind);
     ink_=make_texture(device_.Get(),c.Width,c.Height,DXGI_FORMAT_R32_UINT,bind);
     behind_=make_texture(device_.Get(),c.Width,c.Height,DXGI_FORMAT_R32_UINT,bind);
     solid_=make_texture(device_.Get(),c.Width,c.Height,DXGI_FORMAT_R8_UINT,bind);

@@ -14,21 +14,58 @@ LeiaOutput::LeiaOutput(LeiaPtr device, ID3D11DeviceContext* ctx, HWND window, co
     : place_(place), ctx_(ctx), device_(std::move(device)) {
     if (!device_ || !connected() || !device_->start(ctx, window))
         throw LeiaError("LeiaSR: cannot initialize the DX11 weaver on this display");
+    adjustable_ = device_->read_panel(defaults_) && defaults_.valid();
+    applied_ = defaults_;
+}
+
+LeiaOutput::~LeiaOutput() {
+    if (adjustable_ && applied_ != defaults_) device_->write_panel(defaults_);
+}
+
+void LeiaOutput::configure(const LeiaTuning& next, const ShaderLibrary& shaders) {
+    if (!next.valid()) throw LeiaError("LeiaSR: invalid anti-crosstalk settings");
+    if (next == tuning_) return;
+    if (next.remap() && !constants_) {
+        ComPtr<ID3D11Device> gpu;
+        ctx_->GetDevice(&gpu);
+        vs_ = shaders.vertex(gpu.Get(), "pack.hlsl", "VS");
+        ps_ = shaders.pixel(gpu.Get(), "pack.hlsl", "PS_Leia");
+        D3D11_BUFFER_DESC cb{};
+        cb.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        cb.ByteWidth = 16;
+        check(gpu->CreateBuffer(&cb, nullptr, &constants_), "LeiaSR colour settings");
+    }
+    if (adjustable_) {
+        // Never compound multipliers when switching between presets or comparing.
+        const LeiaPanel desired{next.mode < 0 ? defaults_.mode : next.mode,
+            defaults_.fixed * next.strength, defaults_.dynamic * next.strength,
+            defaults_.contrast * next.contrast};
+        if (desired != applied_) {
+            if (device_->write_panel(desired)) applied_ = desired;
+            else {
+                // A runtime can lose its optional settings interface. Keep composing.
+                device_->write_panel(defaults_);
+                adjustable_ = false;
+            }
+        }
+    }
+    tuning_ = next;
 }
 
 bool LeiaOutput::connected() const {
     return matches_panel(*device_, place_, place_.right - place_.left, place_.bottom - place_.top);
 }
 
-void LeiaOutput::update(ID3D11ShaderResourceView* left, ID3D11ShaderResourceView* right) {
-    ID3D11ShaderResourceView* views[] = {left, right};
-    ComPtr<ID3D11Texture2D> eyes[2];
+void LeiaOutput::update(const Texture& left, const Texture& right) {
+    ID3D11ShaderResourceView* views[] = {left.srv.Get(), right.srv.Get()};
     D3D11_TEXTURE2D_DESC desc[2]{};
-    for (int i = 0; i < 2; ++i) {
-        ComPtr<ID3D11Resource> src;
-        views[i]->GetResource(&src);
-        check(src.As(&eyes[i]), "LeiaSR eye");
-        eyes[i]->GetDesc(&desc[i]);
+    left.tex->GetDesc(&desc[0]);
+    right.tex->GetDesc(&desc[1]);
+    for (auto* view : views) {
+        D3D11_SHADER_RESOURCE_VIEW_DESC srv{};
+        view->GetDesc(&srv);
+        if (srv.Format != DXGI_FORMAT_R8G8B8A8_UNORM)
+            throw LeiaError("LeiaSR: expected an SDR eye with encoded UNORM values");
     }
     const UINT w = desc[0].Width, h = desc[0].Height;
     if (w != desc[1].Width || h != desc[1].Height)
@@ -53,10 +90,50 @@ void LeiaOutput::update(ID3D11ShaderResourceView* left, ID3D11ShaderResourceView
         pair_ = std::move(pair);
         width_ = w;
         height_ = h;
+        slot_width_ = ew;
+        slot_height_ = eh;
     }
+    original_[0] = left.tex;
+    original_[1] = right.tex;
+    if (!tuning_.remap()) {
+        copy_eyes(pair_.tex.Get());
+        return;
+    }
+    // One draw replaces the two copies. No extra permanent full-size target.
+    struct Params { UINT width, height; float scale, bias; };
+    const float range = 1 - tuning_.lift;
+    const Params params{ew, eh, tuning_.squeeze * range,
+                        0.5f * (1 - tuning_.squeeze) * range + tuning_.lift};
+    static_assert(sizeof(params) == 16);
+    ctx_->UpdateSubresource(constants_.Get(), 0, nullptr, &params, 0, 0);
+    const D3D11_VIEWPORT viewport{0, 0, float(2 * ew), float(eh), 0, 1};
+    ctx_->OMSetRenderTargets(1, pair_.rtv.GetAddressOf(), nullptr);
+    ctx_->RSSetViewports(1, &viewport);
+    ctx_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    ctx_->VSSetShader(vs_.Get(), nullptr, 0);
+    ctx_->PSSetShader(ps_.Get(), nullptr, 0);
+    ctx_->PSSetShaderResources(0, 2, views);
+    ctx_->PSSetConstantBuffers(1, 1, constants_.GetAddressOf());
+    ctx_->Draw(3, 0);
+    ctx_->ClearState();
+}
+
+void LeiaOutput::copy_eyes(ID3D11Texture2D* target) const {
     for (UINT i = 0; i < 2; ++i)
-        ctx_->CopySubresourceRegion(pair_.tex.Get(), 0, i * ew + (ew - w) / 2, (eh - h) / 2,
-                                    0, eyes[i].Get(), 0, nullptr);
+        ctx_->CopySubresourceRegion(target, 0, i * slot_width_ + (slot_width_ - width_) / 2,
+                                    (slot_height_ - height_) / 2, 0, original_[i].Get(), 0, nullptr);
+}
+
+ComPtr<ID3D11Texture2D> LeiaOutput::capture() const {
+    if (!pair_.tex || !tuning_.remap()) return pair_.tex;
+    ComPtr<ID3D11Device> gpu;
+    ctx_->GetDevice(&gpu);
+    auto raw = make_texture(gpu.Get(), slot_width_ * 2, slot_height_, DXGI_FORMAT_R8G8B8A8_UNORM,
+                            D3D11_BIND_RENDER_TARGET);
+    const float black[4] = {0, 0, 0, 1};
+    ctx_->ClearRenderTargetView(raw.rtv.Get(), black);
+    copy_eyes(raw.tex.Get());
+    return raw.tex;
 }
 
 void LeiaOutput::present(ID3D11RenderTargetView* target) {

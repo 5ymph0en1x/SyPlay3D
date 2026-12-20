@@ -22,6 +22,7 @@ private:
     DepthHint hint_ = DepthHint::None;
     double first_ms_ = -1;
     ComPtr<ID3D11Texture2D> card_;
+    bool linear_ = false;
     UINT width_ = 0, height_ = 0;
 };
 

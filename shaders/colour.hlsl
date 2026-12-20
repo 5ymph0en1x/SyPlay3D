@@ -10,6 +10,7 @@ cbuffer ColourCB : register(b0) {
 };
 
 Texture2D<float4> Hdr : register(t0);
+RWTexture2D<float4> ScRgbOut : register(u0);
 RWTexture2D<unorm float4> SdrOut : register(u0);
 
 static const float kM1 = 0.1593017578125, kM2 = 78.84375, kC1 = 0.8359375,
@@ -63,4 +64,13 @@ void CS_ToSdr(uint3 id : SV_DispatchThreadID) {
     float most = max(light.r, max(light.g, light.b));
     if (most > 0.0) light *= bt2390(most, peak, white) / most;
     SdrOut[p] = float4(saturate(srgb_encode(saturate(light / white)) + spread(p) / 255.0), 1.0);
+}
+
+[numthreads(8, 8, 1)]
+void CS_ToScRgb(uint3 id : SV_DispatchThreadID) {
+    if (any(id.xy >= uint2(size))) return;
+    float3 c = Hdr[id.xy].rgb;
+    // An SDR eye is already decoded by its sRGB view. PQ uses absolute nits.
+    float3 nits = space == 2 ? mul(kBt2020to709, pq_to_nits(c)) : c * white;
+    ScRgbOut[id.xy] = float4(nits / 80.0, 1.0);
 }

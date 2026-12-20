@@ -15,7 +15,7 @@ struct InterfaceCB {   // mirrors shaders/interface.hlsl
     float settle_sight;
     int32_t first_markers;
     float curve[2], settle_marker_near, settle_marker_far;
-    int32_t linear_hud, pad[3];
+    int32_t linear_hud, hdr, pad[2];
 };
 static_assert(sizeof(InterfaceCB) == 80);
 
@@ -70,14 +70,16 @@ InterfaceLayer::InterfaceLayer(ID3D11Device* device, const ShaderLibrary& shader
     list(16, kMarkers, markers_, markers_uav_, markers_srv_);
 }
 
-void InterfaceLayer::resize(uint32_t width, uint32_t height) {
-    if (width == width_ && height == height_) return;
-    layer_ = make_texture(device_.Get(), width, height, DXGI_FORMAT_R8G8B8A8_UNORM,
+void InterfaceLayer::resize(uint32_t width, uint32_t height, bool hdr) {
+    if (width == width_ && height == height_ && hdr == hdr_) return;
+    hdr_ = hdr;
+    const auto format = hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
+    layer_ = make_texture(device_.Get(), width, height, format,
                           D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
     sight_ = make_texture(device_.Get(), width, height, DXGI_FORMAT_R8_UNORM,
                           D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
     for (int i = 0; i < 2; ++i)
-        eye_[i] = make_eye(device_.Get(), width, height, eye_linear_[i]);
+        eye_[i] = make_eye(device_.Get(), width, height, eye_linear_[i], hdr);
     known_ = under_ = {};
     alone_.Reset();
     solid_known_ = tracking_ = false;
@@ -109,7 +111,7 @@ ID3D11ShaderResourceView* InterfaceLayer::under(ID3D11DeviceContext* ctx,
     check(resource.As(&texture), "a 2D texture");
     D3D11_TEXTURE2D_DESC desc;
     texture->GetDesc(&desc);
-    resize(desc.Width, desc.Height);
+    resize(desc.Width, desc.Height, desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT);
     if (!known_.tex) {
         D3D11_TEXTURE2D_DESC d = {};
         d.Width = width_;
@@ -125,7 +127,7 @@ ID3D11ShaderResourceView* InterfaceLayer::under(ID3D11DeviceContext* ctx,
               "the known texture");
         check(device_->CreateUnorderedAccessView(known_.tex.Get(), nullptr, &known_.uav),
               "the known texture");
-        under_ = make_texture(device_.Get(), width_, height_, DXGI_FORMAT_R8G8B8A8_UNORM,
+        under_ = make_texture(device_.Get(), width_, height_, hdr_ ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM,
                               D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
     }
     InterfaceCB cb = {};
@@ -158,7 +160,7 @@ void InterfaceLayer::render(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* 
                             const InterfaceSettings& settings, float elapsed_ms) {
     D3D11_TEXTURE2D_DESC desc;
     relief.eye(0).tex->GetDesc(&desc);
-    resize(desc.Width, desc.Height);
+    resize(desc.Width, desc.Height, desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT);
 
     InterfaceCB cb = {};
     const float w = float(width_);
@@ -178,7 +180,8 @@ void InterfaceLayer::render(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* 
     cb.settle_marker_near = share(105.0f);
     cb.settle_marker_far = share(280.0f);
     cb.first_markers = first_ || !tracking_;
-    cb.linear_hud = settings.linear_hud && !solid_known_;
+    cb.hdr = hdr_;
+    cb.linear_hud = !hdr_ && settings.linear_hud && !solid_known_;
     tracking_ = settings.follow && settings.markers && alone_ && height_ >= 540 &&
                 width_ <= 8192 && height_ <= 8192;
     cb.sight[0] = int32_t(std::lround(2.0f * settings.sight_x * w)) - 1;

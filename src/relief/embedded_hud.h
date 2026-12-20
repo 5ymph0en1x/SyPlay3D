@@ -49,6 +49,7 @@ private:
     bool copying_ = false;
     UINT stationary_count_ = 0, solid_count_ = 0, tick_ = 0;
     ComPtr<ID3D11Texture2D> staging_;
+    bool hdr_ = false;
     UINT width_ = 0, height_ = 0, zw_ = 0, zh_ = 0, previous_ = 0;
     // ready: the scene of picture id_ was rebuilt. known: there is a past to compare with.
     bool ready_ = false, reversed_ = false, pending_ = false, known_ = false;

@@ -10,11 +10,11 @@ class Packer {
 public:
     Packer(ID3D11Device* device, const ShaderLibrary& shaders);
 
-    // `target` is an sRGB view of layout_of(signal)'s size; the eyes are sRGB
-    // views too, of any size and shape.
+    // Both eyes and target use sRGB views. The target follows the signal's
+    // fixed layout unless desktop capture supplies the actual monitor geometry.
     void render(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* target,
                 Signal signal, ID3D11ShaderResourceView* left,
-                ID3D11ShaderResourceView* right);
+                ID3D11ShaderResourceView* right, const SignalLayout* desktop = nullptr);
 
 private:
     ComPtr<ID3D11VertexShader> vs_;

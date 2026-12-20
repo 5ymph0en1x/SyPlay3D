@@ -11,11 +11,14 @@ flowchart TD
     D -->|Yes| S[Separate HUD and orient depth]
     S --> F[Optional interpolation]
     F --> E[Reconstruct both eyes]
-    E --> A[AutoCorrect]
+    E --> A[AutoCorrect on SDR when available]
     A --> H[Restore current HUD]
-    H --> P[Pack stereo or weave with LeiaSR]
+    H --> P{Selected output}
     Flat --> P
-    P --> O[Display]
+    P --> O[HDMI, desktop window, XR display or LeiaSR]
+    P -->|Full-SBS shared texture| K[External Katanga reader]
+    P -->|Newest complete pair| Q[Sequential presenter]
+    Q --> V[Fast primary display and timed glasses]
     S -->|Distinct originals| L[Local AutoCalibrate profile]
     S <-->|Interface map, depth recipe| M[Memory of the game]
     M -.->|Where to look first| C
@@ -35,12 +38,45 @@ The [geometry check](../src/bridge/survey12.cpp) compares depth structure with v
 
 ## Two views, one interface
 
-1. [Colour conversion](../shaders/colour.hlsl) maps HDR input to the working SDR image. [Layer analysis](../src/core/layer_analysis.cpp) checks depth orientation and HUD blending.
+1. [Colour conversion](../shaders/colour.hlsl) maps HDR input to the working SDR image unless the sequential display accepts linear scRGB. [Layer analysis](../src/core/layer_analysis.cpp) checks depth orientation and HUD blending.
 2. Where native layers are available, the renderer uses them. Otherwise the [embedded HUD detector](../shaders/embedded_hud.hlsl) checks strokes, shapes and local depth. Its temporal pass compares screen coordinates while neighbouring colours move. Four out of sixteen local probes must agree on one displacement. A coloured stroke needs three such movements and support from both stroke orientations. Filled gauges and icons are found by a second question, described under [Recognising an interface](#recognising-an-interface). Only current-frame pixels go back into the eyes.
-3. [NVIDIA interpolation](../src/relief/framegen.cpp) is an opt-in per-game experiment. When timing permits, it interpolates the colour and depth together before stereo projection. It can add latency. Keep the game's own frame generation disabled.
+3. [NVIDIA interpolation](../src/relief/framegen.cpp) is an opt-in per-game experiment. When timing permits, it interpolates the colour and depth together before stereo projection. It can add latency. The launcher leaves it off for shutter glasses. Keep the game's own frame generation disabled.
 4. [Relief](../shaders/relief.hlsl) computes disparity about the convergence plane and projects foreground and background. A single view cannot reveal the texture hidden behind an object. Reconstruction estimates those missing pixels. Coverage in each eye distinguishes invented pixels from visible surfaces.
 5. [AutoCorrect](../src/relief/autocorrect.cpp) checks these estimates before HUD composition. [Interface composition](../shaders/interface.hlsl) can put the reticle and [supported objective markers](../shaders/markers.hlsl) at estimated scene depths. It has no access to the game's world coordinates.
-6. [Packing](../shaders/pack.hlsl) produces frame packing, side-by-side, top-and-bottom or anaglyph. The optional [LeiaSR adapter](../src/apps/leia_sdk.cpp) uses the vendor weaver on compatible displays. Its integration has software coverage. Tracking and 2D recovery still need a real panel test.
+6. [Packing](../shaders/pack.hlsl) produces frame packing, Half-SBS, Full-SBS, top-and-bottom or anaglyph. Katanga publishes a shared pair. The sequential presenter times the two eyes against the display scan. The optional [LeiaSR adapter](../src/apps/leia_sdk.cpp) uses the vendor weaver on compatible displays. Its integration has software coverage. Tracking and 2D recovery still need a real panel test.
+
+### LeiaSR and ghost reduction
+
+The engine loads the versioned `SyPlayOpenLeiaV2` entry point to keep older adapters with a different virtual interface out of the render path. The weaver receives encoded SDR pixels through ordinary UNORM views. Before initializing the context, the adapter sets both shader sRGB conversion flags so that the weaver can cancel crosstalk in linear light. See [oneup03's LeiaSR guide, A.11](https://github.com/oneup03/3D-Skills/blob/main/leiasr-integration/SKILL.md).
+
+The public 1.36.2 SDK omits the optional `IWeaverSettings1` declaration. The [adapter](../src/apps/leia_sdk.cpp) isolates the fallback declaration based on [SR-lib](https://github.com/bo3b/SR-lib/blob/api_expansion/SR.hpp). Recheck the binary interface against the runtime on SDK upgrades. [LeiaOutput](../src/apps/leia_output.cpp) reads the original settings once per weaver and scales both crosstalk factors and contrast from that baseline on changes. It restores the originals when comparing or closing. An absent interface, invalid calibration or failed write leaves image-only controls. The launcher learns which controls to show from the engine during a test or game.
+
+The optional [SDR adjustment](../shaders/pack.hlsl) follows [output3d, section 3.4](https://github.com/oneup03/3D-Skills/blob/main/output3d/SKILL.md). One draw packs both eyes, approximates linear light with gamma 2.2, compresses contrast around mid-gray, raises the black floor and re-encodes. Padding stays black. Neutral settings keep the original two copies. Diagnostic captures use the original eyes. The per-game preset keeps the panel mode and applies 1.30× strength, 97% panel contrast, 95% image contrast and 2% black lift. **Ctrl+Alt+G** compares against the original without editing saved settings.
+
+### Shutter glasses
+
+The [launcher](../src/launcher/Glasses.cs) offers the Leap output on a Ctrl-click of the format picker. It keeps the saved format independent of the temporary menu entries. The optional card runs with `--seq-card --owner` and the Leap clock. In this configuration the engine ignores game producers and leaves the launcher's controls above the pattern. It reports timing changes through `SYPLAY CARD` and clock status through `SYPLAY LEAP`. A request to play waits for a successful calibration exit and rechecks the installation before starting a game session.
+
+**Advanced…** opens the [glasses window](../src/oled/Oled.cs) in the launcher process. Both views share the same shutter options. While the dialog is open, the launcher defers display refresh and blocks a second session. On close the dialog stops its engine and the launcher refreshes the controls and language.
+
+The [sequential presenter](../src/apps/sequential_output.cpp) uses its own D3D11 device on the rendering adapter. A shared fence publishes a complete pair. Each screen band picks the newest ready pair at the beginning of a beat and keeps it through both eyes. The Leap clock divides the display clock by a rational ratio. The optional projector has its own vertical blank clock and drift monitor. The emitter pilot publishes its state directly to the presentation thread.
+
+The [display probe](../src/apps/shutter_display.h) matches the selected Windows display name. An HDR transition restarts the presenter, preserving calibration. PQ is decoded to linear BT.709, while scRGB passes through. Floating-point layers, restored HUD and eyes remain FP16. The SDR branch decodes the final eyes through their sRGB views. [EyeLight](../shaders/sequential.hlsl) applies the row weight in linear light on the FP16 chain. See the [operating guide](SHUTTER.md).
+
+### Full-SBS and Katanga
+
+The [renderer](../src/apps/engine.cpp) selects both eyes after HUD restoration and the calibration overlay. The same D3D11 stage serves games captured through either D3D11 or D3D12. Both outputs use the existing SDR conversion and preserve the flat fallback when depth is absent.
+
+The [layout](../src/core/layout.cpp) keeps the 960 × 1080 slots of Half-SBS separate from the 1920 × 1080 slots of Full-SBS. Window capture uses a fixed native client area. Whole-desktop capture centers a 16:9 slot in each half of the primary screen, then fits the source into each slot. This overlay passes clicks through and hides when the game loses focus. The XR path checks the secondary display's advertised modes before using the existing loan and recovery logic.
+
+[KatangaOutput](../src/apps/katanga_output.cpp) draws both encoded UNORM views into a single BGRA8 UNORM render target. Each eye retains its original width and height. The shader sets alpha to one. The local left-eye preview is optional on each frame and its swap chain never gates publication. CPU readback is reserved for an explicit PNG dump or a test.
+
+The interop contract follows [oneup03's guide](https://github.com/oneup03/3D-Skills/blob/main/output3d/SKILL.md), the [UU3D producer](https://github.com/oneup03/UU3D/blob/flat3d-afw/src/mods/vr/flat3d/Flat3DKatanga.cpp) and the [VRScreenCap dev8 reader](https://github.com/artumino/VRScreenCap/blob/v0.4.0-dev8/src/loaders/katanga_loader.rs).
+
+- Create a D3D11 shared texture on the game's adapter. Publish its legacy KMT value in the low 32 bits of the eight-byte `Local\KatangaMappedFile` slot. A zero value means there is no pair.
+- Serialize setup with `KatangaSetupMutex`. Keep the old texture live until the replacement's first draw completes. Exchange the handle atomically and clear only the value owned by this publisher.
+- On subsequent frames, [Flush1](https://learn.microsoft.com/en-us/windows/win32/api/d3d11_3/nf-d3d11_3-id3d11devicecontext3-flush1) schedules the optional `Local\KatangaFrameReady` event at GPU completion. Polling consumers can ignore the event. The protocol provides no acknowledgement that a reader has finished sampling.
+- [Native tests](../tests/test_katanga.cpp) give named objects a private suffix. They verify the byte order, eye boundaries, resolution changes, teardown and contention. A separate process opens the texture using only the mapping and its own D3D11 device.
 
 ### Believing a depth between two proofs
 
@@ -67,6 +103,8 @@ A pixel that keeps its colour while the depth behind it changes is evidence of a
 
 Steam preferences and shortcuts keep the AppID and existing profiles retain their executable base name. For a folder game, the installation path identifies preferences and the selected EXE path identifies the shortcut, AutoCalibrate and AutoCorrect. Each key uses the first 128 bits of SHA-256 over the absolute, uppercased UTF-8 path. Moving the game changes its keys. The renderer accepts only `local-` followed by 32 uppercase hex digits with `--local-profile`. The real executable name still identifies the capture session.
 
+The [library picker](../src/launcher/Launcher.cs) keeps the complete catalogue for name collisions and a separate list of visible games. **×** stores one installation key in `Library.json` under `HiddenGames`. Hiding a second `Game.exe` cannot make the first one the sole owner of a learned profile. A scan of the parent folder honours the hidden list. Restoring a title, picking its own folder again or starting its SyPlay3D shortcut clears that key. **Remove folder** removes a manual scan location. Steam discovery still reads its own manifests.
+
 **[AutoCalibrate](../src/core/autocalibrate.cpp)** measures game-specific parameters from original scenes. It seeks 16 distinct usable views, with a ceiling of 60 samples. A repeat can advance the sample counter without adding a scene. A completed local profile lives in `captures/AutoCalibrate`. Retraining keeps the existing file until its replacement is ready. The [official list](../profiles/official.txt) binds each author-reviewed profile to an AppID, executable and SHA-256 digest. A successful local training run cannot grant an Official badge.
 
 **[AutoCorrect](../shaders/autocorrect.hlsl)** examines small reconstruction errors at most once per 125 ms on fresh originals. Its 16-entry GPU ring uses at most 384 × 216 samples per entry, 20.25 MiB in total. Its optical-flow session is independent of interpolation. A mobile track must agree in both directions and pass colour, depth, disparity, mask and consistency checks. With no compatible driver the policy uses fixed regions.
@@ -79,7 +117,7 @@ Up to 16 trials can run at once. The full-resolution shader checks each pixel ag
 
 ## Reading a session
 
-Packaged builds use `%LOCALAPPDATA%\SyPlay3D`. If only the pre-0.2 data folder exists, both the launcher and renderer keep using it. Preferences live in `Library.json`. Development builds keep captures under the checkout. The default launcher language is English. [French strings](../src/launcher/locales/fr.json) use their English counterparts as keys.
+Packaged builds use `%LOCALAPPDATA%\SyPlay3D`. If only the pre-0.2 data folder exists, both the launcher and renderer keep using it. Preferences live in `Library.json`. Development builds keep captures under the checkout. On first use the launcher follows a French Windows UI and otherwise starts in English. The launcher and the advanced glasses window share the saved choice. [French launcher strings](../src/launcher/locales/fr.json) use their English counterparts as keys. [Glasses pages](../src/oled/Texts.cs) keep both languages together.
 
 | In `captures/engine.log` | Read it as |
 | --- | --- |
@@ -92,6 +130,9 @@ Packaged builds use `%LOCALAPPDATA%\SyPlay3D`. If only the pre-0.2 data folder e
 | `motion`, `conflict`, `cooldown`, `capacity` | Uncertain or ambiguous tracking, temporary hold or no free slot |
 | `vanished`, `prediction`, `measured` | Lost support, prediction no longer convincing, or the actual result failed to improve |
 | `AutoCorrect decisions` | Latest example per changed reason, with inspection, tile, probe count and errors for the original and both estimates |
+| `Katanga: Full-SBS` | Width of both eyes together, height, pixel format and adapter. The preview shows the left eye. |
+| `LeiaSR: panel defaults`, `LeiaSR: profile`, `LeiaSR: comparison` | Original calibration, active SDR settings and the comparison requested with Ctrl+Alt+G |
+| `sequential: capture to scan`, `sequential: DXGI slip` | Timed presentation and grouped late scans. [Read the timing notes](SHUTTER.md#files-and-diagnostics) before interpreting the figures. |
 
 **Ctrl + Alt + C** saves a local capture and marks an incident for two seconds of closer inspection. It cannot force a correction. With missing depth the report can end in `_flat.txt`. A sampled HUD measurement may predate the marked frame.
 
@@ -101,11 +142,11 @@ The [pacer](../src/core/pacer.h) aims to pick up a completed frame close to refr
 
 [Screen inventory](../src/apps/screen.cpp) has two different keys. The Windows interface ID selects an active output now. A SHA-256 digest of its complete EDID can match a saved profile to a new interface later. Each 128-byte block must pass its checksum. A missing extension, cloned desktop, duplicate fingerprint or incomplete identity prevents automatic matching. Two identical units connected one at a time can still advertise exactly the same bytes. An HDMI intermediary can also change the EDID.
 
-The launcher keeps `TargetEdid` alongside the game’s chosen format. A saved fingerprint takes precedence over an old port. The engine rechecks both keys at launch. An unavailable saved format stays unselected. The read-only command `sj3d_engine.exe --outputs --edid` appends the fingerprint or a dash to each inventory row. The original `--outputs` format is unchanged.
+The launcher keeps `TargetEdid` alongside the game’s chosen format. A saved fingerprint takes precedence over an old port. The engine rechecks both keys at launch. An unavailable saved format stays unselected. The read-only command `sj3d_engine.exe --outputs --edid` adds two fields to each inventory row. Column 14 is the fingerprint or a dash. Column 15 is 1 if Windows offers 3840 × 1080 at 60 Hz and 0 otherwise. The original `--outputs` format is unchanged.
 
 ### Opting one projector into automatic restoration
 
-Use this only for a secondary projector on an NVIDIA output with known working frame-packing timings. The launcher can recognize a display without permission to add timings. To approve restoration, put a local `FramePacking.json` beside `Library.json`. Use the final column of the projector’s inventory row for `Edid`. Set each flag only for a timing already verified on that link. The placeholder below deliberately cannot match.
+Use this only for a secondary projector on an NVIDIA output with known working frame-packing timings. The launcher can recognize a display without permission to add timings. To approve restoration, put a local `FramePacking.json` beside `Library.json`. Use the 64 hexadecimal digits in **column 14** of the projector’s `--outputs --edid` row for `Edid`. A dash means no usable fingerprint. Keep it private. Set each flag only for a timing already verified on that link. The placeholder below deliberately cannot match.
 
 ```json
 {

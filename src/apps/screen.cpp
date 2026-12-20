@@ -173,7 +173,10 @@ bool find_mode(const Screen& screen, int width, int height, int hz, DEVMODEW& ou
     bool found = false;
     DEVMODEW m = {};
     m.dmSize = sizeof m;
-    for (DWORD i = 0; EnumDisplaySettingsExW(screen.device, i, &m, EDS_RAWMODE); ++i) {
+    // Hidden timings are useful for HDMI frame packing. XR glasses must
+    // actually expose their double-wide mode to the desktop.
+    const DWORD flags = width == 3840 && height == 1080 ? 0 : EDS_RAWMODE;
+    for (DWORD i = 0; EnumDisplaySettingsExW(screen.device, i, &m, flags); ++i) {
         const int rate = int(m.dmDisplayFrequency);
         if (int(m.dmPelsWidth) != width || int(m.dmPelsHeight) != height ||
             (m.dmDisplayFlags & DM_INTERLACED) || m.dmBitsPerPel != screen.mode.dmBitsPerPel ||

@@ -14,6 +14,7 @@ namespace sj3d::test {
 // The parts, see test_bridge_hard.cpp.
 int child_engine(const std::wstring& bridge);
 int child_game(const std::wstring& bridge);
+int child_katanga_reader(const std::wstring& suffix);
 
 class Child {
 public:
@@ -35,6 +36,12 @@ public:
     }
     Child(const Child&) = delete;
     Child& operator=(const Child&) = delete;
+
+    bool succeeded() const {
+        DWORD status = 1;
+        return WaitForSingleObject(info_.hProcess, 10000) == WAIT_OBJECT_0 &&
+               GetExitCodeProcess(info_.hProcess, &status) && status == 0;
+    }
 
     void kill() {
         TerminateProcess(info_.hProcess, 9);

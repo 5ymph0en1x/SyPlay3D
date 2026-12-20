@@ -1,5 +1,37 @@
 # Release notes
 
+## 0.4.0
+
+**Two eyes, a little more room.** The Sony projector is still here. It now has to share the glasses.
+
+### Where to put the second picture
+
+- **Full-SBS.** A 1920 × 1080 desktop signal used to leave each eye 960 columns. For the small print in a cockpit, we would rather have all 1920. Choose **Desktop window → Full-SBS · Borderless window** to capture the 3840 × 1080 window. If your streaming app takes the whole screen, try **Fit desktop**. Both leave the desktop mode alone.
+- **XR glasses.** Extend the desktop, put the glasses in 3D mode and select their existing 3840 × 1080 mode at 60 Hz. SyPlay3D asks Windows for the previous mode back on exit. Half-SBS and HDMI frame packing work as before.
+- **Katanga.** Choose **Desktop window → Katanga · VRScreenCap**. Seeing one eye in the preview is a good sign. Both eyes, with the HUD, are in a shared texture at the game’s resolution per eye. Start VRScreenCap on the same GPU.
+- **Shutter Glasses.** Hold **Ctrl** while clicking **3D format**. Choose **Shutter Glasses · Leap Motion** and press **Play in 3D**. You need compatible infrared glasses, a prepared Leap and a fast primary display at fixed refresh. The emitter image and preparation tools are separate. **Calibrate glasses** opens an optional flashing card. **Advanced…** lets you try 48 and 60 beats a second without knowing which is which.
+- **LeiaSR.** Try **Reduce ghosting** on a bright subtitle over a dark scene. Compare with **Ctrl+Alt+G**. The setting is off by default and remembered per game. **Adjust** offers image controls and, where available, the display’s own correction.
+
+Shutter output can carry HDR10 and scRGB through both eyes and the HUD. With Windows HDR on, **SDR boost** can give back some of the light lost while the glasses are shut. Full-SBS, Katanga and LeiaSR use SDR.
+
+### One launcher, a shorter menu
+
+Open the game list and click **×** beside the title you want to hide. The other games in that folder stay where they were. **Manage → Hidden games** brings a game back with its settings. **Manage → Remove folder** stops scanning a folder you added.
+
+### Install or upgrade
+
+1. Use Windows 10 or 11 x64, .NET Framework 4.8 and a single-player Direct3D 11 or 12 x64 game without anti-cheat.
+2. Extract the whole **SyPlay3D-0.4.0-win64.zip** into a fresh folder. Open **SyPlay3D.exe**. The advanced glasses controls live in it too. Keep the **runtime** folder beside it.
+3. Press **Test 3D · 10 s**. The orange ball should be nearer than the blue one. **Ctrl+Alt+End** stops the new outputs and LeiaSR.
+4. A game prepared with 0.3.0 can play straight away. For a new game, close it and choose **Prepare game for 3D**. Only update the capture add-on if offered. Recreate shortcuts if you moved the launcher.
+5. Turn off frame generation in the game and press **Play in 3D**.
+
+### What we could check here
+
+We checked the two eyes and their order on the GPU and in software. A second process opened the Katanga texture. The LeiaSR tests used a simulated weaver. We still need eyes behind the actual headsets, XR glasses and glasses-free panels. If you have one, tell us the model, resolution, refresh rate and what you used to view the pair.
+
+Thanks to [oneup03](https://github.com/oneup03/3D-Skills) for pointing us to Katanga and for the notes on LeiaSR and crosstalk.
+
 ## 0.3.0
 
 **Walk through the door. The relief comes with you.** 0.2.0 could open stereo in many games. This version keeps it there, steadier, and remembers what it learned.

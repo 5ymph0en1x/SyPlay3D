@@ -52,7 +52,7 @@ public:
     void restart() { first_ = true; }
 
 private:
-    void resize(uint32_t width, uint32_t height);
+    void resize(uint32_t width, uint32_t height, bool hdr);
 
     ComPtr<ID3D11Device> device_;
     void pass(ID3D11DeviceContext* ctx, ID3D11ComputeShader* shader,
@@ -75,6 +75,7 @@ private:
     bool solid_known_ = false;      // under() has just looked at this picture
     Texture layer_, sight_, eye_[2];
     ComPtr<ID3D11ShaderResourceView> eye_linear_[2];
+    bool hdr_ = false;
     uint32_t width_ = 0, height_ = 0;
     bool first_ = true;
 };

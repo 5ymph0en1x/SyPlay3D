@@ -15,6 +15,38 @@ float4 VS(uint id : SV_VertexID) : SV_Position {
     return float4(id == 1 ? 3.0 : -1.0, id == 2 ? -3.0 : 1.0, 0.0, 1.0);
 }
 
+// Native Full-SBS export. UNORM reads preserve the encoded colour values.
+// The BGRA8 render target handles channel order, without a second gamma curve.
+float4 PS_Katanga(float4 pos : SV_Position) : SV_Target {
+    uint w, h;
+    Left.GetDimensions(w, h);
+    uint2 p = uint2(pos.xy);
+    if (p.x < w) return float4(Left[p].rgb, 1.0);
+    return float4(Right[p - uint2(w, 0)].rgb, 1.0);
+}
+
+// LeiaSR only. Bind encoded UNORM eyes and a UNORM target. Match the
+// weaver's 2.2 curve for both eyes, including the final HUD. The CPU
+// folds the mid-grey squeeze and subsequent black lift into scale + bias.
+cbuffer LeiaCB : register(b1) {
+    uint2 slot_size;
+    float leia_scale;
+    float leia_bias;
+};
+
+float4 PS_Leia(float4 pos : SV_Position) : SV_Target {
+    uint2 size;
+    Left.GetDimensions(size.x, size.y);
+    uint2 p = uint2(pos.xy);
+    bool right = p.x >= slot_size.x;
+    if (right) p.x -= slot_size.x;
+    p -= (slot_size - size) / 2;
+    if (any(p >= size)) return float4(0, 0, 0, 1);
+    float3 encoded = right ? Right[p].rgb : Left[p].rgb;
+    float3 light = pow(saturate(encoded), 2.2);
+    return float4(pow(saturate(light * leia_scale + leia_bias), 1.0 / 2.2), 1);
+}
+
 // Share of source pixel `x` in the output pixel that covers [lo, hi): what it
 // covers of it when the picture is reduced, a straight line between neighbours
 // when it is enlarged. Each axis on its own: the half formats do both at once.

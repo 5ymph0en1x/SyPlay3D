@@ -22,6 +22,7 @@ int main(int argc, char** argv) {
     }
     if (part) {
         const std::wstring name(bridge, bridge + std::strlen(bridge));
+        if (!std::strcmp(part, "katanga_reader")) return sj3d::test::child_katanga_reader(name);
         return std::strcmp(part, "child_game") ? sj3d::test::child_engine(name)
                                                : sj3d::test::child_game(name);
     }

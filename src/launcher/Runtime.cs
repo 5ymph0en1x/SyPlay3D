@@ -59,6 +59,7 @@ namespace SyPlay {
         public bool AutoCalibrate { get; set; }
         public string RetrainExe { get; set; }
         public bool FrameGeneration { get; set; }
+        public LeiaPreferences Leia { get; set; }
         // The receipt identifies the installed mode. Only a stable, matching
         // session can change this separate record of what actually worked.
         public string VerifiedReShade { get; set; }
@@ -182,7 +183,8 @@ namespace SyPlay {
             var rows=data.Split('\n').Select(line=>line.Trim().Split(' ')).ToArray();
             foreach (var a in rows) {
                 ulong id;
-                if ((a.Length!=10 && a.Length!=11 && a.Length!=13 && a.Length!=14) ||
+                if ((a.Length!=10 && a.Length!=11 && a.Length!=13 && a.Length!=14 && a.Length!=15) ||
+                    (a.Length==15 && a[14]!="0" && a[14]!="1") ||
                     !UInt64.TryParse(a[1],out id) || id==0) continue;
                 var o=new Output { Id=id.ToString(), Caption=(Locale.Text("Display ",fr))+a[0]+"   ·   "+a[3]+" × "+a[4]+"   ·   "+a[5]+" Hz" };
                 if (a.Length>=11 && a[10]=="1" && (a[2]=="0" || a[2]=="1")) {
@@ -193,8 +195,8 @@ namespace SyPlay {
                 }
                 if (a[2]!="0") continue;
                 // Count even primary displays and rows without usable formats.
-                if(a.Length==14 && PackingPolicy.ValidKey(a[13]) &&
-                   rows.Count(row=>row.Length==14 && row[13]==a[13])==1 &&
+                if(a.Length>=14 && PackingPolicy.ValidKey(a[13]) &&
+                   rows.Count(row=>row.Length>=14 && row[13]==a[13])==1 &&
                    rows.Count(row=>row.Length>=2 && row[1]==a[1])==1 &&
                    a.Skip(6).Take(7).All(v=>v=="0" || v=="1"))
                     o.Edid=a[13];
@@ -212,11 +214,16 @@ namespace SyPlay {
                     o.Formats.Add("sbs1080:"+hz);
                     o.Formats.Add("tab1080:"+hz);
                 }
+                if (a.Length==15 && a[14]=="1") o.Formats.Add("fsbs:60");
                 if (o.Formats.Count>0 || (includeEmpty && o.Edid!=null)) outputs.Add(o);
             }
             outputs=outputs.Where(o=>outputs.Count(t=>t.Id==o.Id)==1).ToList();
             var preview=new Output{Id="window",Caption=Locale.Text("Desktop window",fr)};
             preview.Formats.Add("anaglyph");
+            preview.Formats.Add("fsbs");
+            preview.Formats.Add("fsbs:desktop");
+            preview.Formats.Add("katanga");
+            preview.Formats.Add("sequential");
             outputs.Add(preview);
             return outputs;
         }
@@ -244,7 +251,7 @@ namespace SyPlay {
             }
             throw new InvalidOperationException();
         }
-        public string Arguments(Preferences p,bool demo,int owner,bool retrain=false) {
+        public string Arguments(Preferences p,bool demo,int owner,bool retrain=false,ShutterOptions glasses=null) {
             if (p.Target!=Id || !Formats.Contains(p.Format) || p.Strength<1 || p.Strength>40)
                 throw new InvalidOperationException();
             var parts=p.Format.Split(':');
@@ -260,14 +267,17 @@ namespace SyPlay {
                               StringComparison.OrdinalIgnoreCase);
             if(exe.Contains(" ")) exe="\""+exe+"\"";
             return "--session "+exe+" --wait "+(demo?"20":"180")+
-                " --owner "+owner+" --signal "+parts[0]+(Id=="window"?"":" --monitor "+Id+
+                " --owner "+owner+" --signal "+parts[0]+(p.Format=="fsbs:desktop"?" --fit-desktop":"")+
+                (p.Format=="sequential" ? " --clock-leap"+(glasses??ShutterOptions.Load(AppFiles.Captures)).Arguments(true) : "")+
+                (p.Format=="leiasr" && p.Leia!=null ? p.Leia.Arguments() : "")+
+                (Id=="window"?"":" --monitor "+Id+
                 (Edid==null?"":" --display-edid "+Edid)+
                 (p.Format=="leiasr"?"":" --hz "+parts[1]))+
                 " --relief "+(p.Strength/1000.0).ToString("0.000",CultureInfo.InvariantCulture)+
                 (p.Markers?"":" --no-markers")+
                 (demo?"":p.AutoCalibrate?" --autocalibrate":" --no-autocalibrate")+
                 (!demo && p.AutoCalibrate && retrain && Games.Same(p.Game,p.RetrainExe)?" --retrain":"")+
-                (!demo && p.FrameGeneration?" --framegen":"")+
+                (!demo && p.FrameGeneration && p.Format!="sequential"?" --framegen":"")+
                 (regional?" --regional-depth":bubbles?" --relief-bubbles":"")+
                 (p.Language=="fr"?" --fr":"")+" --stats";
         }

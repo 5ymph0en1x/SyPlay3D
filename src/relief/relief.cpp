@@ -57,7 +57,13 @@ void size_of(ID3D11ShaderResourceView* view, uint32_t& width, uint32_t& height) 
 }  // namespace
 
 Texture make_eye(ID3D11Device* device, uint32_t width, uint32_t height,
-                 ComPtr<ID3D11ShaderResourceView>& linear) {
+                 ComPtr<ID3D11ShaderResourceView>& linear, bool hdr) {
+    if (hdr) {
+        auto eye = make_texture(device, width, height, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+        linear = eye.srv;
+        return eye;
+    }
     D3D11_TEXTURE2D_DESC desc = {};
     desc.Width = width;
     desc.Height = height;
@@ -128,17 +134,19 @@ bool ReliefRenderer::read_power(ID3D11DeviceContext* ctx,PowerSample& out) {
     return true;
 }
 
-void ReliefRenderer::resize(uint32_t width, uint32_t height) {
-    if (width == width_ && height == height_) return;
+void ReliefRenderer::resize(uint32_t width, uint32_t height, bool hdr) {
+    if (width == width_ && height == height_ && hdr == hdr_) return;
+    hdr_ = hdr;
+    const auto format = hdr ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
     ID3D11Device* d = device_.Get();
     constexpr UINT bind = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
     disp_ = make_texture(d, width, height, DXGI_FORMAT_R32_FLOAT, bind);
     held_ = make_texture(d, width, height, DXGI_FORMAT_R8_UNORM, bind);
     info_ = make_texture(d, width, height, DXGI_FORMAT_R8_UINT, bind);
-    near_ = make_texture(d, width, height, DXGI_FORMAT_R8G8B8A8_UNORM, bind);
-    own_ = make_texture(d, width, height, DXGI_FORMAT_R8G8B8A8_UNORM, bind);
+    near_ = make_texture(d, width, height, format, bind);
+    own_ = make_texture(d, width, height, format, bind);
     lent_ = make_texture(d, width, height, DXGI_FORMAT_R32_FLOAT, bind);
-    for (int i = 0; i < 2; ++i) eye_[i] = make_eye(d, width, height, eye_linear_[i]);
+    for (int i = 0; i < 2; ++i) eye_[i] = make_eye(d, width, height, eye_linear_[i], hdr);
     width_ = width;
     height_ = height;
 }
@@ -174,8 +182,11 @@ void ReliefRenderer::render(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* 
     const auto mark=[&](size_t i) { if (markers) ctx->End((*markers)[i].Get()); };
     uint32_t width, height, depth_width, depth_height;
     size_of(color, width, height);
-    if (width!=width_ || height!=height_) restart();
-    resize(width, height);
+    D3D11_SHADER_RESOURCE_VIEW_DESC view{};
+    color->GetDesc(&view);
+    const bool hdr = view.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+    if (width!=width_ || height!=height_ || hdr!=hdr_) restart();
+    resize(width, height, hdr);
     const uint32_t mask=settings.excluded_region;
     if((mask || settings.double_exclusion) &&
        (!settings.regional || !settings.bubbles || settings.fixed_point ||
@@ -219,7 +230,7 @@ void ReliefRenderer::render(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* 
     // Everything below reads the same depth: the screen plane, the surfaces and the
     // two eyes. A generated picture has no depth of its own to compare.
     if (settings.steady && original.acquired && original.id && std::isfinite(original.ms)) {
-        if (!steady_) steady_ = std::make_unique<SteadyDepth>(device_.Get(), library_);
+        prepare_steady();
         depth = steady_->process(ctx, depth, tracking_colour ? tracking_colour : color,
                                  layout.reversed, original.id, original.ms, mask);
     } else if (steady_) {

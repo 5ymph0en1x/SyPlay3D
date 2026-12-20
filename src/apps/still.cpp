@@ -75,7 +75,7 @@ int main(int argc, char** argv) try {
     if (files.size() != 2) {
         std::fprintf(stderr,
                      "sj3d_still <capture.sj3d> <picture.png> [--signal fp720|fp1080|"
-                     "tab1080|sbs1080|anaglyph]\n           [--relief 0.015] "
+                     "tab1080|sbs1080|fsbs|anaglyph]\n           [--relief 0.015] "
                      "[--convergence 0.025] [--follow] [--fixed-plane] [--hard-cut] [--fixed-point] [--warp]\n"
                      "           [--game Prey | --autocalibrate Prey] [--hud-depth 0] [--hud-in-relief] [--hud-mask file.png] [--raw-layers] [--no-markers] [--own-from 0.88 "
                      "--own-to 1]\n");

@@ -6,6 +6,31 @@
 #include <sr/world/display/display.h>
 #include <sr/sense/display/switchablehint.h>
 
+// Optional 1.x interface described by oneup03 (leiasr-integration A.11)
+// and SR-lib, SR.hpp (api_expansion). The public DX11 weaver in 1.36.2
+// exposes query<T> but omits this declaration. Keep the SDK name, virtual
+// base and method order confined to the vendor adapter.
+#if __has_include(<sr/weaver/IWeaverSettings.h>)
+#include <sr/weaver/IWeaverSettings.h>
+#else
+namespace SR {
+class IWeaverSettings1 : virtual IQueryInterface {
+protected:
+    IWeaverSettings1() = default;
+    virtual ~IWeaverSettings1() = default;
+public:
+    virtual void setContrast(float) = 0;
+    virtual float getContrast() const = 0;
+    virtual void setACTMode(WeaverACTMode) = 0;
+    virtual WeaverACTMode getACTMode() const = 0;
+    virtual void setCrosstalkStaticFactor(float) = 0;
+    virtual float getCrosstalkStaticFactor() const = 0;
+    virtual void setCrosstalkDynamicFactor(float) = 0;
+    virtual float getCrosstalkDynamicFactor() const = 0;
+};
+}
+#endif
+
 namespace {
 
 class NativeLeia final : public sj3d::LeiaDevice {
@@ -37,10 +62,10 @@ public:
         catch (...) { hint_ = nullptr; }
         const auto result = SR::CreateDX11Weaver(context_, ctx, window, &weaver_);
         if (result != WeaverErrorCode::WeaverSuccess || !weaver_) return false;
-        context_->initialize();
-        weaver_->setLatencyInFrames(1);
         // Both views bound to the weaver are UNORM containing encoded sRGB.
         weaver_->setShaderSRGBConversion(true, true);
+        context_->initialize();
+        weaver_->setLatencyInFrames(1);
         if (hint_) hint_->disable();
         return true;
     } catch (...) { return false; }
@@ -59,6 +84,24 @@ public:
         return true;
     } catch (...) { return false; }
 
+    bool read_panel(sj3d::LeiaPanel& values) noexcept override try {
+        auto* panel = weaver_->query<SR::IWeaverSettings1>();
+        if (!panel) return false;
+        values = {int(panel->getACTMode()), panel->getCrosstalkStaticFactor(),
+                  panel->getCrosstalkDynamicFactor(), panel->getContrast()};
+        return true;
+    } catch (...) { return false; }
+
+    bool write_panel(const sj3d::LeiaPanel& values) noexcept override try {
+        auto* panel = weaver_->query<SR::IWeaverSettings1>();
+        if (!panel) return false;
+        panel->setACTMode(WeaverACTMode(values.mode));
+        panel->setCrosstalkStaticFactor(values.fixed);
+        panel->setCrosstalkDynamicFactor(values.dynamic);
+        panel->setContrast(values.contrast);
+        return true;
+    } catch (...) { return false; }
+
     bool weave() noexcept override try {
         weaver_->weave();
         return true;
@@ -74,7 +117,7 @@ public:
 
 }  // namespace
 
-extern "C" __declspec(dllexport) sj3d::LeiaDevice* SyPlayOpenLeiaV1() noexcept {
+extern "C" __declspec(dllexport) sj3d::LeiaDevice* SyPlayOpenLeiaV2() noexcept {
     NativeLeia* device = nullptr;
     try {
         device = new NativeLeia;

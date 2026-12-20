@@ -105,6 +105,24 @@ TEST(layout_half_formats) {
     CHECK(layout_of(Signal::Sbs1080).width == 1920);
 }
 
+TEST(layout_full_sbs) {
+    Signal s{};
+    CHECK(parse_signal("fsbs", s) && s == Signal::FullSbs);
+    const auto& l = layout_of(s);
+    CHECK(l.width == 3840 && l.height == 1080 && l.millihz == 60000);
+    CHECK((l.eye[0] == Rect{0, 0, 1920, 1080}));
+    CHECK((l.eye[1] == Rect{1920, 0, 1920, 1080}));
+    CHECK((fit_content(l.eye[1], 4.0 / 3.0) == Rect{2160, 0, 1440, 1080}));
+}
+
+TEST(layout_full_sbs_desktop) {
+    const auto oled = desktop_sbs(2560, 1440);
+    CHECK((oled.eye[0] == Rect{0, 360, 1280, 720}));
+    CHECK((oled.eye[1] == Rect{1280, 360, 1280, 720}));
+    CHECK((desktop_sbs(3840, 1080).eye[1] == Rect{1920, 0, 1920, 1080}));
+    CHECK((desktop_sbs(5120, 1080).eye[1] == Rect{2880, 0, 1920, 1080}));
+}
+
 TEST(layout_names) {
     Signal s = Signal::Anaglyph;
     CHECK(parse_signal("tab1080", s) && s == Signal::Tab1080);

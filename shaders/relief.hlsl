@@ -497,8 +497,8 @@ void CS_Aim(uint3 id : SV_DispatchThreadID) {
 // No depth SRV is bound on the flat path. A reused slot may contain an
 // unrelated map (even invalid float data). Do not sample it in either eye.
 Texture2D<float4> FlatColour : register(t0);
-RWTexture2D<unorm float4> FlatLeft : register(u0);
-RWTexture2D<unorm float4> FlatRight : register(u1);
+RWTexture2D<float4> FlatLeft : register(u0);
+RWTexture2D<float4> FlatRight : register(u1);
 [numthreads(8, 8, 1)]
 void CS_Flat(uint3 id : SV_DispatchThreadID) {
     if (any(id.xy >= uint2(size))) return;
@@ -621,8 +621,8 @@ void CS_Disparity(uint3 id : SV_DispatchThreadID) {
 // ---- steps and matte ----------------------------------------------------------
 Texture2D<float> Disp : register(t0);
 Texture2D<float4> Colour : register(t1);
-RWTexture2D<unorm float4> NearOut : register(u0);   // near layer, its cover
-RWTexture2D<unorm float4> OwnOut : register(u1);    // the pixel's own layer, background slope code
+RWTexture2D<float4> NearOut : register(u0);   // near layer, its cover
+RWTexture2D<float4> OwnOut : register(u1);    // the pixel's own layer, background slope code
 RWTexture2D<uint> InfoOut : register(u2);
 RWTexture2D<float> LentOut : register(u3);          // see kLent
 
@@ -867,7 +867,7 @@ Texture2D<uint> Info : register(t1);
 Texture2D<float4> Near : register(t2);
 Texture2D<float4> Own : register(t3);
 Texture2D<float> Lent : register(t4);
-RWTexture2D<unorm float4> EyeOut : register(u0);   // a = 1 - share of invention
+RWTexture2D<float4> EyeOut : register(u0);   // a = 1 - share of invention
 
 static const float kNone = -1e9;
 
