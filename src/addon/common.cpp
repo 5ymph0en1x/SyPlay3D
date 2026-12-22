@@ -7,6 +7,8 @@
 #include <fstream>
 #include <mutex>
 
+#include "bridge/own_views.h"
+#include "bridge/wide_window.h"
 #include "bridge/protocol.h"
 
 extern "C" __declspec(dllexport) const char* NAME = "SyPlay3D";
@@ -139,15 +141,110 @@ void configure_capture(reshade::api::device*) {
     });
 }
 
+// A game started with -emulatestereo draws two views of its own, framed its own way.
+// The functions that place them are replaced once, so each view is an eye's whole
+// picture, of the size and as far apart as the engine asks; what was done is told to
+// it. Outside DllMain: the game's program is read through.
+static ViewsLink g_views;
+
+bool own_views_mode() {
+    static const bool on = started_with(GetCommandLineW(), L"-emulatestereo");
+    return on;
+}
+
+bool own_views_steps() {
+    ViewsBlock* const told = g_views.block();
+    return told && InterlockedExchange(&told->steps, 0) != 0;
+}
+
+void reframe_own_views(reshade::api::device*) {
+    guarded([] {
+        static std::once_flag once;
+        std::call_once(once, [] {
+            if (!own_views_mode()) return;
+            g_views.create(GetCurrentProcessId());
+            const StereoTable table = find_stereo_table(GetModuleHandleW(nullptr));
+            // Each for itself: one that is not recognised, or cannot be replaced, leaves
+            // the others as useful as they are.
+            LONG known = table.known();
+            if (known & kKnownRectangle && !RectangleHook::install(
+                    table.at(StereoTable::kRectangle), g_views.block()))
+                known &= ~kKnownRectangle;
+            if (known & kKnownSpacing && !SpacingHook::install(
+                    table.at(StereoTable::kSpacing), g_views.block()))
+                known &= ~kKnownSpacing;
+            const ViewsState state = ProjectionHook::install(table.projection(), g_views.block());
+            if (state != ViewsState::applied) known &= ~(kKnownFraming | kKnownShort);
+            if (ViewsBlock* told = g_views.block()) {
+                InterlockedExchange(&told->known, known);
+                InterlockedExchange(&told->state, LONG(state));
+            }
+            char text[200];
+            if (table.unreadable)
+                say(reshade::log::level::warning,
+                    "SyPlay3D: this game's program cannot be read through: nothing replaced");
+            std::snprintf(text, sizeof text, "SyPlay3D: stereo table %s at +%X: size %s, distance %s, "
+                          "framing %s", table.table ? "found" : "not found", table.table_rva,
+                          known & kKnownRectangle ? "yes" : "no", known & kKnownSpacing ? "yes" : "no",
+                          !(known & kKnownFraming) ? "no" : known & kKnownShort ? "short" : "long");
+            say(reshade::log::level::info, text);
+            switch (state) {
+                case ViewsState::applied:
+                    say(reshade::log::level::info,
+                        "SyPlay3D: the game's two views are framed as whole pictures");
+                    break;
+                case ViewsState::ambiguous:
+                    say(reshade::log::level::warning,
+                        "SyPlay3D: several framing functions in this game, none touched");
+                    break;
+                case ViewsState::refused:
+                    say(reshade::log::level::warning,
+                        "SyPlay3D: the game's framing function could not be replaced");
+                    break;
+                default:
+                    say(reshade::log::level::info,
+                        "SyPlay3D: no framing function of the known kind in this game");
+                    break;
+            }
+            // Drawn larger than its screen, its window is larger too: the pointer is
+            // carried across the whole of it.
+            if (MouseHook::install(GetModuleHandleW(nullptr), g_views.block()))
+                say(reshade::log::level::info,
+                    "SyPlay3D: the pointer is carried across a window larger than its screen");
+        });
+    });
+}
+
+// Views are drawn for the proportions of the game's picture.
+void own_views_picture(reshade::api::swapchain* chain, bool) {
+    guarded([&] {
+        if (!chain->get_back_buffer_count()) return;
+        const auto desc = chain->get_device()->get_resource_desc(chain->get_back_buffer(0));
+        ProjectionHook::picture(desc.texture.width, desc.texture.height);
+        MouseHook::window(static_cast<HWND>(chain->get_hwnd()));
+    });
+}
+
 }  // namespace sj3d
 
-BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
+BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID closing) {
     if (reason == DLL_PROCESS_ATTACH) {
         if (!reshade::register_addon(module)) return FALSE;
         reshade::register_event<reshade::addon_event::init_device>(sj3d::configure_capture);
+        reshade::register_event<reshade::addon_event::init_device>(sj3d::reframe_own_views);
+        reshade::register_event<reshade::addon_event::init_swapchain>(sj3d::own_views_picture);
         sj3d::register_d3d11();
         sj3d::register_d3d12();
     } else if (reason == DLL_PROCESS_DETACH) {
+        // Unloaded while the game goes on: its own functions back. At the game's end
+        // nothing is called any more, and nothing is touched.
+        if (!closing) {
+            sj3d::ProjectionHook::remove();
+            sj3d::RectangleHook::remove();
+            sj3d::SpacingHook::remove();
+            sj3d::MouseHook::remove();
+            if (sj3d::own_views_mode()) sj3d::wait_for_calls(200);
+        }
         reshade::unregister_addon(module);
     }
     return TRUE;

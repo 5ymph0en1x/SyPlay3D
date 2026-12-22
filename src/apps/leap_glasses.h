@@ -39,8 +39,17 @@ enum class LeapLack {
     MakersOwn,      // it runs its maker's firmware and needs preparation
     NoProgram,      // the emitter's image is not where it was said to be, or is damaged
     Taken,          // another program holds it
-    Broken          // it refuses its program, or no longer answers
+    Broken,         // it refuses its program, or no longer answers
+    Preparing       // SyPlayLeap is at work on it: it is left alone until that is over
 };
+
+// The emitter's image: the player's own, `captures`/leap/emitter.img, when there is one; else the one that came
+// with the program, `beside`/leap/emitter.img, there or not.
+std::filesystem::path leap_emitter(const std::filesystem::path& captures, const std::filesystem::path& beside);
+
+// SyPlayLeap (src/leap) holds a named mutex for as long as it works on a Leap. It must be the first to speak to
+// the loader it has just started: taken from under it, the loader could no longer tell it that all went well.
+bool leap_tool_at_work();
 
 // What is asked of the Leap. Each question takes a fraction of a millisecond.
 class LeapLink {
@@ -48,6 +57,7 @@ public:
     virtual ~LeapLink() = default;
     // Looks for the emitter, and starts it when the Leap waits for a program: what is
     // missing when it is not there. Seconds may pass; `stop` has it give up at once.
+    // A Leap that waits for a program while SyPlayLeap is at work is not touched.
     virtual LeapLack find(const std::atomic<bool>& stop) = 0;
     virtual bool read(LeapState& state) = 0;
     virtual bool send(const LeapBeat& beat) = 0;

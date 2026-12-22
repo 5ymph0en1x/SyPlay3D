@@ -1,5 +1,56 @@
 # Release notes
 
+## 0.6.0
+
+**Some games have had a second eye all along. We started asking.** SyPlay3D takes one picture and its depth, and builds two views. Most games still work that way. A good many Unreal Engine 5 games can draw a real view for each eye, provided somebody asks before they start.
+
+### When the game draws both eyes
+
+Experimental. On our own screen it looks very good indeed.
+
+- **Nothing to guess.** Behind a near object there is no gap to fill. The second camera simply saw what was there. Open **Relief**, choose **The game’s two eyes** and press **Play in 3D**. The launcher reads the game’s program without starting it and tells you whether it can.
+- **Who can.** Valor Mortis, Hellraiser: Revival, StarRupture, The Mound, Cronos, Guns of Eschaton, Directive 8020 and the Black Myth: Wukong benchmark carry the code. We have seen both views in the first three. We have read the other five, which is a different sport.
+- **How sharp.** **Light** gives each eye half the width of the usual picture. **Exact** asks for one drawn pixel per pixel shown. It unlocks once SyPlay3D has seen the interface come off by itself, which in Unreal means HDR on. **Maximum** draws the largest picture it can and sends the bill to your graphics card.
+- **One interface, two eyes.** The game draws its interface once, across both views. Left alone, one eye gets the health bar and the other gets the mission. In Direct3D 12, SyPlay3D takes the interface off and gives each eye all of it. StarRupture won’t let go of its own yet.
+- **It tells you what went wrong.** An upscaler can wipe the scenery from one eye. The other eye fills in and SyPlay3D says what to turn off. Title screens and films stay whole and flat.
+- **Neon in the right eye.** Unreal can draw a game’s depth blur wrong in its second view. The launcher offers to add one line to the game’s `Engine.ini`, asks once and takes the line back when you return to **Depth**.
+
+### When the game draws one
+
+- **Fewer trips back to flat.** If depth goes missing for a moment, SyPlay3D follows the surfaces it last measured, for 180 ms at most. The strength you chose stays the strength you see. After that, flat. We still prefer flat to wrong.
+- **Edges that hold on.** Dark dashes used to come loose from branches, blades and rooftops, mostly at dusk in HDR or with upscaling on. They now stay with whatever they were part of.
+- **A quest is not a road sign.** Both are text. Turn the camera and only one of them stays put. SyPlay3D now checks. The reading happens on your PC and no words are kept. **Ctrl+Alt+O** compares.
+
+### A new window
+
+- **Covers.** Your games are a grid of covers with four pages under it: **Library**, **Relief**, **Screen** and **Setup**. **Play in 3D** no longer moves around. **Manage** has retired.
+- **Where covers come from.** Steam’s own files on your PC. **Find them on Steam** sends the titles of the games without one, when you press it and at no other time.
+- **From the sofa.** Keyboard and controller both work the window. The controller has only been tested against a program pretending to be a controller. If you own a real one, you outrank it.
+- **ReShade 6.9.1** now runs **Compatibility** and **Capture only**. Standard stays on 6.8.0. A game prepared with 6.9.0 carries on until you choose **Setup → Update ReShade**.
+
+### The Leap Motion gets ready by itself
+
+0.4.0 asked for a prepared Leap Motion and left the preparing to you. **Prepare Leap Motion…** now does it in about ten seconds. Read the warning first. It is short and it means what it says. Unplug the Leap and it goes back to watching hands. Plug it in and SyPlay3D prepares it again.
+
+Only the 2013 controller with firmware 1.7.0 is accepted, and we proved this on a single one. `SHUTTER.md` has the details and the risk.
+
+### Install or upgrade
+
+1. Use Windows 10 or 11 x64, .NET Framework 4.8 and a single-player Direct3D 11 or 12 x64 game without anti-cheat.
+2. Extract the whole **SyPlay3D-0.6.0-win64.zip** into a fresh folder and open **SyPlay3D.exe**. Keep the **runtime** folder beside it.
+3. Press **Test 3D · 10 s**. The orange ball should be nearer than the blue one.
+4. A game prepared with 0.4.0 can play from its depth straight away. **The capture add-on has changed**, so close the game and choose **Setup → Update capture add-on** for everything else. The game’s two eyes insist on it. ReShade, its mode and your profiles stay in place.
+5. For a new game, close it and choose **Prepare game for 3D**. Recreate shortcuts if you moved the launcher.
+6. Turn off frame generation in the game. For the game’s two eyes, turn off DLSS, FSR and XeSS as well.
+
+### What we could check here
+
+Valor Mortis has been played in two eyes at every sharpness, including 2560 × 1440 per eye in **Exact**. Hellraiser shows both views with its interface whole once its upscaler is off. The depth blur line has been tried in Valor Mortis only, and a game may put its own value on top.
+
+Headsets, XR glasses and LeiaSR panels still need eyes other than ours. If you have some, tell us what you plugged in and which ball won.
+
+Thanks to [Open3DOLED](https://github.com/open3doled/open-3d-oled) for working out which order opens which eye, and to [leap-fw](https://github.com/sachmata/leap-fw) and [fx3lafw](https://github.com/zeldin/fx3lafw) for the way into the Leap.
+
 ## 0.4.0
 
 **Two eyes, a little more room.** The Sony projector is still here. It now has to share the glasses.

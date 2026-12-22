@@ -311,7 +311,7 @@ void BridgeProducer12::close() {
     searched_=recovered_=refused_=reported_tracking_=0;
     last_trial_=FollowMode::Off;
     last_keep_=search_blocked_=false;
-    forced_flat_=additional_=0;
+    forced_flat_=additional_=relayed_trials_=0;
     views_.Reset();
     copy_depth_.Reset();
     normal_ms_.Reset();
@@ -567,9 +567,20 @@ void BridgeProducer12::tidy() {
             }
             if (p.verified && p.follow==FollowMode::Watch) ++watched_;
             if (p.verified && p.follow==FollowMode::Search) ++searched_;
+            // A private trial has a current colour even when its depth
+            // proof fails. A successful one is still a normal measurement.
+            const bool fallback=trial && p.probe_only && !keep;
+            const bool relay=((p.info.relayed && p.flat) || fallback) &&
+                             inertia_requested() && p.receipt_generation==engine_generation();
+            if (relay && fallback) {
+                ++relayed_trials_;
+                p.info.relayed=true;
+                p.info.excluded_region=0;
+                p.info.double_exclusion=false;
+            }
             if(p.regional && receipt_trace_ && receipt_trace_->enabled() &&
                p.receipt_generation==engine_generation()) {
-                const char* disposition=p.probe_only && !keep ? "private" :
+                const char* disposition=relay ? "colour" : p.probe_only && !keep ? "private" :
                     p.flat || !p.verified || (trial && !keep) ? "flat" : partial ? "regional" : "full";
                 char detail[56];
                 std::snprintf(detail,sizeof detail,"%s copy %u gpu %u veto %x region %x",
@@ -586,9 +597,9 @@ void BridgeProducer12::tidy() {
                     receipt_trace_->tracking(p.receipt_token,"bubble-proof",detail);
                 }
             }
-            // A failed private confirmation stays private. A watch is flat.
-            hand_over(p.slot,p.probe_only && !keep ? 0 : p.value,p.info,
-                      p.flat || !p.verified || (trial && !keep),Extra::None);
+            // Never publish the trial depth on a failed confirmation.
+            hand_over(p.slot,p.probe_only && !keep && !relay ? 0 : p.value,p.info,
+                      relay || p.flat || !p.verified || (trial && !keep),Extra::None);
         }
         p.marker.Reset();
         p.expected=0;
@@ -767,6 +778,14 @@ Publish BridgeProducer12::publish(ID3D12CommandQueue* queue, const Picture& colo
     if (!engine_present()) return Publish::Idle;
 
     const bool across=depth_queue && depth_queue!=queue;
+    // A relayed slot can only carry current colour. A depth probe, if any,
+    // remains private. Never reuse this path to publish a conditional pair.
+    if (info.relayed && (!inertia_requested() || depth.resource || info.excluded_region ||
+        info.double_exclusion || watch.resource || follow!=FollowMode::Off ||
+        (!probe_only && (probe.token || across || extra_picture.resource)))) {
+        error_="invalid colour relay";
+        return Publish::Failed;
+    }
     const bool search_probe=follow==FollowMode::Search && probe.token;
     const bool watching=follow==FollowMode::Watch || (follow==FollowMode::Search && !probe.token);
     const bool maintaining=follow==FollowMode::Maintain || surface_trial(follow) || follow==FollowMode::Map;
@@ -800,7 +819,15 @@ Publish BridgeProducer12::publish(ID3D12CommandQueue* queue, const Picture& colo
     if (watching && !can_watch()) return Publish::Busy;
     // The shared timeline must never be signalled out of order when a menu,
     // a probe or a scene change switches the publishing queue.
-    if (across!=joining_ && completed<done_value_) return Publish::Busy;
+    // Between two cross-queue captures, a lone colour copy must not
+    // switch the shared fence to the game's queue. The private join
+    // waits for colour alone. Neither game queue waits on the other.
+    Pair* relay=nullptr;
+    if (joining_ && info.relayed && !probe_only && join_) {
+        for (auto& p:pairs_) if (!p.expected && p.done<=completed) { relay=&p; break; }
+        if (!relay) return Publish::Busy;
+    }
+    if (!relay && across!=joining_ && completed<done_value_) return Publish::Busy;
     if (across) {
         if (!source.resource || (probe.resource && probe.resource!=source.resource) ||
             extra_picture.resource || depth_queue->GetDesc().Type!=D3D12_COMMAND_LIST_TYPE_DIRECT ||
@@ -846,10 +873,10 @@ Publish BridgeProducer12::publish(ID3D12CommandQueue* queue, const Picture& colo
             shareable(d.Format) == DXGI_FORMAT_UNKNOWN)
             extra = {};
         else
-            extra_format = kind == Extra::Layer ? kLayerFormat : shareable(d.Format);
+            extra_format = is_layer(kind) ? kLayerFormat : shareable(d.Format);
     }
     // A layer is read by a shader, any other extra copied like the picture.
-    ID3D12Resource* const layer = kind == Extra::Layer ? extra.resource : nullptr;
+    ID3D12Resource* const layer = is_layer(kind) ? extra.resource : nullptr;
     const Picture twin = layer ? Picture{} : extra;
     const Shape shape{uint32_t(color_desc.Width), color_desc.Height,
                       ((probe_only && !maintaining) || watching) && shape_.depth_width ? shape_.depth_width : uint32_t(depth_desc.Width),
@@ -897,6 +924,7 @@ Publish BridgeProducer12::publish(ID3D12CommandQueue* queue, const Picture& colo
                       uint32_t(depth_desc.Width),depth_desc.Height,false,follow,stamp.expected};
     HRESULT hr=S_OK;
     frame.regional=regional && !split_depth;
+    if (relay) hr=relay->colour.record(device_.Get(),color,color_[index].Get());
     if (pair) {
         if (stamp.expected && !pair->receipt)
             hr=make_buffer(device_.Get(),D3D12_HEAP_TYPE_READBACK,kStampBytes,
@@ -921,7 +949,7 @@ Publish BridgeProducer12::publish(ID3D12CommandQueue* queue, const Picture& colo
         list_->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
     };
     Barriers barriers;
-    if (!pair) {
+    if (!pair && !relay) {
         barriers.add(color.resource, color.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
         barriers.add(depth.resource, depth.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
         barriers.add(twin.resource, twin.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -965,9 +993,21 @@ Publish BridgeProducer12::publish(ID3D12CommandQueue* queue, const Picture& colo
         list_->SetComputeRoot32BitConstant(1, constant, 0);
         list_->Dispatch((width + 7) / 8, (height + 7) / 8, 1);
     };
-    if (layer)
+    if (layer) {
+        // Left by the game for its pixel shaders only: lent to ours, and given back.
+        constexpr auto ours = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        const bool lent = extra.state != D3D12_RESOURCE_STATE_COMMON && !(extra.state & ours);
+        if (lent) {
+            barriers.add(layer, extra.state, ours);
+            barriers.record(list_.Get());
+        }
         compute(copy_layer_.Get(), 1, layer, plain_view(layer->GetDesc().Format),
                 extra_[index].Get(), empty_alpha > 0.5f, shape.width, shape.height);
+        if (lent) {
+            barriers.add(layer, ours, extra.state);
+            barriers.record(list_.Get());
+        }
+    }
     if (depth.resource) {
         auto* shader = depth_desc.SampleDesc.Count == 1 ? copy_depth_.Get()
                        : info.reversed_depth ? reversed_ms_.Get() : normal_ms_.Get();
@@ -979,7 +1019,7 @@ Publish BridgeProducer12::publish(ID3D12CommandQueue* queue, const Picture& colo
         pair || (depth.resource && probe.resource==depth.resource) ? snapshot.Get() : nullptr,across,
         info.color_space);
     bool observed=false;
-    if (signals_) {
+    if (signals_ && !(info.relayed && !probe_only)) {
         // Only read the snapshot already joined by this submission. A
         // different private local candidate has no readable copy here.
         const bool same=origin.resource && origin.token && (pair ||
@@ -1007,7 +1047,18 @@ Publish BridgeProducer12::publish(ID3D12CommandQueue* queue, const Picture& colo
     // Both lists and the consumer are closed before submitting anything.
     // The game's queues only signal. Neither can be blocked by SyPlay or
     // acquire a circular dependency on a future Present.
-    if (pair) {
+    if (relay) {
+        const auto ticket=turn.done;
+        hr=relay->colour.submit(queue,ticket);
+        if (SUCCEEDED(hr)) hr=join_->Wait(relay->colour.ready.Get(),ticket);
+        if (FAILED(hr)) {
+            sync_failed_=true;
+            fail("synchronizing relayed colour",hr);
+            return Publish::Failed;
+        }
+        queue=join_.Get();
+        relay->done=ticket;
+    } else if (pair) {
         const auto ticket=turn.done;
         pair->marker=stamp.buffer;
         hr=pair->depth.submit(depth_queue,ticket);
@@ -1031,7 +1082,7 @@ Publish BridgeProducer12::publish(ID3D12CommandQueue* queue, const Picture& colo
         fail("signalling completion of the capture",FAILED(hr) ? hr : finished);
         return Publish::Failed;
     }
-    joining_=across;
+    joining_=across || relay!=nullptr;
     if (sampled) survey_.submitted(turn.done);
     if (observed) signals_->submitted(turn.done);
     turn_ = (turn_ + 1) % kTurns;
@@ -1050,12 +1101,12 @@ Publish BridgeProducer12::publish(ID3D12CommandQueue* queue, const Picture& colo
         pair->probe_only=probe_only;
         pair->follow=follow;
         pair->sampled=sampled;
-    } else if (probe_only) {
+    } else if (probe_only && !info.relayed) {
         // A competing surface must never replace a good pair with a flat
         // frame. Keep the staging slot private until the GPU has finished.
         turn.private_slot=index;
     } else {
-        hand_over(index,value,info,!depth.resource,extra.resource ? kind : Extra::None);
+        hand_over(index,value,info,!depth.resource,extra.resource && !info.relayed ? kind : Extra::None);
     }
     return Publish::Done;
 }

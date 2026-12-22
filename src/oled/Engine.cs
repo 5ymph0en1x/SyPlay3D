@@ -176,6 +176,10 @@ namespace SyPlay.Oled {
             if(gone) lock(asked) asked.Remove(p.Id);
         }
 
+        // SyPlayLeap, which looks at the Leap and writes our program to it: its exit code and its last words.
+        // Never cut short: nothing here stops it.
+        public static KeyValuePair<int,string> AskLeap(string arguments) { return LeapTool.Run(arguments); }
+
         public void Start(string arguments) {
             if(Running) return;
             var read=new Tail(Files.Log,Files.PreviousLog);

@@ -9,6 +9,7 @@ using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Markup;
@@ -18,8 +19,8 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("SyPlay3D")]
 [assembly: AssemblyProduct("SyPlay3D")]
-[assembly: AssemblyVersion("0.4.0.0")]
-[assembly: AssemblyInformationalVersion("0.4.0")]
+[assembly: AssemblyVersion("0.6.0.0")]
+[assembly: AssemblyInformationalVersion("0.6.0")]
 
 namespace SyPlay {
     internal sealed partial class Launcher {
@@ -32,26 +33,29 @@ namespace SyPlay {
         List<Game> catalog=new List<Game>();
         ObservableCollection<Game> visibleGames=new ObservableCollection<Game>();
         Game game;
-        TextBox activeSearch;
         CancellationTokenSource scan;
         readonly bool preview;
         readonly Func<string,bool> confirm;
         Check check;
         bool canPause,diagnosticUpdate;
+        bool runtimeUpdate;             // the game has the ReShade of an earlier SyPlay3D
         CaptureMode? installedMode;
         bool freshModes;
         StartupHistory startup=new StartupHistory();
         bool Paused { get { return check==Check.RuntimePaused || check==Check.CapturePaused; } }
-        bool loading, closing, missing;
+        bool loading, closing, missing, wasMaximized;
         bool direct;
         Session session;
         readonly PackingPolicy packing;
         bool restoring, attempted;
         int displayEvent;
+        bool focusCovers;               // the first list has come: the keyboard goes to the game chosen
         string calibrationSummary;
         bool calibrationSuccess;
         bool interpolationUnavailable;
         string lastIssue="";
+        // The checks put a file of their own, before anything else.
+        internal static string LibraryFile=AppFiles.Library;
         public static Window LoadView() {
             using (var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream("Launcher.xaml"))
                 return (Window)XamlReader.Load(stream);
@@ -67,7 +71,6 @@ namespace SyPlay {
         static Visibility Show(bool yes) { return yes ? Visibility.Visible : Visibility.Collapsed; }
         bool Ready { get { return check==Check.Installed || check==Check.Legacy; } }
         internal bool Scanning { get { return scan!=null; } }
-        ComboBox Picker { get { return Find<ComboBox>("Games"); } }
         bool Blocked { get { return game!=null && !game.Eligible; } }
         bool Review { get { return game!=null && game.Eligible && !game.Official && !Games.Same(prefs.ReviewedExe,game.Exe); } }
         bool Retraining { get { return game!=null && game.Local && game.Eligible && prefs.AutoCalibrate &&
@@ -83,7 +86,6 @@ namespace SyPlay {
             prefs=new Preferences{Language=lib.Language};
             View=LoadView();
             Text("ReleaseVersion").Text=Version;
-            View.MaxHeight=SystemParameters.WorkArea.Height;
             Find<Slider>("Strength").ValueChanged+=(s,e)=>{
                 if(!loading) { prefs.Strength=(int)Find<Slider>("Strength").Value; Amount(); }
             };
@@ -94,14 +96,8 @@ namespace SyPlay {
                 prefs.AutoCalibrate=autoCalibrate.IsChecked==true;
                 if(!prefs.AutoCalibrate) prefs.RetrainExe=null;
                 if(game!=null) Describe(game);
+                ShowLibrary();
             };
-            On("LocalBadge",()=>{
-                var button=B("LocalBadge");
-                if(button.ContextMenu==null || !button.IsEnabled) return;
-                button.ContextMenu.PlacementTarget=button;
-                button.ContextMenu.Placement=System.Windows.Controls.Primitives.PlacementMode.Bottom;
-                button.ContextMenu.IsOpen=true;
-            });
             Target.SelectionChanged+=(s,e)=>{ if(!loading) Choose(""); };
             Mode.SelectionChanged+=(s,e)=>{
                 if(loading) return;
@@ -113,108 +109,40 @@ namespace SyPlay {
                 if(!Mode.IsDropDownOpen) PrepareFormatMenu(Keyboard.Modifiers);
             };
             Mode.DropDownClosed+=(s,e)=>PrepareFormatMenu(ModifierKeys.None);
-            Picker.SelectionChanged+=(s,e)=>{
-                var selected=Picker.SelectedItem as Game;
-                if(!loading && selected!=null && selected!=game) Run(()=>SelectGame(selected));
-            };
-            Picker.AddHandler(Button.ClickEvent,new RoutedEventHandler((s,e)=>{
-                var button=e.OriginalSource as Button;
-                if(button==null || button.Name!="HideGame") return;
-                e.Handled=true;
-                var row=button.DataContext as Game;
-                Run(()=>SetHidden(row,true));
-            }));
-            Picker.DropDownOpened+=(s,e)=>{
-                SetupSearch();
-                View.Dispatcher.BeginInvoke(new Action(()=>{if(Picker.IsDropDownOpen) activeSearch.Focus();}));
-            };
-            Picker.DropDownClosed+=(s,e)=>{
-                if(activeSearch!=null) activeSearch.Clear();
-                Picker.SelectedItem=game;
-            };
+            BindLibrary();
             On("Lang",()=>{ lib.Language=prefs.Language=Fr?"en":"fr"; Refresh(); });
-            On("Refresh",()=>Scan(null));
-            On("Browse",()=>Browse());
-            On("Manage",Manage);
             On("Fix",Fix);
             On("Shortcut",Shortcut);
             On("Report",Report);
             On("Remove",Remove);
             BindGlasses();
             BindLeia();
+            BindEyes();
+            BindManage();
             On("Demo",()=>Start(true));
             On("Play",()=>{ if (session==null) Start(false); else session.Stop(); });
             View.Closing+=(s,e)=>{
+                if(LeapKeepsOpen()) { e.Cancel=true; return; }
                 if (session!=null) {
                     e.Cancel=true;
                     closing=true;
                     session.Stop();
                 } else {
                     if(scan!=null) scan.Cancel();
-                    if(!preview && View.IsLoaded) Run(Save);
+                    if(!preview && View.IsLoaded) { KeepFrame(); Run(Save); }
                 }
             };
             if(initial!=null) Populate(initial,null,null);
             else Refresh(false);
         }
-        void Save() { lib.Save(AppFiles.Library); }
+        void Save() { lib.Save(LibraryFile); }
 
-        void SetupSearch() {
-            Picker.ApplyTemplate();
-            var filter=(TextBox)Picker.Template.FindName("Filter",Picker);
-            var hint=(TextBlock)Picker.Template.FindName("SearchHint",Picker);
-            var empty=(TextBlock)Picker.Template.FindName("NoMatch",Picker);
-            empty.Text=T("No matching games");
-            hint.Text=T("Search games or AppIDs…");
-            if(filter==activeSearch) return;
-            activeSearch=filter;
-            filter.TextChanged+=(s,e)=>{
-                string query=filter.Text.Trim();
-                loading=true;
-                try {
-                    Picker.Items.Filter=query.Length==0?null:new Predicate<object>(item=>{
-                        var g=(Game)item;
-                        return (g.Title+" "+g.SteamId+" "+Path.GetFileName(g.Exe)).IndexOf(query,
-                            StringComparison.CurrentCultureIgnoreCase)>=0;
-                    });
-                    hint.Visibility=Show(filter.Text.Length==0);
-                    UpdateSearchResult();
-                } finally { loading=false; }
-            };
-            filter.PreviewKeyDown+=(s,e)=>{
-                if(e.Key==Key.Escape) { Picker.IsDropDownOpen=false; e.Handled=true; }
-                if(e.Key==Key.Enter && Picker.Items.Count>0) {
-                    Picker.SelectedIndex=0;
-                    Picker.IsDropDownOpen=false;
-                    e.Handled=true;
-                }
-            };
-        }
-        void UpdateSearchResult() {
-            var empty=(TextBlock)Picker.Template.FindName("NoMatch",Picker);
-            empty.Visibility=Show(Picker.Items.Count==0);
-        }
         void Describe(Game item) {
             Preferences saved;
             bool enabled=lib.Profiles.TryGetValue(item.Key,out saved) && saved!=null ?
                 saved.AutoCalibrate : !item.Official;
             item.Describe(Fr,enabled);
-            if(item==game) {
-                Picker.ToolTip=item.Tip;
-                var badge=B("LocalBadge");
-                badge.Visibility=Show(item.Local && !item.Official);
-                badge.Content=Retraining?"Local  ↻":"Local  ▾";
-                badge.ToolTip=item.Tip+"\n"+(Retraining ?
-                    T("Retraining scheduled for the next game session.") :
-                    T("Click to retrain."));
-                badge.IsEnabled=!Scanning;
-                badge.ContextMenu=null;
-                if(item.Local && !item.Official) {
-                    var menu=new ContextMenu();
-                    menu.Items.Add(RetrainItem());
-                    badge.ContextMenu=menu;
-                }
-            }
+            if(item==game) ShowGameLine();
         }
         void ReadProfiles() {
             // v1 profiles are named after the executable. Do not assign a generic
@@ -225,35 +153,39 @@ namespace SyPlay {
             }
         }
         void ShowLibrary() {
-            SetupSearch();
-            Picker.ToolTip=null;
-            B("LocalBadge").Visibility=Visibility.Collapsed;
             foreach(var item in catalog) Describe(item);
-            Text("Store").Text=Scanning?T("SCANNING LIBRARIES…"):
-                String.Format(T("GAME LIBRARY   /   {0} GAME{1}"),visibleGames.Count,visibleGames.Count==1?"":T("S"));
-            Text("EmptyLibrary").Text=Scanning?T("Finding games…"):
-                catalog.Count>0?T("All games are hidden"):T("Add a game folder");
-            Text("EmptyLibrary").Visibility=Show(game==null);
+            Text("Store").Text=Scanning || visibleGames.Count==0 ? "" : visibleGames.Count==1 ? T("1 game") : String.Format(T("{0} games"),visibleGames.Count);
+            Text("SearchHint").Text=T("Search…");
+            AutomationProperties.SetName(Search,T("Search games or AppIDs"));
+            AutomationProperties.SetName(Picker,T("Library"));
+            if(Search.ContextMenu==null || !Object.Equals(Search.ContextMenu.Tag,Fr)) Search.ContextMenu=EditMenu(Search);
             Picker.IsEnabled=!Scanning && visibleGames.Count>0;
-            B("Browse").Content=T("+  Add folder");
-            B("Manage").IsEnabled=!Scanning && (lib.Folders.Count>0 || lib.GameFolders.Count>0 ||
-                catalog.Count>visibleGames.Count || game!=null && game.Eligible);
-            B("Manage").Content=T("Manage  ▾");
-            Find<CheckBox>("Markers").Visibility=Show(game!=null && game.Cyberpunk);
-            Find<CheckBox>("AutoCalibrate").IsEnabled=game!=null && game.Eligible;
+            B("Browse").Content=T("Add a folder");
+            B("Refresh").ToolTip=T("Look for games again (F5)");
+            AutomationProperties.SetName(B("Refresh"),T("Look for games again (F5)"));
+            B("Refresh").IsEnabled=!Scanning;
+            Find<Border>("MarkersPane").Visibility=Show(game!=null && game.Cyberpunk);
             loading=true;
             try {
-                Picker.ItemsSource=visibleGames;
-                Picker.SelectedItem=game;
+                if(Picker.ItemsSource!=visibleGames) Picker.ItemsSource=visibleGames;
+                Picker.SelectedItem=game!=null && Picker.Items.Contains(game) ? game : null;
                 Find<Slider>("Strength").Value=prefs.Strength;
                 Find<CheckBox>("Markers").IsChecked=prefs.Markers;
                 Find<CheckBox>("AutoCalibrate").IsChecked=prefs.AutoCalibrate;
             } finally { loading=false; }
+            Picker.ContextMenu=CoverMenu();
+            ShowEmpty();
+            ShowTools();
+            LoadCovers();
+            ShowCovers();
+            ShowHero();
             Amount();
+            ShowManage();
         }
         void SelectGame(Game selected) {
             game=selected;
             prefs=game==null?new Preferences{Language=lib.Language}:lib.For(game,prefs);
+            ForgetEyes();
             ShowLibrary();
             loading=true;
             try {
@@ -266,7 +198,7 @@ namespace SyPlay {
             return new ObservableCollection<Game>(catalog.Where(g=>!hidden.Contains(g.Key)));
         }
         void SetHidden(Game row,bool hide) {
-            if(Scanning || session!=null || !Find<Border>("LibraryPane").IsEnabled ||
+            if(Scanning || session!=null || !Pages.IsEnabled ||
                row==null || !catalog.Contains(row) || visibleGames.Contains(row)!=hide) return;
             var next=hide?game:row;
             if(hide && row==game) {
@@ -293,10 +225,13 @@ namespace SyPlay {
             } finally { loading=false; }
             if(next!=game) SelectGame(next);
             else ShowLibrary();
-            if(visibleGames.Count==0) Picker.IsDropDownOpen=false;
-            UpdateSearchResult();
         }
         void Populate(List<Game> items,string requested,string added,List<Output> outputs=null) {
+            // The pictures already read serve again.
+            foreach(var entry in items) {
+                var known=catalog.FirstOrDefault(g=>g.Key==entry.Key);
+                if(known!=null && known!=entry && known.Painting!=null) { entry.Asked=true; entry.Painting=known.Painting; }
+            }
             catalog=items;
             foreach(var entry in items) {
                 Preferences saved;
@@ -319,14 +254,21 @@ namespace SyPlay {
             bool notFound=selected==null && (added!=null || requested!=null);
             game=selected ?? visibleGames.FirstOrDefault(g=>g.Key==lib.Selected) ?? visibleGames.FirstOrDefault();
             prefs=game==null?new Preferences{Language=lib.Language}:lib.For(game,prefs);
+            ForgetEyes();
             Refresh(true,outputs);
+            if(focusCovers) { focusCovers=false; FocusPage(); }
             if(notFound) Status(requested==null ?
                 T("No game found in this folder."):
                 T("The game for this shortcut is missing."),false);
             else if(requested!=null && !preview && !startup.Repeated) {
-                Start(false);
-                direct=session!=null;
+                // In Automatic the way is known once the game's program has been read.
+                if(ReliefRoute.Of(prefs)==ReliefRoute.Auto && AnswerExpected) startWhenRead=true;
+                else StartDirect();
             }
+        }
+        void StartDirect() {
+            Start(false);
+            direct=session!=null;
         }
         // A driver timing trial emits its own display notifications. Coalesce
         // cable changes and ignore changes during a trial or a game.
@@ -382,6 +324,7 @@ namespace SyPlay {
                 scan=null;
                 if(displaysOnly) Refresh(true,outputs);
                 else Populate(items,repair==0?requested:null,added,outputs);
+                if(displaysOnly && repair==0) StartRead();
                 if(repair!=0) {
                     lastIssue="Frame packing recovery "+repair;
                     Status(repair==9?T("Check the projector’s desktop mode before playing."):
@@ -404,10 +347,6 @@ namespace SyPlay {
                 Status(T("Action failed. ")+ex.Message,false);
             }
         }
-        void Amount() {
-            Text("Amount").Text=(prefs.Strength/10.0).ToString("0.0",
-                CultureInfo.GetCultureInfo(T("en-US")))+" %";
-        }
         string gameFgNotice,baseStatus="";
         bool gameFgLoss,baseOk;
         internal void ShowGameFrameGen(string phase) {
@@ -427,8 +366,15 @@ namespace SyPlay {
         void Status(string msg,bool ok) {
             baseStatus=msg;
             baseOk=ok;
+            // Whatever else is said while the Leap Motion is written to, that comes first.
+            string writing=T(LeapWriting);
+            if(leapWriting && msg!=writing) msg=writing+"\n"+msg;
             if(gameFgNotice!=null) {
                 msg+="\n"+gameFgNotice;
+                ok=false;
+            }
+            if(EyesNotice!=null) {
+                msg+="\n"+T(EyesNotice);
                 ok=false;
             }
             Text("State").Text=msg;
@@ -440,17 +386,13 @@ namespace SyPlay {
             B("Lang").Content=T("Français");
             TranslateGlasses();
             ShowLibrary();
-            Text("TargetLabel").Text=T("Output display");
+            Text("TargetLabel").Text=T("Screen");
             Text("ModeLabel").Text=T("3D format");
-            Text("DepthLabel").Text=T("Stereo depth");
-            Find<CheckBox>("Markers").Content=T("Objectives in the scene");
-            Find<CheckBox>("AutoCalibrate").ToolTip=T("Use the learned profile or analyse gameplay in the background. Uncheck to restore the supplied profile.");
+            Text("OutputLabel").Text=T("Where this game is shown");
+            Text("DepthLabel").Text=T("Relief");
+            AutomationProperties.SetName(Find<Slider>("Strength"),T("Strength of the relief"));
             B("Play").Content=T("Play in 3D");
             B("Demo").Content=T("Test 3D · 10 s");
-            B("Refresh").Content=T("Refresh");
-            B("Shortcut").Content=T("Create desktop shortcut");
-            B("Report").Content=T("Export diagnostics");
-            B("Remove").Content=T("Remove 3D");
             Amount();
             if(!readDisplays) {
                 missing=true;
@@ -512,6 +454,7 @@ namespace SyPlay {
             }
             ShowOutput();
             ShowLeia();
+            ShowOutputWords();
             Text("Hint").Text=missing?T("Choose an available display and format."):
                 prefs.Format=="anaglyph"?T("Red and cyan glasses. Desktop mode stays unchanged."):
                 prefs.Format=="fsbs"?T("Capture the 3840 × 1080 window in Full-SBS. Ctrl+Alt+End stops 3D."):
@@ -524,6 +467,7 @@ namespace SyPlay {
                 prefs.Format.StartsWith("fp")?T("Automatic 3D on a compatible projector."):
                 T("Select the matching 3D format on the TV or projector.");
             Inspect();
+            if(GlassesSelected && session==null) CheckLeap();
         }
         StartupHistory History(bool report=false) {
             if(preview || game==null || !game.Eligible || catalog.Count(g=>g.Eligible &&
@@ -531,12 +475,19 @@ namespace SyPlay {
             return StartupHistory.Read(AppFiles.Log,game.Exe,report);
         }
         void Inspect() {
+            InspectGame();
+            ShowManage();
+        }
+        void InspectGame() {
             bool complete=AppFiles.Complete();
             B("CalibrateGlasses").IsEnabled=AppFiles.RendererReady() && !Scanning && !missing && session==null;
             B("Play").Visibility=Visibility.Visible;
             B("Play").IsEnabled=B("Shortcut").IsEnabled=false;
-            B("Remove").Visibility=B("Fix").Visibility=Visibility.Collapsed;
-            canPause=diagnosticUpdate=false;
+            B("Fix").Visibility=Find<Border>("RemovePane").Visibility=Visibility.Collapsed;
+            B("RetryEyes").Visibility=Visibility.Collapsed;
+            B("RetryEyes").Content=T("Try the two eyes again");
+            eyesHeld=null;
+            canPause=diagnosticUpdate=eyesOutdated=runtimeUpdate=false;
             installedMode=null;
             freshModes=false;
             startup=new StartupHistory();
@@ -554,14 +505,19 @@ namespace SyPlay {
                 return;
             }
             string issue="";
+            bool outdated=false;
             if(game!=null) {
+                MeetGame();
                 try {
                     check=preview?Check.Legacy:Addon.Inspect(game.Exe,out issue);
                     if(!preview && check!=Check.MissingGame) {
                         var owned=Addon.Owned(Path.GetDirectoryName(game.Exe));
-                        B("Remove").Visibility=Show(owned!=null);
+                        // A line added to the game's settings can be taken back, even alone.
+                        Find<Border>("RemovePane").Visibility=Show(owned!=null || prefs.Views.Wrote);
                         canPause=check==Check.Installed && owned!=null && owned.CanPause;
                         diagnosticUpdate=check==Check.Installed && owned!=null && owned.DiagnosticUpdate;
+                        runtimeUpdate=check==Check.Installed && owned!=null && owned.RuntimeOutdated;
+                        outdated=check==Check.Installed && owned!=null && owned.Outdated;
                         if((Ready || Paused || check==Check.Update) && owned!=null) installedMode=owned.Mode;
                         freshModes=check==Check.MissingReShade && Addon.CanChooseOnInstall(game.Exe);
                     }
@@ -593,6 +549,15 @@ namespace SyPlay {
                         T("ReShade is ready. Only the capture add-on will be added."),false);
                 return;
             }
+            // Depth and the capture of an earlier SyPlay3D go together. The two eyes need this one.
+            if(Ready && outdated && ReliefRoute.TwoEyes(prefs)) {
+                eyesOutdated=true;
+                B("Play").Visibility=Visibility.Collapsed;
+                B("Fix").Visibility=Visibility.Visible;
+                B("Fix").Content=T("Update capture add-on");
+                Status(T("The game's two eyes need the current capture add-on."),false);
+                return;
+            }
             B("Play").IsEnabled=B("Shortcut").IsEnabled=!missing && Ready;
             if(Ready && !missing) {
                 startup=History();
@@ -600,7 +565,7 @@ namespace SyPlay {
                     B("Play").Content=T("Retry in 3D");
                     B("Shortcut").IsEnabled=false;
                     Status(T("The feed stalled on previous launches. ")+
-                        (installedMode.HasValue?T("Manage → ReShade mode · ")+ModeName(installedMode.Value):
+                        (installedMode.HasValue?String.Format(T("Try another ReShade mode in Setup. Now: {0}."),ModeName(installedMode.Value)):
                                   T("Export diagnostics before retrying.")),false);
                     return;
                 }
@@ -608,7 +573,7 @@ namespace SyPlay {
             string message;
             switch(check) {
                 case Check.MissingGame:
-                    message=game==null && catalog.Count>0?T("Choose Manage → Hidden games to show a game again."):
+                    message=game==null && catalog.Count>0?T("Every game is hidden. The library brings them back."):
                         T("Add a folder or choose an installed game."); break;
                 case Check.BadSource:
                     message=issue+T(" is missing or incompatible in SyPlay3D. Extract the package again."); break;
@@ -618,8 +583,16 @@ namespace SyPlay {
                     message=T("Conflict with ")+issue+T(". No files overwritten."); break;
                 default:
                     message=missing?T("Saved display or mode unavailable."):
-                        T("Ready to play in 3D")+
-                        (installedMode.HasValue && installedMode!=CaptureMode.Standard?" · "+ModeName(installedMode.Value):""); break;
+                        T(ReliefRoute.TwoEyes(prefs) ? "Ready to play in 3D, with the game's own two eyes" : "Ready to play in 3D")+
+                        (diagnosticUpdate?"\n"+T("An update of the capture waits in Setup."):runtimeUpdate?"\n"+T("An update of ReShade waits in Setup."):""); break;
+            }
+            if(Ready && !missing) {
+                if(ReliefRoute.Of(prefs)==ReliefRoute.Auto && AnswerExpected) {
+                    B("Play").IsEnabled=B("Shortcut").IsEnabled=false;
+                    Status(T(EyesReading),true);
+                    return;
+                }
+                HoldEyes();
             }
             if(Ready && !missing && !preview && GameFrameGen.Configured(game.Exe,
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData))) {
@@ -650,151 +623,46 @@ namespace SyPlay {
                 Scan(null,dir);
             }
         }
-        MenuItem RetrainItem() {
-            var selected=game;
-            string exe=selected.Exe;
-            bool cancel=Retraining;
-            var item=new MenuItem{Header=cancel ? T("Cancel retraining") :
-                T("Retrain"),ToolTip=T("The current profile is kept until the new analysis succeeds.")};
-            item.Click+=(s,e)=>Run(()=>{
-                if(Scanning || session!=null || selected!=game || !Games.Same(exe,game.Exe) ||
-                    !Find<Border>("LibraryPane").IsEnabled || !game.Eligible || Retraining!=cancel) return;
-                ReadProfiles();
-                if(!game.Local) {
-                    Describe(game);
-                    Status(T("Local profile unavailable."),false);
-                    return;
-                }
-                string previous=prefs.RetrainExe;
-                bool enabled=prefs.AutoCalibrate;
-                prefs.RetrainExe=cancel?null:exe;
-                prefs.AutoCalibrate=true;
-                try { if(!preview) Save(); }
-                catch { prefs.RetrainExe=previous; prefs.AutoCalibrate=enabled; throw; }
-                Find<CheckBox>("AutoCalibrate").IsChecked=true;
+        // `cancel`: what the button said when it was pressed.
+        void Retrain(Game selected,bool cancel) {
+            if(Scanning || session!=null || selected==null || selected!=game ||
+                !Pages.IsEnabled || !game.Eligible || Retraining!=cancel) return;
+            ReadProfiles();
+            if(!game.Local) {
                 Describe(game);
-                Status(cancel ? T("Retraining cancelled. Local profile kept.") :
-                    T("Retraining next time you play. Your profile is kept until it succeeds."),true);
-            });
-            return item;
+                ShowManage();
+                Status(T("Local profile unavailable."),false);
+                return;
+            }
+            string previous=prefs.RetrainExe;
+            bool enabled=prefs.AutoCalibrate;
+            prefs.RetrainExe=cancel?null:game.Exe;
+            prefs.AutoCalibrate=true;
+            try { if(!preview) Save(); }
+            catch { prefs.RetrainExe=previous; prefs.AutoCalibrate=enabled; throw; }
+            Find<CheckBox>("AutoCalibrate").IsChecked=true;
+            Describe(game);
+            ShowManage();
+            Status(cancel ? T("Retraining cancelled. Local profile kept.") :
+                T("Retraining next time you play. Your profile is kept until it succeeds."),true);
         }
         string ModeName(CaptureMode mode) {
             if(mode==CaptureMode.Compatibility) return T("Compatibility");
             if(mode==CaptureMode.CaptureOnly) return T("Capture only");
             return "Standard";
         }
+        static string ModeVersion(CaptureMode mode) { return mode==CaptureMode.Standard?"6.8.0":ReShadeNews.Shipped; }
+        string ModeEffect(CaptureMode mode) {
+            return T(mode==CaptureMode.CaptureOnly?"Capture stays active with ReShade effects disabled.":
+                "Capture and the ReShade effects runtime are active.");
+        }
         string ModeDescription(CaptureMode mode) {
-            string version=mode==CaptureMode.Standard?"6.8.0":"6.9.0";
-            return ModeName(mode)+" · ReShade "+version+(mode==CaptureMode.CaptureOnly?
-                T("\nCapture stays active with ReShade effects disabled."):
-                T("\nCapture and the ReShade effects runtime are active."));
+            return ModeName(mode)+" · ReShade "+ModeVersion(mode)+"\n"+ModeEffect(mode);
         }
         CaptureMode DefaultMode { get { return freshModes ? prefs.WorkingMode??CaptureMode.Standard : CaptureMode.Standard; } }
-        MenuItem ModeMenu() {
-            var menu=new MenuItem{Header=T("ReShade mode")};
-            var selected=game;
-            string exe=game.Exe;
-            var current=installedMode;
-            foreach(CaptureMode mode in Enum.GetValues(typeof(CaptureMode))) {
-                var item=new MenuItem{Tag=mode,Header=ModeName(mode)+
-                    (prefs.WorkingMode==mode?T(" · Remembered"):""),
-                    IsChecked=(current??DefaultMode)==mode,ToolTip=ModeDescription(mode)};
-                item.Click+=(s,e)=>Run(()=>{
-                    if(game!=selected || !Games.Same(game.Exe,exe)) return;
-                    if(current.HasValue) ChangeMode(current.Value,mode);
-                    else Prepare(mode);
-                });
-                menu.Items.Add(item);
-            }
-            return menu;
-        }
-        internal ContextMenu ManagementMenu() {
-            var menu=new ContextMenu();
-            if(game!=null && game.Eligible) {
-                var files=new MenuItem{Header=T("Game executable")};
-                foreach(var path in game.Choices) {
-                    var item=new MenuItem{Header=path.Substring(game.Root.Length+1),IsChecked=Games.Same(game.Exe,path)};
-                    item.Click+=(s,e)=>Run(()=>{
-                        game.Exe=path;
-                        ReadProfiles();
-                        SelectGame(game);
-                    });
-                    files.Items.Add(item);
-                }
-                menu.Items.Add(files);
-                if(installedMode.HasValue || freshModes) menu.Items.Add(ModeMenu());
-                if(diagnosticUpdate) {
-                    var update=new MenuItem{Header=T("Update capture add-on"),
-                        ToolTip=T("Preserve and synchronize depth across DirectX 12 queues.")};
-                    update.Click+=(s,e)=>UpdateDiagnostics();
-                    menu.Items.Add(update);
-                }
-                if(canPause) {
-                    var diagnostics=new MenuItem{Header=T("Startup diagnostics")};
-                    var off=new MenuItem{Header=T("Pause ReShade and SyPlay3D")};
-                    var sensor=new MenuItem{Header=T("Pause capture only")};
-                    off.Click+=(s,e)=>ChangePause(Check.RuntimePaused);
-                    sensor.Click+=(s,e)=>ChangePause(Check.CapturePaused);
-                    diagnostics.Items.Add(off);
-                    diagnostics.Items.Add(sensor);
-                    menu.Items.Add(diagnostics);
-                }
-                // Official titles retain their approved badge even with a local override.
-                if(game.Local && game.Official) menu.Items.Add(RetrainItem());
-                bool driver=File.Exists(Path.Combine(Environment.SystemDirectory,"nvofapi64.dll"));
-                var interpolation=new MenuItem {
-                    Header=T("NVIDIA 3D interpolation · beta"),
-                    IsCheckable=true,IsChecked=prefs.FrameGeneration,
-                    IsEnabled=prefs.Format!="sequential" && (driver || prefs.FrameGeneration),
-                    ToolTip=driver?
-                        T("Uses NVIDIA Optical Flow when timing allows. May add latency and artifacts. Turn off in-game frame generation."):
-                        T("NVIDIA Optical Flow driver not found.")
-                };
-                ToolTipService.SetShowOnDisabled(interpolation,true);
-                var selected=prefs;
-                interpolation.Click+=(s,e)=>selected.FrameGeneration=interpolation.IsChecked;
-                menu.Items.Add(interpolation);
-            }
-            int hiddenCount=catalog.Count-visibleGames.Count;
-            if((hiddenCount>0 || lib.Folders.Count>0 || lib.GameFolders.Count>0) && menu.Items.Count>0)
-                menu.Items.Add(new Separator());
-            if(hiddenCount>0) {
-                var hidden=new MenuItem{Header=String.Format(T("Hidden games ({0})"),hiddenCount)};
-                foreach(var entry in catalog.Except(visibleGames)) {
-                    var restore=new MenuItem{Header=entry.Title.Replace("_","__"),
-                        ToolTip=T("Show this game in the library again.")+"\n"+entry.Root};
-                    restore.Click+=(s,e)=>Run(()=>SetHidden(entry,false));
-                    hidden.Items.Add(restore);
-                }
-                menu.Items.Add(hidden);
-            }
-            if(lib.Folders.Count>0 || lib.GameFolders.Count>0) {
-                var folders=new MenuItem{Header=T("Remove folder")};
-                foreach(var path in lib.Folders.Concat(lib.GameFolders)) {
-                    var remove=new MenuItem{Header=path.Replace("_","__"),
-                        ToolTip=T("Stop scanning this folder. Files and settings are kept. Steam libraries may still be detected automatically.")};
-                    remove.Click+=(s,e)=>Run(()=>{
-                        lib.Folders.Remove(path);
-                        lib.GameFolders.Remove(path);
-                        if(!preview) Save();
-                        Scan(null);
-                    });
-                    folders.Items.Add(remove);
-                }
-                menu.Items.Add(folders);
-            }
-            return menu;
-        }
-        void Manage() {
-            var menu=ManagementMenu();
-            menu.PlacementTarget=B("Manage");
-            menu.Placement=System.Windows.Controls.Primitives.PlacementMode.Bottom;
-            menu.IsOpen=true;
-        }
         bool Confirm(string msg) {
             if(confirm!=null) return confirm(msg);
-            return MessageBox.Show(View,msg,"SyPlay3D",MessageBoxButton.YesNo,MessageBoxImage.Question,
-                MessageBoxResult.No)==MessageBoxResult.Yes;
+            return Question.Ask(View,msg,T);
         }
         bool Closed() {
             foreach(var exe in game.Choices) {
@@ -819,11 +687,12 @@ namespace SyPlay {
         void UpdateDiagnostics() {
             ChangeInstallation(()=>{
                 Inspect();
-                if(!diagnosticUpdate) return;
+                if(!diagnosticUpdate && !eyesOutdated && !runtimeUpdate) return;
                 var owned=Addon.Owned(Path.GetDirectoryName(game.Exe));
-                if(owned==null || !owned.DiagnosticUpdate) return;
+                if(owned==null || !(owned.Outdated || owned.RuntimeOutdated)) return;
                 string msg=game.Title+"\n"+game.Exe+"\n\n"+
-                    T("Improve DirectX 12 depth capture? Only the capture add-on and receipt will change. ReShade and your settings will be kept.");
+                    (owned.RuntimeOutdated ? String.Format(T("Update this game to ReShade {0}? SyPlay3D will replace its own ReShade copy, capture add-on and receipt. Your settings will be kept."),ReShadeNews.Shipped) :
+                    T("Improve DirectX 12 depth capture? Only the capture add-on and receipt will change. ReShade and your settings will be kept."));
                 if(!Confirm(msg) || !Closed()) return;
                 Addon.UpdateDiagnostics(game,owned);
                 Inspect();
@@ -868,6 +737,7 @@ namespace SyPlay {
         }
         void Fix() {
             if(Paused) { ChangePause(Check.Installed); return; }
+            if(eyesOutdated) { UpdateDiagnostics(); return; }
             Prepare(null);
         }
         void Prepare(CaptureMode? requested) {
@@ -896,18 +766,33 @@ namespace SyPlay {
         void Remove() {
             ChangeInstallation(()=>{
                 var owned=Addon.Owned(Path.GetDirectoryName(game.Exe));
-                if(owned==null) { Inspect(); return; }
-                string msg=game.Title+"\n"+Path.GetDirectoryName(game.Exe)+"\n\n"+
-                    (owned.RuntimeAdded?T("Remove the capture add-on and ReShade installed by SyPlay3D?"):
+                var views=prefs.Views;
+                var added=new[]{new KeyValuePair<GameIni,IniRecord>(GameIni.Window,views.Window),
+                    new KeyValuePair<GameIni,IniRecord>(GameIni.Blur,views.Blur)}.Where(line=>line.Value.Written!=null).ToList();
+                if(owned==null && added.Count==0) { Inspect(); return; }
+                string msg=game.Title+"\n"+Path.GetDirectoryName(game.Exe);
+                if(owned!=null) {
+                    msg+="\n\n"+(owned.RuntimeAdded?T("Remove the capture add-on and ReShade installed by SyPlay3D?"):
                                         T("Remove SyPlay3D capture? Your existing ReShade will stay in place."))+
-                    "\n\n"+String.Join(", ",owned.Files.Keys);
-                if(owned.KeepConfig) msg+=T("\nReShade.ini will be kept.");
+                        "\n\n"+String.Join(", ",owned.Files.Keys);
+                    if(owned.KeepConfig) msg+=T("\nReShade.ini will be kept.");
+                }
+                foreach(var line in added)
+                    msg+="\n\n"+String.Format(T("{0} goes back to what it was before SyPlay3D, unless it has changed since."),line.Key.File);
                 if(!Confirm(msg) || !Closed()) return;
-                Addon.Remove(game,owned);
+                // The game's own files first: should one be refused, the 3D is still there to be removed again.
+                string left="";
+                foreach(var line in added) {
+                    if(line.Key.GiveBack(line.Value)==IniReturn.Changed)
+                        left+=(left==""?"":" ")+String.Format(T("{0} has changed since: it was left as it is."),line.Key.File);
+                    Save();
+                }
+                if(owned!=null) Addon.Remove(game,owned);
                 Inspect();
-                if(CanPrepare) Status(owned.KeepConfig?
+                if(owned==null) Status(left!=""?left:T("The game has its own settings back."),left=="");
+                else if(CanPrepare || left!="") Status((owned.KeepConfig?
                     T("3D removed. ReShade.ini was kept."):
-                    T("3D removed for this game."),true);
+                    T("3D removed for this game."))+(left==""?"":" "+left),left=="");
             });
         }
         void Shortcut() {
@@ -933,6 +818,7 @@ namespace SyPlay {
                 "Remembered mode "+(prefs.WorkingMode.HasValue?prefs.WorkingMode.ToString():"-"),
                 "Markers "+prefs.Markers,"AutoCalibrate "+prefs.AutoCalibrate,
                 "SyPlay3D interpolation "+prefs.FrameGeneration,"Last issue "+lastIssue};
+            lines.AddRange(EyesReport());
             if(prefs.Format=="leiasr" && prefs.Leia!=null)
                 lines.Add("LeiaSR "+(prefs.Leia.Enabled?prefs.Leia.Arguments().Trim():"display defaults"));
             if(game!=null && GameFrameGen.Configured(game.Exe,
@@ -971,6 +857,7 @@ namespace SyPlay {
             if(game!=null && (p.Phase=="SAVED" || p.Phase=="LOADED" || p.Phase=="ERROR")) {
                 ReadProfiles();
                 Describe(game);
+                ShowManage();
             }
             var bar=Find<ProgressBar>("CalibrationBar");
             bool noDepth=p.Phase=="NO_DEPTH";
@@ -1012,8 +899,9 @@ namespace SyPlay {
                 B("Play").Visibility=Visibility.Visible;
                 B("Fix").Visibility=Visibility.Collapsed;
             }
-            Find<StackPanel>("PreferencesPane").IsEnabled=!busy;
-            Find<Border>("LibraryPane").IsEnabled=!busy;
+            // While a game is in 3D there is one thing to do here: stop it.
+            Pages.IsEnabled=Find<StackPanel>("LibraryTools").IsEnabled=Find<Border>("DailyPane").IsEnabled=!busy;
+            WantPad();
             foreach(string name in new[]{"Demo","Refresh","Lang","Browse","Shortcut","Remove","Fix"})
                 B(name).IsEnabled=!busy;
             B("Play").IsEnabled=true;
@@ -1024,14 +912,22 @@ namespace SyPlay {
             Inspect();
             if (missing || !(demo?B("Demo"):B("Play")).IsEnabled) return;
             if (RendererRunning()) return;
+            var eyes=demo ? new EyesStart() : PrepareEyes();
+            // A question may have been asked: the display or the library can have changed meanwhile.
+            if(session!=null || missing || Scanning || restoring || Screen==null) return;
+            startWhenRead=false;
+            bool steamless=eyes.TwoEyes && !game.Standalone && Games.SteamProgram()=="";
             Save();
             if(!demo && prefs.RetrainExe!=null) { ReadProfiles(); Describe(game); }
-            string arguments=Screen.Arguments(prefs,demo,Process.GetCurrentProcess().Id,Retraining,glasses);
+            string arguments=Screen.Arguments(prefs,demo,Process.GetCurrentProcess().Id,Retraining,glasses,eyes.Exact);
             if(!demo && game.Standalone) arguments+=" --local-profile "+game.ProfileName;
             interpolationUnavailable=false;
             var selected=game;
             var activeMode=installedMode;
-            var active=new Session(View.Dispatcher,arguments,()=>Session.StartGame(game,demo,prefs.Format),
+            var active=new Session(View.Dispatcher,arguments,()=>{
+                    if(Session.StartGame(game,demo,prefs.Format,eyes.TwoEyes,eyes.Window.Width,eyes.Window.Height) && eyes.TwoEyes)
+                        NoteEyes(game.Standalone);
+                },
                 phase=>{
                     if (phase=="leia:panel" || phase=="leia:image") {
                         LeiaCapability(phase=="leia:panel");
@@ -1053,6 +949,10 @@ namespace SyPlay {
                         ShowDepth(phase.Substring(6));
                         return;
                     }
+                    if (phase.StartsWith("views:",StringComparison.Ordinal)) {
+                        if(!demo) ShowViews(phase);
+                        return;
+                    }
                     if (phase=="framegen-unavailable") {
                         interpolationUnavailable=true;
                         Status(T("NVIDIA interpolation unavailable · Standard 3D"),false);
@@ -1062,7 +962,10 @@ namespace SyPlay {
                         T("Waiting for ")+game.Title+"…",true);
                     else {
                         Status(demo?T("Test running · 10 seconds"):T("Game connected"),true);
-                        if (!demo) View.WindowState=WindowState.Minimized;
+                        if (!demo && !EyesCall) {
+                            wasMaximized=View.WindowState==WindowState.Maximized;
+                            View.WindowState=WindowState.Minimized;
+                        }
                     }
                 },Finish,ShowCalibration,producer=>{
                     if(!demo && selected==game && activeMode.HasValue && prefs.RememberMode(producer,activeMode.Value))
@@ -1071,15 +974,18 @@ namespace SyPlay {
             active.Start();
             session=active;
             Busy(true);
+            BeginEyes(eyes,steamless);
             Status(T("Starting renderer…"),true);
         }
-        void Finish(int code) {
+        internal void Finish(int code) {
             session=null;
-            if ((closing && code!=9) || (direct && code==0 && !gameFgLoss && !History().Repeated)) { View.Close(); return; }
+            EndEyes();
+            // A shortcut's window closes with its game, unless there is something to say.
+            if ((closing && code!=9) || (direct && code==0 && !gameFgLoss && EyesNotice==null && !History().Repeated)) { View.Close(); return; }
             closing=false;
             direct=false;
             Busy(false);
-            View.WindowState=WindowState.Normal;
+            if(View.WindowState==WindowState.Minimized) View.WindowState=wasMaximized?WindowState.Maximized:WindowState.Normal;
             ReadProfiles();
             Run(Refresh);
             lastIssue=code==0?"":"engine "+code;
@@ -1097,7 +1003,7 @@ namespace SyPlay {
                         return;
                     }
                     if (depthReason!=null) { Status(depthReason,false); return; }
-                    Status(calibrationSummary??T("Session ended."),
+                    Status((calibrationSummary??T("Session ended."))+SharperWords(),
                                calibrationSummary==null || calibrationSuccess); return;
                 case 3: Status(T("Display unavailable. Check your connection."),false);return;
                 case 4: Status(T("Game connection timed out. Check ReShade."),false);return;
@@ -1122,16 +1028,19 @@ namespace SyPlay {
                     }
                     var app=new Application();
                     var legacy=Preferences.Load(AppFiles.Settings);
-                    var library=LibrarySettings.Load(AppFiles.Library,legacy);
+                    var library=LibrarySettings.Load(LibraryFile,legacy);
                     var packing=PackingPolicy.Load(Path.Combine(AppFiles.Data,"FramePacking.json"));
                     var launcher=new Launcher(library,packing:packing);
                     SystemEvents.DisplaySettingsChanged+=launcher.OnDisplaysChanged;
+                    launcher.Frame();
+                    launcher.Couch(app);
                     launcher.View.Closed+=(s,e)=>SystemEvents.DisplaySettingsChanged-=launcher.OnDisplaysChanged;
                     string requested=args.Length==1 && args[0]=="--play" ? "1091500" :
                         args.Length==2 && args[0]=="--play" ? args[1] : null;
                     EventHandler once=null;
                     once=(s,e)=>{
                         launcher.View.ContentRendered-=once;
+                        launcher.focusCovers=true;
                         if(args.Length==1 && args[0]=="--add-folder") launcher.Run(()=>launcher.Browse(true));
                         else launcher.Scan(requested);
                     };

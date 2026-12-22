@@ -8,9 +8,17 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Web.Script.Serialization;
+using System.Windows;
+using System.Windows.Media;
 using Microsoft.Win32;
 
 namespace SyPlay {
+    // What a cover shows, read once away from the window (Library.cs).
+    internal sealed class Painting {
+        public ImageSource Cover, Icon;
+        public Color Shade;
+    }
+
     internal sealed class Game : INotifyPropertyChanged {
         public event PropertyChangedEventHandler PropertyChanged;
         public string Title { get; set; }
@@ -21,14 +29,32 @@ namespace SyPlay {
         // Keep preferences per installation, calibration and shortcuts per EXE.
         public string ProfileName { get { return Standalone ? Games.LocalKey(Exe) : Path.GetFileName(Exe); } }
         public string ShortcutId { get { return Standalone ? ProfileName : SteamId; } }
-        string source;
         public List<string> Choices;
         public bool Restricted;
         public bool Cyberpunk { get { return SteamId=="1091500" && Games.Same(Path.GetFileName(Exe),"Cyberpunk2077.exe"); } }
         public bool Official { get; private set; }
         public bool Local { get; private set; }
         public bool Eligible { get { return Choices.Contains(Exe) && !Restricted; } }
-        public string Origin { get { return source+Path.GetPathRoot(Root).TrimEnd('\\')+"   ·   "+(Path.GetFileName(Exe) ?? "Steam "+SteamId); } }
+        public string Source { get; private set; }          // the store it comes from, in the player's language
+        public string Spoken { get { return Title+", "+Detail; } }
+        internal bool Asked;                                // its pictures are read, or being read
+        Painting painting;
+        internal Painting Painting { get { return painting; } set { painting=value; Say(); } }
+        public ImageSource Cover { get { return painting==null ? null : painting.Cover; } }
+        public ImageSource Icon { get { return painting==null || painting.Cover!=null ? null : painting.Icon; } }
+        // Its colour, a little lighter at the top.
+        public Brush Shade { get {
+            var colour=painting==null ? Color.FromRgb(0x17,0x23,0x35) : painting.Shade;
+            var brush=new LinearGradientBrush(Color.Multiply(colour,1.25f),Color.Multiply(colour,.6f),90);
+            brush.GradientStops[0].Color=Opaque(brush.GradientStops[0].Color);
+            brush.GradientStops[1].Color=Opaque(brush.GradientStops[1].Color);
+            brush.Freeze();
+            return brush;
+        } }
+        static Color Opaque(Color colour) { colour.A=255; return colour; }
+        // The capture add-on is beside it: seen, not verified. The state line says whether it can play.
+        public Visibility EquippedShown { get { return Eligible && Addon.Beside(Exe) ? Visibility.Visible : Visibility.Collapsed; } }
+        internal void Say() { if(PropertyChanged!=null) PropertyChanged(this,new PropertyChangedEventArgs("")); }
         public string Detail { get; set; }
         public string Tint { get; set; }
         public string Tip { get; private set; }
@@ -39,12 +65,11 @@ namespace SyPlay {
             Local=Eligible && unique && ProfileCatalog.HasLocal(ProfileName,folder);
         }
         public void Describe(bool fr,bool useLocal) {
-            source=Standalone ? Locale.Text("Non-Steam",fr)+"   ·   " : "Steam   ·   ";
+            Source=Standalone ? Locale.Text("Outside Steam",fr) : "Steam";
             bool official=Official;
             bool local=Eligible && Local;
-            Detail=Restricted ? (Locale.Text("Listed only",fr)) :
-                !Eligible ? (Locale.Text("No x64 EXE",fr)) :
-                official ? (Locale.Text("Official",fr)) : local ? "Local" : (Locale.Text("Unverified",fr));
+            Detail=Locale.Text(Restricted ? "Protected, no 3D" : !Eligible ? "No 64-bit program" :
+                official ? "Verified profile" : local ? "Learned on this PC" : "Not tested yet",fr);
             Tint=!Eligible ? "#9DAEC3" : official ? "#73F0D8" : local ? "#99C8FF" : "#FFD199";
             string note=official ? (Locale.Text("Profile verified by the author of SyPlay3D.",fr)) : "";
             if(local) {
@@ -53,9 +78,9 @@ namespace SyPlay {
                 note+=useLocal ? (Locale.Text(" Local settings enabled.",fr)) :
                                  (Locale.Text(" Local settings disabled.",fr));
             }
-            Tip=note.Length==0?Exe:note+"\n"+Exe;
+            Tip=Title+(note.Length==0?"":"\n"+note)+"\n"+(Exe??Root);
             HideLabel=String.Format(Locale.Text("Hide {0} from the library",fr),Title);
-            if(PropertyChanged!=null) PropertyChanged(this,new PropertyChangedEventArgs(""));
+            Say();
         }
     }
 
@@ -70,6 +95,12 @@ namespace SyPlay {
         // Steam AppID or local installation key. A folder may supply many games.
         public List<string> HiddenGames { get; set; }
         public Dictionary<string,Preferences> Profiles { get; set; }
+        // The search for covers was answered, or declined: the library offers it no more by itself.
+        public bool CoversAsked { get; set; }
+        // The window, as it was left.
+        public int Width { get; set; }
+        public int Height { get; set; }
+        public bool Maximized { get; set; }
 
         public LibrarySettings() {
             Folders=new List<string>();
@@ -259,6 +290,23 @@ namespace SyPlay {
         static readonly Regex CodeDir=new Regex(
             @"(?i)^(?:Binaries|bin|bin64|x64|win64|winGDK|retail|release)$");
 
+        // Folders of an engine or a studio, which say nothing of the game.
+        static readonly Regex Nameless=new Regex(
+            @"(?i)^(?:Binaries|bin|bin64|x64|win64|winGDK|retail|release|work|game|content|engine|build|app|data)$");
+        // The name of a game's folder; for a nameless one, the folder it was installed in.
+        internal static string Called(string dir,string selected) {
+            string name=Path.GetFileName(dir);
+            if(!Nameless.IsMatch(name)) return name;
+            string under=selected.TrimEnd('\\')+"\\";
+            if(dir.StartsWith(under,StringComparison.OrdinalIgnoreCase)) {
+                string top=dir.Substring(under.Length).Split('\\')[0];
+                if(!Nameless.IsMatch(top)) return top;
+            }
+            for(var p=new DirectoryInfo(dir).Parent;p!=null && p.Parent!=null;p=p.Parent)
+                if(!Nameless.IsMatch(p.Name)) return p.Name;
+            return name;
+        }
+
         // A selection may contain many installations. Stop at each game's
         // boundary so its bootstrap and rendering EXEs share the same picker.
         public void AddGames(string path) {
@@ -282,7 +330,7 @@ namespace SyPlay {
                 // A loose executable beside several game folders must not
                 // absorb all their renderers into its executable submenu.
                 if(direct || installation)
-                    Probe(dir,null,LocalKey(dir),standalone:true,recursive:installation);
+                    Probe(dir,Called(dir,selected),LocalKey(dir),standalone:true,recursive:installation);
                 if(installation) continue;
                 foreach(var child in children)
                     if(Scannable(child)) pending.Push(child);
@@ -359,14 +407,29 @@ namespace SyPlay {
                 if(root!=null) ReadLibrary(root);
             });
         }
-        public static List<Game> Discover(string[] folders,CancellationToken cancel,string[] gameFolders=null) {
-            var games=new Games(cancel);
+        // Where Steam says it is, for this player then for the PC, and its usual place.
+        internal static List<string> SteamRoots() {
+            var roots=new List<string>();
             foreach(string key in new[]{@"HKEY_CURRENT_USER\Software\Valve\Steam",
                                        @"HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Valve\Steam"}) Try(()=>{
                 var root=Registry.GetValue(key,key.StartsWith("HKEY_CURRENT_USER")?"SteamPath":"InstallPath",null) as string;
-                if(!String.IsNullOrWhiteSpace(root)) games.SteamIn(root.Replace('/','\\'));
+                if(!String.IsNullOrWhiteSpace(root)) roots.Add(root.Replace('/','\\'));
             });
-            games.SteamIn(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),"Steam"));
+            roots.Add(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),"Steam"));
+            return roots;
+        }
+        // Steam's own program, which can be told the arguments of a game. "" when it is not found.
+        internal static string SteamProgram() {
+            string found="";
+            foreach(string root in SteamRoots()) Try(()=>{
+                string program=Path.Combine(root,"steam.exe");
+                if(found=="" && File.Exists(program)) found=program;
+            });
+            return found;
+        }
+        public static List<Game> Discover(string[] folders,CancellationToken cancel,string[] gameFolders=null) {
+            var games=new Games(cancel);
+            foreach(string root in SteamRoots()) Try(()=>games.SteamIn(root));
             foreach(string folder in folders) games.AddFolder(folder);
             // Parent registrations take priority over overlapping subfolders.
             if(gameFolders!=null)

@@ -10,6 +10,7 @@
 #include "bridge/route_trace.h"
 #include "bridge/recipe_channel.h"
 #include "bridge/surface_channel.h"
+#include "bridge/own_views.h"
 #include <memory>
 #include <windows.h>
 
@@ -23,8 +24,11 @@
 
 #include "bridge_for_tests.h"
 #include "core/frame_file.h"
+#include "relief/inertia.h"
+#include "relief/interface_lift.h"
 #include "relief/packer.h"
 #include "relief/relief.h"
+#include "relief/side_by_side.h"
 
 using namespace sj3d;
 using namespace sj3d::test;
@@ -125,6 +129,12 @@ struct Seen {
     uint32_t depth_width = 0;
     bool clean = false, same_clean = false;   // the picture without its interface
     bool layer = false, same_layer = false;   // the interface alone
+    // The interface alone, beside a picture that came without it.
+    bool over = false, same_over = false, color_is_clean = false;
+    // Two views and an interface straight over them ("unreal_sdr"): over many pictures.
+    int pictures = 0, with_clean = 0, wrong_colour = 0, wrong_clean = 0, wrong_numbers = 0;
+    int laid_error = 0;            // the interface found, laid back: steps of 255, the worst
+    int inked = 0;                 // how many places it was found in
     float own_from = 0, own_to = 0;
     int pairs = 0, torn = 0;       // pictures whose colour and depth were compared
     int late_flat = 0;
@@ -148,13 +158,17 @@ bool same_but_corner(const std::vector<uint8_t>& a, const std::vector<uint8_t>& 
     return true;
 }
 
-bool marker_matches(Gpu& engine,const BridgeFrame& frame,const std::vector<uint8_t>& depths) {
-    if (frame.depth_width<=4 || frame.depth_height<=4) return false;
+int colour_marker(Gpu& engine,const BridgeFrame& frame) {
     const auto colour=bytes_of(engine,frame.color.Get());
     uint32_t pixel;
     std::memcpy(&pixel,&colour[(4*frame.width+4)*4],4);
-    const int n=(frame.color_format==DXGI_FORMAT_R10G10B10A2_UNORM
+    return (frame.color_format==DXGI_FORMAT_R10G10B10A2_UNORM
         ? int(std::lround((pixel&1023)*255.0/1023.0)) : int(pixel&255))-20;
+}
+
+bool marker_matches(Gpu& engine,const BridgeFrame& frame,const std::vector<uint8_t>& depths) {
+    if (frame.depth_width<=4 || frame.depth_height<=4) return false;
+    const int n=colour_marker(engine,frame);
     float z;
     std::memcpy(&z,&depths[(4*frame.depth_width+4)*4],4);
     if (std::abs(z-(.1f+.003f*n))>.001f)
@@ -163,8 +177,70 @@ bool marker_matches(Gpu& engine,const BridgeFrame& frame,const std::vector<uint8
     return std::abs(z-(.1f+.003f*n))<=.001f;
 }
 
+// The picture's number as each of two views has it, in `view`; -1 when they differ.
+int number_of_views(Gpu& engine, const BridgeFrame& frame, ID3D11ShaderResourceView* view) {
+    const auto bytes = bytes_of(engine, view);
+    uint32_t n[2];
+    for (uint32_t eye = 0; eye < 2; ++eye)
+        std::memcpy(&n[eye], &bytes[(4 * size_t(frame.width) + 4 + eye * frame.width / 2) * 4], 4);
+    return n[0] == n[1] ? int(n[0] & 1023) : -1;
+}
+// The same everywhere but on those two numbers.
+bool same_but_numbers(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b, uint32_t w,
+                      uint32_t h) {
+    if (a.size() != b.size() || a.size() != size_t(w) * h * 4) return false;
+    for (uint32_t y = 0; y < h; ++y) for (uint32_t eye = 0; eye < 2; ++eye) {
+        const uint32_t skip = y < 32 ? 32 : 0;
+        const size_t at = (size_t(y) * w + eye * w / 2 + skip) * 4;
+        if (std::memcmp(&a[at], &b[at], (w / 2 - skip) * 4)) return false;
+    }
+    return true;
+}
+// Three channels in steps of 255, of ten bits or eight.
+int channel(const std::vector<uint8_t>& bytes, size_t pixel, int c, bool ten) {
+    if (!ten) return bytes[pixel * 4 + size_t(c)];
+    uint32_t v;
+    std::memcpy(&v, &bytes[pixel * 4], 4);
+    return int(std::lround((v >> (10 * c) & 1023) * 255.0 / 1023.0));
+}
+
+// One picture of "unreal_sdr", against the truth and against itself.
+void look_at_views(Gpu& engine, const BridgeFrame& frame, const FrameData& truth, Seen& seen) {
+    ++seen.pictures;
+    const auto colour = bytes_of(engine, frame.color.Get());
+    const int number = number_of_views(engine, frame, frame.color.Get());
+    if (!same_but_numbers(colour, truth.rgba, truth.width, truth.height)) ++seen.wrong_colour;
+    if (!frame.clean) return;
+    ++seen.with_clean;
+    if (!same_but_numbers(bytes_of(engine, frame.clean.Get()), truth.clean, truth.width,
+                          truth.height))
+        ++seen.wrong_clean;
+    // Both views of this very picture, and not of another.
+    if (number < 0 || number != number_of_views(engine, frame, frame.clean.Get()))
+        ++seen.wrong_numbers;
+    if (seen.with_clean > 1) return;
+    // As the engine does: the interface from the two, then over the one without it.
+    const ShaderLibrary shaders;
+    InterfaceLift lift(engine.device.Get(), shaders);
+    SideBySide halves(engine.device.Get(), shaders);
+    InterfaceOver over;
+    over.layer = lift.layer(engine.ctx.Get(), frame.color.Get(), frame.clean.Get());
+    CHECK(over.layer);
+    const auto layer = bytes_of(engine, over.layer);
+    const auto laid = bytes_of(engine, halves.laid(engine.ctx.Get(), frame.clean.Get(), over));
+    const bool ten = frame.color_format == DXGI_FORMAT_R10G10B10A2_UNORM;
+    for (size_t i = 0; i < size_t(frame.width) * frame.height; ++i) {
+        uint16_t alpha;
+        std::memcpy(&alpha, &layer[i * 8 + 6], 2);
+        seen.inked += alpha != 0;
+        for (int c = 0; c < 3; ++c)
+            seen.laid_error = (std::max)(seen.laid_error,
+                std::abs(int(laid[i * 4 + size_t(c)]) - channel(colour, i, c, ten)));
+    }
+}
+
 Seen play(const std::string& trick, const std::string& more = "--frames 150",
-          Runtime mode = test_runtime()) {
+          Runtime mode = test_runtime(), bool steps = false) {
     const bool late_command=trick=="12:indirect_queue" || trick=="12:zero_count_queue" ||
                             trick=="12:empty_queue";
     const bool competing=trick=="12:early_queue" || trick=="12:early_partial_queue" ||
@@ -172,9 +248,12 @@ Seen play(const std::string& trick, const std::string& more = "--frames 150",
                          trick=="12:missing_stamp_queue";
     const bool surveying=late_command || competing || trick=="12:cleared" || trick=="12:decoy" || trick=="12:checkpoint" ||
                          trick=="12:latewrite" || trick=="12:readonly" || trick=="12:indoor" ||
+                         trick=="12:indoor_tail" || trick=="12:indoor_redraw" ||
                          trick=="12:planes" || trick=="12:orphan" ||
                          trick=="12:other_queue" || trick=="12:worker_queue" ||
-                         trick=="12:alias_queue" || trick=="12:stamp_queue" || trick=="12:gap_queue";
+                         trick=="12:alias_queue" || trick=="12:stamp_queue" || trick=="12:gap_queue" ||
+                         trick=="12:tail_queue";
+    const bool sdr = trick.rfind("12:unreal_sdr", 0) == 0;
     Seen seen;
     const int before = failures();
     GameRun game(trick, more, mode);
@@ -236,7 +315,16 @@ Seen play(const std::string& trick, const std::string& more = "--frames 150",
             });
             CHECK(!lost);
         }
-        if (!asked && !surveying) { bridge.ask_diary(); asked=true; }
+        if (!asked && !surveying && !sdr) {
+            // As the engine does when the player asks where a colour is born.
+            if (steps) {
+                ViewsLink link;
+                if (!link.open(bridge.producer_pid())) continue;
+                InterlockedExchange(&link.block()->steps, 1);
+            }
+            bridge.ask_diary();
+            asked=true;
+        }
         if (seen.diary.empty()) bridge.read_diary(seen.diary);
         if (!bridge.acquire(engine.ctx.Get(), frame, 100)) continue;
         if ((late_command || competing) && frame.info.flat && frame.info.frame_id>=90) ++seen.late_flat;
@@ -259,7 +347,8 @@ Seen play(const std::string& trick, const std::string& more = "--frames 150",
         // A later picture for sure: made after the truth, by a game that stands still.
         if (!seen.truth || frame.info.frame_id < truth_at + 3) continue;
         if (surveying && frame.info.frame_id<truth_at+75) continue;
-        if (!asked) { bridge.ask_diary(); asked=true; }
+        if (sdr) look_at_views(engine, frame, truth, seen);
+        if (!asked && (!sdr || seen.pictures >= 10)) { bridge.ask_diary(); asked=true; }
         seen.picture = true;
         seen.flat = frame.info.flat;
         seen.reversed = frame.info.reversed_depth;
@@ -274,6 +363,11 @@ Seen play(const std::string& trick, const std::string& more = "--frames 150",
         seen.same_clean = seen.clean && !truth.clean.empty() &&
                           same_but_corner(bytes_of(engine, frame.clean.Get()), truth.clean,
                                           truth.width, truth.height);
+        seen.over = frame.over != nullptr;
+        seen.same_over = seen.over && bytes_of(engine, frame.over.Get()) == truth.layer;
+        seen.color_is_clean = !truth.clean.empty() && frame.width == truth.width &&
+                              same_but_corner(bytes_of(engine, frame.color.Get()), truth.clean,
+                                              truth.width, truth.height);
         seen.layer = frame.layer != nullptr;
         seen.same_layer = seen.layer && bytes_of(engine, frame.layer.Get()) == truth.layer;
         if (!seen.flat && frame.depth_width == truth.depth_width &&
@@ -291,7 +385,8 @@ Seen play(const std::string& trick, const std::string& more = "--frames 150",
             ++seen.pairs;
             if (!marker_matches(engine,frame,bytes)) ++seen.torn;
         }
-        if (!seen.diary.empty() && (seen.flat || seen.pairs >= 12)) break;
+        if (sdr ? !seen.diary.empty() && seen.pictures >= 40
+                : !seen.diary.empty() && (seen.flat || seen.pairs >= 12)) break;
     }
     seen.stats = bridge.take_stats();
     bridge.disconnect();
@@ -304,7 +399,7 @@ Seen play(const std::string& trick, const std::string& more = "--frames 150",
     // and the swap chain by itself, without any add-on: only the device is looked at.
     const std::string log = contents(here() / "addon_test" / "ReShade.log");
     if (mode != Runtime::Standard) {
-        CHECK(log.find("version '6.9.0.") != std::string::npos);
+        CHECK(log.find("version '6.9.1.") != std::string::npos);
         CHECK((log.find("capture only requested for this process") != std::string::npos) ==
               (mode == Runtime::CaptureOnly));
         CHECK((log.find("Recreated runtime environment") == std::string::npos) ==
@@ -355,6 +450,13 @@ TEST(addon_plain_game) {
     CHECK(!seen.clean);                    // nothing says where the interface begins
     if (const char* dir = std::getenv("SJ3D_TEST_OUT"))
         std::ofstream(fs::path(dir) / "diary.txt") << seen.diary;
+}
+// A game told to draw its own two views: the add-on, loaded by a real ReShade, finds
+// its framing function, takes its place and says so. The game itself checks it.
+TEST(addon_reframes_a_games_own_views) {
+    if (!ready()) return;
+    const Seen seen = play("plain", "--frames 150 -emulatestereo");
+    CHECK(seen.exit_code == 0 && seen.same_color);
 }
 TEST(addon_scene_cleared_before_the_weapon) { exact("cleared"); }
 TEST(addon_mirror_before_the_scene) { exact("mirror"); }
@@ -950,6 +1052,66 @@ TEST(addon12_depth_queue_comes_back_after_a_gap_in_the_dark) {
     CHECK(lit && before && relief>6*lost);
 }
 
+TEST(addon12_relay_current_colour_while_queue_unconfirmed) {
+    if (!ready()) return;
+    Gpu engine=new_gpu();
+    ShaderLibrary shaders;
+    ReliefRenderer renderer(engine.device.Get(),shaders);
+    AdaptiveRelief inertia(engine.device.Get(),shaders);
+    LARGE_INTEGER hz{};
+    QueryPerformanceFrequency(&hz);
+    GameRun game("12:gap_queue","--frames 320 --debug",Runtime::Compatibility);
+    BridgeConsumer bridge;
+    std::string err;
+    int pairs=0,relayed=0,stereo=0,offset=-1;
+    uint64_t previous=0;
+    const auto deadline=GetTickCount64()+30000;
+    while (game.running() && GetTickCount64()<deadline) {
+        if (!bridge.connected() && !bridge.connect(engine.device.Get(),kBridge,err)) {
+            Sleep(5); continue;
+        }
+        bridge.inertia(true);
+        BridgeFrame frame;
+        if (!bridge.acquire(engine.ctx.Get(),frame,100)) { Sleep(2); continue; }
+        const auto id=frame.info.frame_id;
+        CHECK(id>previous);
+        previous=id;
+        const auto ms=1000.*frame.info.qpc/hz.QuadPart;
+        const bool real=!frame.info.flat;
+        inertia.begin(id,ms,real,unsigned(frame.info.color_space),3,16,frame.width,frame.height,
+                      frame.color.Get(),AdaptiveRelief::Hud::None,frame.info.relayed);
+        ReliefSettings settings;
+        if (!real) settings.relief=0;
+        renderer.render(engine.ctx.Get(),frame.color.Get(),real?frame.depth.Get():nullptr,
+                        DepthLayout(frame.info.reversed_depth),settings,16,nullptr,
+                        {id,ms,0,true},nullptr,&inertia);
+        if (frame.info.flat && !frame.info.relayed) continue;
+        const int n=colour_marker(engine,frame);
+        // The game embeds its frame counter modulo 200 in the corner.
+        // Calibrate its offset on a verified pair, then check every relay.
+        if (!frame.info.flat) {
+            CHECK(!frame.info.relayed && marker_matches(engine,frame,bytes_of(engine,frame.depth.Get())));
+            if (offset<0) offset=(n+200-int(id%200))%200;
+            ++pairs;
+        } else {
+            CHECK(!frame.depth && !frame.info.excluded_region && !frame.info.double_exclusion);
+            if (offset>=0 && id>=90) {
+                ++relayed;
+                if (bytes_of(engine,renderer.eye(0).srv.Get())!=bytes_of(engine,renderer.eye(1).srv.Get()))
+                    ++stereo;
+            }
+        }
+        if (offset>=0) CHECK(n==(int(id%200)+offset)%200);
+        if (id>210 && relayed>=3 && pairs>=30 && stereo>=2) break;
+    }
+    const auto stats=bridge.take_stats();
+    bridge.disconnect();
+    CHECK(game.wait()==0 && pairs>=12 && relayed>=2 && stereo>=2 && stats.failed==0);
+    std::printf("    gap_queue 6.9: %d pairs, %d current colour relays after warmup, %d stereo, %llu failures\n",
+                pairs,relayed,stereo,static_cast<unsigned long long>(stats.failed));
+    std::puts(inertia.report(engine.ctx.Get()).c_str());
+}
+
 TEST(addon12_depth_queue_gaps_never_mix_old_depth_with_new_colour) {
     if (!ready()) return;
     const auto s=play("12:gap_queue","--frames 320 --debug");
@@ -958,6 +1120,19 @@ TEST(addon12_depth_queue_gaps_never_mix_old_depth_with_new_colour) {
               !said(s,", 0 private rechecks") && said(s,"0 GPU mismatches"),"%.1200s",s.diary.c_str());
     std::printf("    gap_queue: %d pairs checked, %d mismatches, max depth error %g\n",
                 s.pairs,s.torn,s.depth_error);
+}
+
+TEST(addon12_depth_queue_stamped_scene_before_small_tail) {
+    if (!ready()) return;
+    for (Runtime mode:{Runtime::Standard,Runtime::Compatibility}) {
+        const auto s=play("12:tail_queue","--frames 320 --debug",mode);
+        std::printf("    stamped scene %s: %d pairs checked, %d mismatches, max depth error %g\n",
+                    mode==Runtime::Standard?"6.8":"6.9",s.pairs,s.torn,s.depth_error);
+        CHECK_MSG(!s.flat && s.same_color && s.depth_error==0 && s.pairs>=12 && s.torn==0 &&
+                  !s.stats.failed && said(s,"selected across queues (scene pass)") &&
+                  said(s,"stamped scene pass: ") && !said(s,"stamped scene pass: 0 candidates") &&
+                  said(s,"0 GPU mismatches"),"%.1600s",s.diary.c_str());
+    }
 }
 
 TEST(addon12_depth_queue_alias_after_last_write) {
@@ -1067,6 +1242,146 @@ TEST(addon12_made_like_cyberpunk) {
     CHECK_MSG(seen.stats.apart > seen.stats.sent / 2, "%u of %u", seen.stats.apart,
               seen.stats.sent);
 }
+// Unreal, in HDR, told to draw its own two views (Valor Mortis, 21 December 2026): its
+// interface lies across both. The picture goes as it was before the interface, the
+// interface beside it, whole.
+TEST(addon12_two_views_with_their_interface_apart) {
+    if (!ready()) return;
+    const Seen seen = play("12:unreal", "--frames 400 --debug -emulatestereo");
+    CHECK_MSG(seen.over && seen.same_over, "%s", seen.diary.c_str());
+    CHECK(seen.color_is_clean && !seen.same_color && seen.flat && !seen.layer && !seen.clean);
+    CHECK_MSG(said(seen, "laid over the picture kept before it"), "%s", seen.diary.c_str());
+    CHECK_MSG(seen.stats.apart > seen.stats.sent / 2, "%u of %u", seen.stats.apart,
+              seen.stats.sent);
+}
+// The other ways a game may end such a frame: its whole copies asked as copies of a
+// region, with no box or with one that is all of the picture; the layer laid on the
+// shown picture itself; the picture kept once more after the layer was laid.
+TEST(addon12_two_views_with_their_interface_apart_in_other_ways) {
+    if (!ready()) return;
+    for (const char* trick : {"12:unreal_region", "12:unreal_boxed", "12:unreal_direct",
+                              "12:unreal_twice"}) {
+        const Seen seen = play(trick, "--frames 400 --debug -emulatestereo");
+        CHECK_MSG(seen.over && seen.same_over, "%s: %s", trick, seen.diary.c_str());
+        CHECK_MSG(seen.color_is_clean && !seen.same_color && seen.flat && !seen.layer &&
+                  !seen.clean, "%s", trick);
+        CHECK_MSG(said(seen, "two views: interface apart, over the picture kept before it"),
+                  "%s: %s", trick, seen.diary.c_str());
+        CHECK_MSG(seen.stats.apart > seen.stats.sent / 2, "%s: %u of %u", trick,
+                  seen.stats.apart, seen.stats.sent);
+    }
+}
+// Where a colour is born (Valor Mortis, 22 December 2026: neon in the right view alone):
+// asked for, each step says what either eye held before it, and the picture is the same.
+TEST(addon12_two_views_tell_where_an_eye_goes_wrong) {
+    if (!ready()) return;
+    const auto steps = [](const std::string& diary, const char* mark) {
+        int count = 0;
+        std::istringstream lines(diary);
+        for (std::string line; std::getline(lines, line);)
+            count += line.rfind("  step ", 0) == 0 && line.find(mark) != std::string::npos;
+        return count;
+    };
+    for (Runtime mode : {Runtime::Standard, Runtime::Compatibility}) {
+        const Seen wrong = play("12:unreal_neon", "--frames 400 --debug -emulatestereo", mode, true);
+        CHECK_MSG(steps(wrong.diary, "<- right") > 0 && !steps(wrong.diary, "<- left"), "%s", wrong.diary.c_str());
+        CHECK_MSG(said(wrong, "before what follows: #") && said(wrong, "once written: #"), "%s", wrong.diary.c_str());
+        const Seen right = play("12:unreal", "--frames 400 --debug -emulatestereo", mode, true);
+        CHECK_MSG(steps(right.diary, "step") > 3 && !steps(right.diary, "<-"), "%s", right.diary.c_str());
+        CHECK(right.over && right.same_over && right.color_is_clean);
+    }
+    // A game that changes states in two halves: nothing is copied between them.
+    const Seen split = play("12:unreal_split", "--frames 400 --debug -emulatestereo", Runtime::Compatibility, true);
+    CHECK_MSG(said(split, "before what follows: #") && !said(split, "once written: #") && said(split, "in two halves"),
+              "%s", split.diary.c_str());
+    // Not asked for, nothing is copied.
+    CHECK(!said(play("12:unreal_neon", "--frames 400 --debug -emulatestereo"), "step "));
+}
+// The same game drawing one view: nothing changes for it, its interface stays in.
+TEST(addon12_one_view_keeps_its_interface_in) {
+    if (!ready()) return;
+    const Seen seen = play("12:unreal", "--frames 400 --debug");
+    CHECK(seen.same_color && !seen.over && !seen.layer && !seen.clean && !seen.color_is_clean);
+    CHECK_MSG(said(seen, "interface: left in the picture"), "%s", seen.diary.c_str());
+    CHECK(!seen.stats.apart);
+}
+// Unreal without HDR, told to draw its own two views (Hellraiser, 21 and 22 December
+// 2026): the interface is blended straight over both. The picture goes as the game shows
+// it, and once more as its views made it, before the interface.
+void sdr_goes_without_its_interface_too(const std::string& trick, Runtime mode) {
+    const Seen seen = play(trick, "--frames 500 --debug -emulatestereo", mode);
+    const char* const name = trick.c_str();
+    std::printf("    %s: %d pictures, %d with the clean one; laid back, %d of 255 off at worst, "
+                "%d places inked\n", name, seen.pictures, seen.with_clean, seen.laid_error,
+                seen.inked);
+    CHECK_MSG(seen.pictures >= 20 && seen.with_clean == seen.pictures, "%s: %s", name,
+              seen.diary.c_str());
+    CHECK_MSG(!seen.wrong_colour && !seen.wrong_clean && !seen.wrong_numbers,
+              "%s: %d colours, %d clean ones, %d numbers wrong", name, seen.wrong_colour,
+              seen.wrong_clean, seen.wrong_numbers);
+    CHECK_MSG(seen.laid_error <= 1 && seen.inked > 5000, "%s", name);
+    CHECK_MSG(seen.flat && !seen.over && !seen.layer, "%s", name);
+    CHECK_MSG(said(seen, "two views: interface blended over its two views, which go without it too") &&
+              said(seen, "interface: in the picture, which goes without it too"), "%s: %s", name,
+              seen.diary.c_str());
+    CHECK_MSG(seen.stats.apart > seen.stats.sent / 2 && !seen.stats.failed, "%s: %u of %u", name,
+              seen.stats.apart, seen.stats.sent);
+}
+TEST(addon12_two_views_sdr_interface_over_them) {
+    if (!ready()) return;
+    for (Runtime mode : {Runtime::Standard, Runtime::Compatibility}) {
+        if (mode == Runtime::Compatibility && !fs::exists(SJ3D_RESHADE69)) {
+            std::printf("    NOT DONE: ReShade 6.9.1 missing\n");
+            continue;
+        }
+        for (const char* trick : {"12:unreal_sdr", "12:unreal_sdr_back", "12:unreal_sdr_menu"})
+            sdr_goes_without_its_interface_too(trick, mode);
+    }
+}
+TEST(addon12_two_views_sdr_in_other_ways) {
+    if (!ready()) return;
+    for (const char* trick : {"12:unreal_sdr_early", "12:unreal_sdr_one", "12:unreal_sdr_typeless",
+                              "12:unreal_sdr_resize", "12:unreal_sdr_again", "12:unreal_sdr_kept"})
+        sdr_goes_without_its_interface_too(trick, test_runtime());
+}
+// Whenever ours cannot be the picture without its interface, none is sent, and the diary
+// says why. The picture itself goes as before, with its depth when there is one.
+TEST(addon12_two_views_sdr_in_doubt_keep_their_interface) {
+    if (!ready()) return;
+    const std::pair<const char*, const char*> doubts[] = {
+        {"12:unreal_sdr_bare", "no interface was drawn over it"},
+        {"12:unreal_sdr_covered", "something opaque was drawn over its views before any interface"},
+        {"12:unreal_sdr_between", "no interface was drawn over it"},
+        {"12:unreal_sdr_stale", "the views copied do not cover all of it"},
+        {"12:unreal_sdr_each", "each view has an interface or an effect of its own"},
+        {"12:unreal_sdr_smaller", "its views were not copied into it"}};
+    for (const auto& [trick, why] : doubts) {
+        const Seen seen = play(trick, "--frames 500 --debug -emulatestereo");
+        CHECK_MSG(seen.pictures >= 20 && !seen.with_clean && !seen.over && !seen.layer,
+                  "%s: %d of %d", trick, seen.with_clean, seen.pictures);
+        CHECK_MSG(said(seen, why) && said(seen, "interface: left in the picture"), "%s: %s", trick,
+                  seen.diary.c_str());
+        // The first twenty of this one had both views. Its right one then keeps the
+        // interface of older pictures, one over another.
+        const bool stale = std::strstr(trick, "stale") != nullptr;
+        CHECK_MSG(seen.stats.apart <= (stale ? 20u : 0u) && !seen.stats.failed, "%s: %u apart",
+                  trick, seen.stats.apart);
+        CHECK_MSG(stale || !seen.wrong_colour, "%s", trick);
+    }
+}
+// The same games drawing one view: no copy is made, and nothing changes for them.
+TEST(addon12_one_view_sdr_is_left_alone) {
+    if (!ready()) return;
+    for (const char* trick : {"12:unreal_sdr", "12:unreal_sdr_back"}) {
+        const Seen seen = play(trick, "--frames 500 --debug");
+        CHECK_MSG(seen.pictures >= 20 && !seen.with_clean && !seen.over && !seen.wrong_colour,
+                  "%s: %d of %d, %d wrong", trick, seen.with_clean, seen.pictures,
+                  seen.wrong_colour);
+        CHECK_MSG(said(seen, "interface: left in the picture") && !said(seen, "two views:"),
+                  "%s: %s", trick, seen.diary.c_str());
+        CHECK(!seen.stats.apart);
+    }
+}
 TEST(addon12_film_over_a_hidden_world) {
     // Its opening film: in the interface, solid. The engine must know, to show it flat.
     if (!ready()) return;
@@ -1095,6 +1410,62 @@ TEST(addon12_order_indoor_across_three_lists) {
     CHECK_MSG(said(seen,"selected across lists") && said(seen,"validated") &&
               said(seen,"origin 2, writer 3") && said(seen,"depth and stencil move apart"),
               "%s",seen.diary.c_str());
+}
+
+TEST(addon12_order_indoor_tail_requires_validated_current_pass) {
+    if (!ready()) return;
+    const Seen seen=play("12:indoor_tail","--frames 220 --debug");
+    CHECK_MSG(said(seen,"selected scene pass") && said(seen,"validated"),"%s",seen.diary.c_str());
+    CHECK(seen.same_color && !seen.flat && seen.pairs>=10 && seen.depth_error==0);
+}
+
+TEST(addon12_order_indoor_large_redraw_stays_flat) {
+    if (!ready()) return;
+    const Seen seen=play("12:indoor_redraw","--frames 130 --debug");
+    CHECK_MSG(seen.flat && !seen.pairs && !said(seen,"selected scene pass"),"%s",seen.diary.c_str());
+}
+
+TEST(addon12_order_indoor_frequent_local_handoffs) {
+    if (!ready()) return;
+    const auto run=play_pool("indoor_handoff",330);
+    // Measure against all generated frames too. Suppressing every third
+    // picture can look good when only the delivered ones are counted.
+    CHECK_MSG(run.stereo>=264 && run.share>.96 && !run.torn,"%.1000s",run.diary.c_str());
+}
+
+TEST(addon12_order_indoor_cycles_keep_sending_live_pictures) {
+    if (!ready()) return;
+    GameRun game("12:indoor_cycle","--frames 480 --debug");
+    Gpu engine=new_gpu();
+    BridgeConsumer bridge;
+    std::string err;
+    unsigned live[6]{},stereo[6]{},first[6]{},torn=0;
+    while (game.running()) {
+        if (bridge.connected() && !bridge.producer_alive()) break;
+        if (!bridge.connected() && !bridge.connect(engine.device.Get(),kBridge,err)) { Sleep(5); continue; }
+        BridgeFrame frame;
+        if (!bridge.acquire(engine.ctx.Get(),frame,100)) { Sleep(1); continue; }
+        const auto id=frame.info.frame_id;
+        if (!id || id>480) continue;
+        const auto phase=(id-1)/80;
+        const unsigned at=unsigned((id-1)%80)+1;
+        // Skip the boundary and the truth readback. A one-second wait
+        // would starve the consumer for most or all of each redraw.
+        if (at<3 || at>78 || (phase==0 && at<50)) continue;
+        if (!live[phase]++) first[phase]=at;
+        if (!frame.info.flat) {
+            ++stereo[phase];
+            torn+=!marker_matches(engine,frame,bytes_of(engine,frame.depth.Get()));
+        }
+    }
+    bridge.disconnect();
+    CHECK(game.wait()==0 && !torn);
+    for (unsigned i=0;i<6;++i) {
+        std::printf("    phase %u: first %u, %u live, %u stereo\n",i,first[i],live[i],stereo[i]);
+        CHECK(live[i]>=10);
+        if (i%3==2) CHECK(!stereo[i] && first[i]<30);
+        else CHECK(stereo[i]*4>=live[i]*3);
+    }
 }
 
 TEST(addon12_order_last_writer_in_submission_order) {
@@ -1209,7 +1580,7 @@ TEST(addon12_hdr_startup_after_flat_menu) {
 TEST(addon12_compatibility_modes) {
     if (!ready()) return;
     if (!fs::exists(SJ3D_RESHADE69)) {
-        std::printf("    NOT DONE: ReShade 6.9.0 missing\n");
+        std::printf("    NOT DONE: ReShade 6.9.1 missing\n");
         return;
     }
     // Neither Steam nor a parent environment should be required for capture only.

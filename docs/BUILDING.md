@@ -1,11 +1,11 @@
-# Building SyPlay3D 0.4.0 on Windows
+# Building SyPlay3D 0.6.0 on Windows
 
 [Player setup](../README.md#quick-start) · [Architecture](ARCHITECTURE.md) · [Contributing](../CONTRIBUTING.md)
 
 ## Tools
 
 - Windows 10 or 11 x64, .NET Framework 4.8 and WPF
-- Visual Studio 2022 with Desktop development with C++ and a Windows SDK
+- Visual Studio 2022 with Desktop development with C++ and a Windows SDK with C++/WinRT headers
 - CMake 3.25 or newer and PowerShell 7 (`pwsh`)
 
 Run from the repository root. The launcher uses the .NET Framework compiler installed with Windows. No NuGet restore is needed. The checkout includes two [NVIDIA Optical Flow API headers](../third_party/nvof/README.md) with their MIT notices. The optional runtime comes from the graphics driver. No driver DLL is packaged.
@@ -23,13 +23,13 @@ Select **Desktop window** and **Test 3D · 10 s** to run a synthetic scene witho
 ## Capture and release dependencies
 
 1. Place the [ReShade 6.8.0 SDK include directory](https://github.com/crosire/reshade/tree/v6.8.0/include) under `third_party\reshade\include`, including `reshade.hpp` and its sibling headers. CMake only creates the add-on target when these headers are present.
-2. For offline game preparation and the release ZIP, obtain the unmodified x64 **full add-on support** builds from [ReShade](https://reshade.me/). Put both DLLs in `third_party\reshade`. [Packaging](../tools/package.ps1) checks their exact SHA-256 digests. A different binary will fail validation.
+2. For offline game preparation and the release ZIP, obtain the unmodified x64 **full add-on support** builds from [ReShade](https://reshade.me/). Put both DLLs in `third_party\reshade`. [Packaging](../tools/package.ps1) checks their exact SHA-256 digests. A different binary will fail validation. `powershell -File tools\reshade_news.ps1` asks GitHub whether a newer ReShade is out. With `ReShade64-6.9.0.dll` kept beside them, the launcher checks also cover the update of games prepared with 0.4.0.
 3. For the single Windows archive, supply a native LeiaSR x64 SDK. The tested version is 1.36.2.16664. The SDK root contains `include\sr\weaver\dx11weaver.h`, `lib`, `third_party\OpenCV` and `License.txt`. A development build can omit this adapter. The release includes the adapter and SDK notice. Users with compatible panels install their vendor software separately.
 
 | Tested ReShade runtime | Local file |
 | --- | --- |
 | Standard, 6.8.0 | `third_party\reshade\ReShade64.dll` |
-| Compatibility and Capture only, 6.9.0 | `third_party\reshade\ReShade64-6.9.0.dll` |
+| Compatibility and Capture only, 6.9.1 | `third_party\reshade\ReShade64-6.9.1.dll` |
 
 Reconfigure after adding headers. Place the LeiaSR SDK under `third_party\leiasr` or pass its root to `build.ps1` with `-LeiaSdk`.
 
@@ -45,6 +45,18 @@ The add-on target retains its historical name `sylc_jeux3d.addon64`. The launche
 The path of `pwsh` is stored at configuration. If PowerShell moved since, pass `-DSYPLAY_PWSH:FILEPATH=<path to pwsh.exe>` to CMake once.
 
 ## Tests
+
+The portable Windows OCR worker is built as a dependency of the engine. Keep
+`sj3d_ocr.exe` next to `sj3d_engine.exe` in the packaged runtime. The helper
+uses the Windows recogniser if available. The engine includes a local detector
+and can run independently. No helper is installed in the game directory.
+
+Run `sj3d_tests.exe hud_text_ocr_worker` to exercise three separate worker
+lifetimes. Set `SJ3D_TEST_OCR=windows` on a machine with recognition languages
+to require Windows results. In an isolated test folder without the helper,
+set `SJ3D_TEST_OCR=local` to require fallback. The `depth_scene_pass` tests
+cover the alternating checkpoints, including eight timings taken from a
+real incident, with simulated witness observations.
 
 ```powershell
 .\build\Release\sj3d_tests.exe --warp
@@ -67,7 +79,7 @@ The launcher build embeds both WPF windows in `SyPlay3D.exe`. The two test execu
 
 To exercise the upgrade path, point `SYPLAY_TEST_030` at an intact copy of the 0.3.0 `SyPlay3D.addon64` before running `SyPlayTests.exe`. The [launcher checks](../tests/LauncherChecks.cs) verify its hash and use a temporary game folder. Leave the variable unset if you do not have that fixture.
 
-To refresh the public screenshots, use the test data above. In `build\Release`, the previews named `launcher-en.png`, `launcher-library-en.png`, `launcher-shutter.png`, `launcher-katanga.png` and `launcher-leia-tuning.png` correspond to `launcher.png`, `library.png`, `shutter.png`, `katanga.png` and `leiasr.png` in [docs/images](images). Keep real library inventories private.
+To refresh the public screenshots, use the previews in `build\Release`. `launcher-shutter.png`, `launcher-katanga.png` and `launcher-leia-tuning.png` correspond to `shutter.png`, `katanga.png` and `leiasr.png` in [docs/images](images). `launcher.png`, `library.png` and `relief.png` show covers of games named in the README and a made-up folder. Keep real library inventories private.
 
 On a physical GPU, `sj3d_tests.exe autocorrect_bidirectional` checks a moving defect and a depth discontinuity. Check for an unavailable-backend message. `sj3d_tests.exe framegen_nvidia` checks the direction of hardware flow. The optional `sj3d_tests.exe addon` group uses ReShade with synthetic Direct3D applications. No game installation is needed for those tests.
 
@@ -81,7 +93,15 @@ Run `sj3d_tests.exe bridge12_signals` without `--warp` to check the observer on 
 
 To test the incident log on a graphics card, run `sj3d_tests.exe addon12_depth_queue_lifecycle` from the build output directory. The synthetic D3D12 game keeps its texture alive while moving the writer to another thread for 45 pictures. The reader must report a loss and recovery on the same resource.
 
+Run `sj3d_tests.exe --warp` with `side_by_side`, `own_views`, `views_`, `interface_lift` and `steps_` for games that draw both eyes. The pictures are synthetic and no Unreal game is needed. `sj3d_engine.exe --views-of <program>` reads a game’s program without starting it and prints what it found.
+
 Run `sj3d_tests.exe conviction`, `witness`, `steady` and `learned_game` for continuity, depth placement, steady planes and the memory of a game. They need no game and no capture.
+
+Run `sj3d_tests.exe inertia` and `sj3d_tests.exe --warp inertia` for tracking, interruption timing, cuts, HDR and binary reacquisition. The engine enables tracking by default. Use `sj3d_engine.exe --no-inertia` with the usual engine arguments for a control run.
+
+Run `sj3d_tests.exe relief_` for projection, including the isolated-row, group-boundary and diagonal-line checks. The first case compares both eyes in the full and economy modes. Use `sj3d_tests.exe inertia_single_tracking` for the separate case of a failed motion match between measured frames.
+
+Run `sj3d_tests.exe depth_scene_pass` and `sj3d_tests.exe depth_lineage` for interleaved depth sources. On hardware, `sj3d_tests.exe addon12_depth_queue_stamped_scene` checks the same scene under both ReShade versions with an alias barrier before the stamped draw and additional draws after it. Use `sj3d_tests.exe addon12_pool` to check both rotating depth buffers and a deliberately misaligned control.
 
 For a targeted D3D12 check, run `sj3d_tests.exe addon12_depth_queue_competing` from the build output directory with the graphics debug layer installed. The fixture checks the colour and depth markers against each other, even when the busier surface is a decoy. It also checks that automatic geometry records arrive before a pass diary is requested and contain separate scores for both eligible candidates. The saved-copy fixture deliberately misses every eleventh scene copy after warm-up while the decoy remains available. Set `SYPLAY_TEST_RESHADE` to `6.9` or `capture-only` to test the other two modes. A `NOT DONE` message means the fixture did not run.
 
@@ -111,22 +131,30 @@ $env:SJ3D_GPU_BENCH = '1'
 
 For a live comparison, use the same scene, refresh rate and stereo settings with and without the renderer option `--full-quality`. Compare the `GPU passes` and missed-frame counts. A synthetic timing is not a game frame rate.
 
+## Same pictures as before
+
+After moving code or changing a shared path, compare the pictures with those of an earlier build, byte for byte. A recorded capture is replayed on the software renderer in four ways: one view, two views, two whole views, and one view taken as two. No game is started.
+
+```powershell
+pwsh -NoProfile -File .\tools\same_pictures.ps1 -Reference <folder of the earlier build> -Capture <file.sj3d>
+```
+
 ## Package the Windows release
 
 ```powershell
 pwsh -NoProfile -File .\tools\package.ps1
-Get-FileHash ..\SyPlay3D-Releases\0.4.0\SyPlay3D-0.4.0-win64.zip -Algorithm SHA256
+Get-FileHash ..\SyPlay3D-Releases\0.6.0\SyPlay3D-0.6.0-win64.zip -Algorithm SHA256
 ```
 
 The script builds Release, validates the launcher version, checks both official profiles against [their manifest](../profiles/official.txt), extracts the ZIP into a fresh path with spaces and non-ASCII characters, compares hashes and tests the extracted program. The only application at the top level is `SyPlay3D.exe`. Keep `README.txt`, `SHUTTER.md` and the notices alongside it. The renderer, test scene, calibration program, decision replay, adapters, profiles and shaders live under `runtime`. SDK installations, games, test programs, personal settings and recorded frames stay out.
 
-By default the script writes to `..\SyPlay3D-Releases\0.4.0\`, beside the checkout. Use `-Destination` to select another directory. Launcher previews remain in the temporary validation tree under `build`.
+By default the script writes to `..\SyPlay3D-Releases\0.6.0\`, beside the checkout. Use `-Destination` to select another directory. Launcher previews remain in the temporary validation tree under `build`.
 
 | Output | Use on GitHub Releases |
 | --- | --- |
-| `SyPlay3D-0.4.0-win64.zip` | Attach the tested Windows package. |
-| `SyPlay3D-0.4.0-win64.zip.sha256` | Attach the matching checksum. |
-| `SyPlay3D-0.4.0.md` | Paste the contents into the release description. |
+| `SyPlay3D-0.6.0-win64.zip` | Attach the tested Windows package. |
+| `SyPlay3D-0.6.0-win64.zip.sha256` | Attach the matching checksum. |
+| `SyPlay3D-0.6.0.md` | Paste the contents into the release description. |
 
 Keep the version section in [CHANGELOG.md](../CHANGELOG.md) self-contained. Packaging copies that section into the description and appends the archive’s SHA-256. Regenerate all three files together if the package changes. The script does not create a tag or publish a release.
 
@@ -147,6 +175,7 @@ For a signed build, sign the first-party native files in the release build direc
 | `sj3d_engine.exe --signal katanga` | Export a full-size pair on the game GPU and show a mono preview. Start VRScreenCap after the preview appears. |
 | `sj3d_tests.exe katanga` and `sj3d_tests.exe full_sbs` | Exercise both outputs without a headset. Repeat each command with `--warp` for the software renderer. |
 | `sj3d_tests.exe leia_` | Run D3D11 packing and colour tests with a simulated weaver. A physical panel is needed to assess optical crosstalk. |
+| `sj3d_engine.exe --views-of game.exe` | Say whether an Unreal game’s program can draw both eyes. The program is read, never run. |
 | `sj3d_engine.exe --leiasr-info` | Check vendor software and display detection before a panel test. |
 | `sj3d_engine.exe --signal leiasr --leia-mode panel --leia-strength 1.30 --leia-contrast 0.97 --leia-squeeze 0.95 --leia-lift 0.02` | Try the launcher preset. Mode accepts `panel`, `off`, `static` or `dynamic`. The respective numeric ranges are 0–3, 0.50–1, 0.70–1 and 0–0.10. Omit the tuning options to keep the panel defaults and original image. |
 | `sj3d_tests.exe --warp sequential` and `sj3d_tests.exe leap` | Check timing, linear HDR and simulated emitter behaviour. Omit `--warp` for the interactive presentation tests on a real screen. |

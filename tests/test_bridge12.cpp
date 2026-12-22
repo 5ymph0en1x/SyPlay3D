@@ -498,9 +498,10 @@ TEST(bridge12_follow_stamped_pair_is_released_only_after_its_own_motion_proof) {
         auto measured=b.producer.poll_probe();
         CHECK(measured.has_value()==(probe && match));
         BridgeFrame f;
-        if (hidden && flat) CHECK(!b.consumer.acquire(b.engine.ctx.Get(),f,0));
+        if (hidden && flat && !b.producer.inertia_requested()) CHECK(!b.consumer.acquire(b.engine.ctx.Get(),f,0));
         else if (flat) {
             CHECK(b.consumer.acquire(b.engine.ctx.Get(),f,kWait) && f.info.flat && f.info.frame_id==id);
+            if (hidden) CHECK(f.info.relayed && !f.depth && !f.info.excluded_region);
             CHECK(bytes_of(b.engine,f.color.Get())==p.rgba);
         } else CHECK(b.shows(p,id,f) && !f.info.flat);
         return measured;
@@ -585,6 +586,10 @@ TEST(bridge12_follow_stamped_pair_is_released_only_after_its_own_motion_proof) {
     unsigned repeated=0;
     CHECK(!log.drain(generation,[&](const RouteEvent&){++repeated;}));
     CHECK(!repeated);
+    b.consumer.inertia(true);
+    send(70,0,M::Admitted,false,true,false);
+    send(71,1,M::Maintain,true,false,true,true);
+    CHECK(b.producer.relayed_trials()==1 && b.producer.mismatches()==6);
 }
 
 TEST(bridge12_signals_contrast_changes_while_depth_is_stable) {
@@ -908,10 +913,12 @@ TEST(bridge12_lifecycle_keeps_loss_and_recovery_after_detail_budget) {
 TEST(bridge12_lifecycle_flicker_is_bounded) {
     DepthHistory h;
     int count=0;
-    bool limited=false;
+    bool limited=false,summary=false;
     const auto log=[&](const std::string& line){
         ++count;
         if (line.find("rate limited")!=line.npos) limited=true;
+        if (line.find("summary losses 100 open 1 recovered_ms 0-33 99 34-95 0 96-999 0 1000+ 0 total_ms 990 longest_ms 10")!=line.npos)
+            summary=true;
     };
     DepthFrame f;
     for (unsigned i=1;i<=200;++i) {
@@ -921,7 +928,7 @@ TEST(bridge12_lifecycle_flicker_is_bounded) {
         h.shown(i,f.tick,(i%2)==1,log);
     }
     h.finish(log);
-    CHECK(limited && count<=50);
+    CHECK(limited && summary && count<=50);
 }
 
 TEST(bridge12_geometry_log_wrap_reconnect_and_reader_lifetime) {
@@ -1111,6 +1118,72 @@ TEST(bridge12_competing_private_probes_release_slots_without_exposing_flat_frame
         Extra::None,{},0,{},render.Get())==Publish::Done);
     b.producer.finish();
     CHECK(b.shows(p,19,f) && !f.info.flat && b.game.complaints()==0);
+}
+
+TEST(bridge12_relay_current_colour_in_order_without_reusing_depth) {
+    Pair12 b(L"relay_order");
+    const auto a=picture12(b.game,64,36,13);
+    const auto d=picture12(b.game,64,36,57);
+    CHECK(b.producer.wanted() && !b.producer.inertia_requested());
+    b.consumer.inertia(true);
+    b.consumer.regional_depth(true);
+    CHECK(b.producer.inertia_requested());
+    FrameInfo next{3,30,true};
+    next.relayed=true;
+    CHECK(b.producer.publish(b.game.queue.Get(),d.c(),d.d(),next)==Publish::Failed);
+    CHECK(b.send(a,1)==Publish::Done);
+    BridgeFrame f;
+    CHECK(b.shows(a,1,f));
+    b.producer.finish();
+    ComPtr<ID3D12CommandQueue> render;
+    ComPtr<ID3D12Fence> gate;
+    const D3D12_COMMAND_QUEUE_DESC desc{};
+    check(b.game.device->CreateCommandQueue(&desc,IID_PPV_ARGS(&render)),"render queue");
+    check(b.game.device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&gate)),"gate");
+    check(render->Wait(gate.Get(),1),"delay depth");
+    const auto stereo=b.producer.publish(b.game.queue.Get(),a.c(),a.d(),{2,20,true},
+                                        Extra::None,{},0,{},render.Get());
+    const auto colour=b.producer.publish(b.game.queue.Get(),d.c(),{},next);
+    const bool early=b.consumer.acquire(b.engine.ctx.Get(),f,5);
+    check(gate->Signal(1),"release depth");
+    CHECK(stereo==Publish::Done && colour==Publish::Done && !early);
+    b.producer.finish();
+    CHECK(b.consumer.acquire(b.engine.ctx.Get(),f,kWait) && f.info.flat && f.info.relayed &&
+          f.info.frame_id==3 && f.info.qpc==30 && !f.info.excluded_region && !f.depth);
+    CHECK(bytes_of(b.engine,f.color.Get())==d.rgba);
+    CHECK(b.send(a,4)==Publish::Done && b.shows(a,4,f) && !f.info.flat && !f.info.relayed);
+    b.consumer.inertia(false);
+    CHECK(!b.producer.inertia_requested());
+    CHECK(b.producer.publish(b.game.queue.Get(),d.c(),{},next)==Publish::Failed);
+    b.consumer.inertia(true);
+    b.consumer.disconnect();
+    CHECK(b.consumer.connect(b.engine.device.Get(),L"relay_order",b.err));
+    CHECK(b.producer.wanted() && !b.producer.inertia_requested());
+    CHECK(b.game.complaints()==0);
+}
+
+TEST(bridge12_relay_keeps_probe_depth_private) {
+    Pair12 b(L"relay_probe");
+    b.consumer.inertia(true);
+    const auto p=picture12(b.game,64,36,23);
+    ComPtr<ID3D12CommandQueue> render;
+    const D3D12_COMMAND_QUEUE_DESC desc{};
+    check(b.game.device->CreateCommandQueue(&desc,IID_PPV_ARGS(&render)),"render queue");
+    BridgeFrame f;
+    for (uint64_t id=1;id<=12;++id) {
+        FrameInfo info{id,int64_t(id)*10,true};
+        info.relayed=true;
+        CHECK(b.producer.publish(b.game.queue.Get(),p.c(),{},info,
+            Extra::None,{},0,{id,p.depth.Get(),p.depth_state,true},
+            id%2 ? render.Get() : nullptr,{},true)==Publish::Done);
+        b.producer.finish();
+        const auto probe=b.producer.poll_probe();
+        CHECK(probe && probe->token==id);
+        CHECK(b.consumer.acquire(b.engine.ctx.Get(),f,kWait) && f.info.flat && f.info.relayed &&
+              f.info.frame_id==id && !f.info.excluded_region);
+        CHECK(bytes_of(b.engine,f.color.Get())==p.rgba);
+    }
+    CHECK(b.game.complaints()==0);
 }
 
 TEST(bridge12_two_queues_wait_for_both_copies_and_never_recycle_a_pending_pair) {

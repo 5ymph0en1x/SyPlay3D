@@ -76,6 +76,7 @@ public:
     uint64_t denied() const { return denied_; }
     uint64_t watched() const { return watched_; }
     uint32_t additional_pairs() const { return additional_; }
+    uint32_t relayed_trials() const { return relayed_trials_; }
     // The device owns this optional observer for longer than the bridge.
     void observe_receipts(RouteTrace& observer) { receipt_trace_=&observer; }
     // carry: between two strict proofs, the relief goes on as conviction.h says.
@@ -166,7 +167,7 @@ private:
     uint64_t verified_=0,mismatches_=0,last_bad_picture_=0;
     // One StampWriter12 serial per device, independent of survey tokens.
     uint64_t written_stamp_=0;
-    uint32_t forced_flat_=0,additional_=0;
+    uint32_t forced_flat_=0,additional_=0,relayed_trials_=0;
     uint64_t maintained_=0,denied_=0,watched_=0;
     uint64_t searched_=0,recovered_=0,refused_=0;
     uint64_t still_=0,preserved_=0,replayed_=0;

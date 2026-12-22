@@ -19,6 +19,8 @@ struct BridgeFrame {
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> clean;
     // Or the interface alone, see Extra::Layer.
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> layer;
+    // Or the interface alone, to lay over a picture that came without it: Extra::Over.
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> over;
     DXGI_FORMAT color_format = DXGI_FORMAT_UNKNOWN;
     uint32_t width = 0, height = 0, depth_width = 0, depth_height = 0;
     FrameInfo info;
@@ -45,6 +47,7 @@ public:
     // False once another engine has connected: the pictures are its own now.
     bool in_charge() const;
     void regional_depth(bool enable);
+    void inertia(bool enable);
 
     // How much older than the newest picture a verified one may be, when the
     // newest has no depth and the engine reads regional depths.
@@ -73,7 +76,7 @@ public:
 private:
     template <class T> using ComPtr = Microsoft::WRL::ComPtr<T>;
 
-    bool regional_=false;
+    bool regional_=false, inertia_=false;
     bool open_textures(uint32_t generation);
     void hand_back(ID3D11DeviceContext4* ctx);
     void drop_textures();

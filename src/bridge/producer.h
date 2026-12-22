@@ -22,9 +22,11 @@ public:
     // hardware value is sent. Null: a picture without a scene, shown flat.
     // `clean` is the same picture without its interface, when it is known.
     // The card is told, not hurried: the caller presents or flushes next.
+    // `clean`: what tells the interface apart, of the picture's size and kind; `kind`
+    // says what it is.
     Publish publish(ID3D11DeviceContext* ctx, ID3D11Texture2D* color,
                     ID3D11ShaderResourceView* depth, const FrameInfo& info,
-                    ID3D11Texture2D* clean = nullptr);
+                    ID3D11Texture2D* clean = nullptr, Extra kind = Extra::Clean);
 
 private:
     template <class T> using ComPtr = Microsoft::WRL::ComPtr<T>;

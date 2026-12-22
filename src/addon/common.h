@@ -26,6 +26,10 @@ std::wstring bridge_name();
 
 // The game's program, without its path.
 std::string program_name();
+// The game was told to draw its own two views (Unreal's -emulatestereo).
+bool own_views_mode();
+// The engine wants the steps of a picture looked at (StepTrace). Said once.
+bool own_views_steps();
 
 ColorSpace color_space_of(reshade::api::swapchain* chain,uint32_t* raw=nullptr);
 

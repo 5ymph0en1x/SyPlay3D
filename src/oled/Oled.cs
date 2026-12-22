@@ -28,6 +28,10 @@ namespace SyPlay.Oled {
         bool blind, first48, second;
         bool At48 { get { return blind ? first48!=second : options.At48; } }
         LeapState leapState;
+        // The Leap's preparation: the checks give answers in SyPlayLeap's place, and a window drawn for them
+        // never starts it.
+        internal Func<string,KeyValuePair<int,string>> leapRun=null;
+        bool asking, preparing;           // SyPlayLeap is asked where the Leap stands; it writes to it
         readonly List<Action<bool>> afterStop=new List<Action<bool>>();
         int step;
         readonly bool[] visited=new bool[6];
@@ -120,6 +124,8 @@ namespace SyPlay.Oled {
             View.Loaded+=(s,e)=>timer.Start();
             View.Closed+=(s,e)=>timer.Stop();
             View.Closing+=(s,e)=>{
+                // The Leap is being written to: that is let finish.
+                if(preparing) { e.Cancel=true; return; }
                 if(!engine.Running) return;
                 // The engine first: it gives the glasses' screen its mode back on leaving.
                 // Asked again meanwhile, the window still waits for it.
@@ -567,6 +573,48 @@ namespace SyPlay.Oled {
         // A Leap to draw without one: for the checks.
         public void PretendLeap(LeapState now) { LeapIs(now); }
 
+        bool LeapToolThere { get { return leapRun!=null || (!preview && File.Exists(Files.LeapTool)); } }
+        // SyPlayLeap is asked away from the window's thread, and answers on it.
+        void AskLeap(string arguments,Action<KeyValuePair<int,string>> then) {
+            var none=new KeyValuePair<int,string>(4,"absent");
+            if(leapRun!=null || preview) {
+                then(leapRun!=null ? leapRun(arguments) : none);
+                return;
+            }
+            Task.Run(()=>Engine.AskLeap(arguments)).ContinueWith(done=>View.Dispatcher.BeginInvoke(new Action(()=>
+                then(done.IsFaulted ? none : done.Result))));
+        }
+        // Prepares a Leap whose preparation was accepted. The warning is the main window's: nothing is accepted
+        // here, and a Leap never accepted, or one that failed, is sent there.
+        void Prepare() {
+            if(asking || preparing || !LeapToolThere) return;
+            asking=true;
+            Refresh();
+            AskLeap("state",said=>{
+                asking=false;
+                string state=said.Value;
+                if(state!="stock accepted") {
+                    Tell(state=="stock new" || state=="stock failed" ? (Func<string>)(()=>Texts.LeapAskFirst) :
+                         state=="ready" || state=="emitting" ? ()=>Texts.LeapReady :
+                         state=="busy" ? ()=>Texts.LeapPreparing :
+                         state=="absent" ? (Func<string>)(()=>Texts.LeapAbsent) : ()=>Texts.LeapPrepareFailed(state));
+                    if(!preview) LeapIs(Leap.Now());
+                    Refresh();
+                    return;
+                }
+                preparing=true;
+                Tell(()=>Texts.LeapPreparing);
+                Refresh();
+                AskLeap("prepare",done=>{
+                    preparing=false;
+                    string words=done.Value;
+                    Tell(done.Key==0 ? (Func<string>)(()=>Texts.LeapReady) : ()=>Texts.LeapPrepareFailed(words));
+                    if(!preview) LeapIs(Leap.Now());
+                    Refresh();
+                });
+            });
+        }
+
         public void ChooseSimulated() {
             Follow(false);
             chose=true;
@@ -612,7 +660,14 @@ namespace SyPlay.Oled {
             if(leap) {
                 Fill(modeHost,leapState==LeapState.Absent ? StateLine(Level.Warn,Texts.LeapAbsent) :
                               leapState==LeapState.Makers ? StateLine(Level.Warn,Texts.LeapToPrepare) : StateLine(Level.Good,Texts.LeapReady));
-                if(leapState==LeapState.Makers) modeHost.Children.Add(StateLine(Level.Info,Texts.LeapNoTool,6));
+                if(preparing) modeHost.Children.Add(StateLine(Level.Info,Texts.LeapPreparing,6));
+                else if(leapState==LeapState.Makers && !LeapToolThere) modeHost.Children.Add(StateLine(Level.Info,Texts.LeapNoTool,6));
+                else if(leapState==LeapState.Makers) {
+                    var prepare=new Button{Content=Texts.LeapPrepare,HorizontalAlignment=HorizontalAlignment.Left,
+                        Margin=new Thickness(26,10,0,0),IsEnabled=!asking};
+                    prepare.Click+=(s,e)=>Prepare();
+                    modeHost.Children.Add(prepare);
+                }
             } else if(simulated) Fill(modeHost,StateLine(Level.Warn,Texts.ModeSimulated));
             else if(clock==null) Fill(modeHost,StateLine(Level.Info,screens==null ? Texts.Reading : Texts.ModeNoClock));
             else if(mode==true) Fill(modeHost,Say(Texts.ScreenLine(clock),Soft,13),StateLine(Level.Good,Texts.ModeThere,6));

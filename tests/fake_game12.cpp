@@ -22,6 +22,7 @@
 
 #include "apps/args.h"
 #include "core/frame_file.h"
+#include "fake_stereo.h"
 
 using Microsoft::WRL::ComPtr;
 using namespace sj3d;
@@ -76,6 +77,37 @@ float4 HudPS(Out i) : SV_Target {
     const bool cross = all(abs(uv - 0.5) < float2(0.01, 0.018));
     return float4(1, 0.8, 0.2, bar || cross ? 0.75 : 0.0);
 }
+// "unreal_sdr". One eye: the left half of the picture, its number with it; `look`: where
+// the eye begins, and what tells the two eyes apart.
+float4 EyePS(Out i) : SV_Target {
+    const int2 at = int2(i.pos.xy - float2(look.x, 0));
+    float4 c = picture[at];
+    if (any(at >= 32)) c.rgb = c.rgb * look.y + look.z;
+    return c;
+}
+// As many squares as asked, side by side: together, all of the viewport.
+Out QuadVS(uint vertex : SV_VertexID) {
+    Out o;
+    const float2 uv = (kCorner[vertex % 6] + float2(vertex / 6, 0)) / float2(camera.x, 1);
+    o.pos = float4(uv * float2(2, -2) + float2(-1, 1), 0.5, 1);
+    o.world = float3(uv, 0);
+    return o;
+}
+bool within(float2 p, float4 box) { return all(p >= box.xy) && all(p < box.zw); }
+// The interface, on neither of the picture's two numbers. `camera.y`: which part of it;
+// `look`: how large the picture is against 640, and half its width.
+float4 InkPS(Out i) : SV_Target {
+    const float2 at = i.pos.xy, p = at * look.x;
+    if (at.y < 32 && (at.x < 32 || (at.x >= look.y && at.x < look.y + 32))) return 0;
+    if (camera.y > 1.5) return float4(0, 0, 0, 0.4);                        // a menu's film
+    if (camera.y > 0.5) return float4(1, 1, 1, within(p, float4(430, 260, 530, 300)) ? 0.25 : 0);
+    if (within(p, float4(60, 60, 160, 90))) return 1;                       // solid white
+    if (within(p, float4(200, 60, 420, 110))) return float4(0.9, 0.35, 0.1, 0.5);
+    if (within(p, float4(60, 130, 260, 150))) return float4(0, 0, 0, (int(p.x) / 3) & 1);
+    if (within(p, float4(100, 200, 540, 230))) return float4(0.2, 0.7, 1, (p.x - 100) / 440);
+    return 0;
+}
+float4 PutPS(Out i) : SV_Target { return picture[int2(i.pos.xy * look.x)]; }
 [numthreads(1, 1, 1)]
 void IdleCS() {}
 )";
@@ -114,7 +146,7 @@ public:
     // has no complete copy, and empty presents come in between.
     bool pool() const { return trick_.rfind("pool",0)==0; }
     bool in_the_dark() const { return trick_=="dark_queue" || trick_=="lost_queue"; }
-    bool stamped() const { return early() || trick_=="multi_stamp_queue" || trick_=="missing_stamp_queue" || trick_=="stamp_queue" || trick_=="gap_queue" || in_the_dark() ||
+    bool stamped() const { return early() || trick_=="tail_queue" || trick_=="multi_stamp_queue" || trick_=="missing_stamp_queue" || trick_=="stamp_queue" || trick_=="gap_queue" || in_the_dark() ||
                                 trick_=="lifecycle_queue" || late_command() || pool(); }
 
     Game(HWND window, std::string trick, bool debug) : trick_(std::move(trick)), debug_(debug) {
@@ -141,6 +173,10 @@ public:
         desc.Format = kShown;
         desc.SampleDesc.Count = 1;
         desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        if (sdr()) {
+            desc.Format = sdr_format();
+            desc.BufferUsage |= DXGI_USAGE_SHADER_INPUT;     // it blurs what it shows
+        }
         desc.BufferCount = 3;
         desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
         if (trick_ == "hdr_startup") {
@@ -164,15 +200,24 @@ public:
                                                      IID_PPV_ARGS(&picture.allocators[i])),
                      "an allocator");
             }
+        for (auto& list : views_)
+            if (sdr()) {
+                must(device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                     IID_PPV_ARGS(&list.allocator)), "an allocator");
+                must(device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                list.allocator.Get(), nullptr,
+                                                IID_PPV_ARGS(&list.list)), "a list");
+                must(list.list->Close(), "a list");
+            }
         for (auto& list : lists_) {
             must(device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
                                             pictures_[0].allocators[&list - lists_].Get(),
                                             nullptr, IID_PPV_ARGS(&list)), "a list");
             must(list->Close(), "a list");
         }
-        targets_ = heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 7, false);
+        targets_ = heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 11, false);
         depths_ = heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 4, false);
-        reads_ = heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2, true);
+        reads_ = heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 12, true);
         make_pipelines();
         if (trick_=="bundle") {
             // Reuse two immutable bundles while the direct parents are
@@ -200,7 +245,8 @@ public:
     }
 
     void frame(int index) {
-        if (trick_ == "resize" && index == 30) resize(512, 288, true);
+        if ((trick_ == "resize" || trick_ == "unreal_sdr_resize") && index == 30)
+            resize(512, 288, true);
         // Requiem's startup sequence at quarter resolution, in a hidden window.
         // The last reset keeps the dimensions and follows a live SDR -> PQ switch.
         if (trick_ == "hdr_startup") {
@@ -234,6 +280,8 @@ public:
         std::thread third([&] { half(lists_[2].Get(), 1, index, menu); });
         std::thread last([&] { finish(lists_[3].Get(), shown, index); });
         begin(lists_[0].Get());
+        std::vector<ID3D12CommandList*> views;
+        if (sdr()) views = record_views(shown, index);
         second.join();
         third.join();
         last.join();
@@ -294,6 +342,7 @@ public:
         // Some games have a thread that only submits.
         if (trick_ == "worker" || trick_=="worker_queue" || separate_lists()) std::thread(submit).join();
         else submit();
+        if (!views.empty()) queue_->ExecuteCommandLists(UINT(views.size()), views.data());
         must(chain_->Present(0, 0), "Present");
         if (trick_ == "generated" || pool()) must(chain_->Present(0, 0), "Present");    // made of nothing
         queue_->Signal(fence_.Get(), ++value_);
@@ -312,6 +361,7 @@ public:
     }
 
     // How many references to the device outlive the game's own.
+    double shape() const { return double(width_) / double(height_); }
     unsigned long close() {
         wait_for(value_);
         if (debug_) complain();
@@ -367,7 +417,9 @@ private:
                                          D3D12_MEMORY_POOL_UNKNOWN, 0, 0};
         const bool is_depth = (flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0;
         D3D12_CLEAR_VALUE clear = {};
-        clear.Format = is_depth ? depth_view_format(format) : format;
+        clear.Format = is_depth ? depth_view_format(format)
+                       : format == DXGI_FORMAT_R8G8B8A8_TYPELESS ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+                                                                 : format;
         if (is_depth) clear.DepthStencil.Depth = depth;
         else clear.Color[3] = 1.0f;
         ComPtr<ID3D12Resource> t;
@@ -462,6 +514,14 @@ private:
         lay_pso_ = make(full_vs, code("LayPS", "ps_5_0"), kShown, DXGI_FORMAT_UNKNOWN,
                         Test::Off, false);
 
+        if (sdr()) {
+            const auto quad_vs = code("QuadVS", "vs_5_0"), put_ps = code("PutPS", "ps_5_0");
+            const auto none = DXGI_FORMAT_UNKNOWN;
+            eye_pso_ = make(full_vs, code("EyePS", "ps_5_0"), sdr_format(), none, Test::Off, false);
+            ink_pso_ = make(quad_vs, code("InkPS", "ps_5_0"), sdr_view(), none, Test::Off, true);
+            plain_pso_ = make(quad_vs, code("SquarePS", "ps_5_0"), sdr_view(), none, Test::Off, false);
+            put_pso_ = make(full_vs, put_ps, sdr_view(), none, Test::Off, false);
+        }
         const auto idle = code("IdleCS", "cs_5_0");
         D3D12_COMPUTE_PIPELINE_STATE_DESC c = {};
         c.pRootSignature = signature_.Get();
@@ -516,12 +576,16 @@ private:
         picture_ = texture(width, height, kShown, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         device_->CreateRenderTargetView(picture_.Get(), nullptr, at(targets_, 3));
+        if (like_unreal())
+            kept_ = texture(width, height, kShown, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                            D3D12_RESOURCE_STATE_COPY_DEST);
         if (competing() || trick_=="other_queue" || trick_=="alias_queue" || trick_=="partial_queue" ||
-            stamped()) {
+            stamped() || (like_unreal() && trick_ != "unreal_direct")) {
             composed_=texture(width,height,kShown,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,kTarget);
             device_->CreateRenderTargetView(composed_.Get(),nullptr,at(targets_,6));
         }
         device_->CreateShaderResourceView(picture_.Get(), nullptr, at(reads_, 0));
+        if (sdr()) make_views();
         const DXGI_FORMAT format =
             reversed() ? DXGI_FORMAT_R32G8X24_TYPELESS : DXGI_FORMAT_R24G8_TYPELESS;
         scene_ = texture(width, height, format, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
@@ -553,7 +617,7 @@ private:
                                          D3D12_MEMORY_POOL_UNKNOWN, 0, 0};
         D3D12_CLEAR_VALUE empty = {};
         empty.Format = kLayer;
-        must(device_->CreateCommittedResource(&p, D3D12_HEAP_FLAG_NONE, &d, kLayerRead, &empty,
+        must(device_->CreateCommittedResource(&p, D3D12_HEAP_FLAG_NONE, &d, layer_read(), &empty,
                                               IID_PPV_ARGS(&layer_)), "the layer");
         for (UINT mip = 0; mip < 2; ++mip) {
             D3D12_RENDER_TARGET_VIEW_DESC target = {};
@@ -593,8 +657,315 @@ private:
     }
 
     bool like_cyberpunk() const { return trick_ == "cyber" || trick_ == "film"; }
+    // Unreal, in HDR: the interface on a layer of its own, left for pixel shaders
+    // only; the finished picture on a texture of its own, kept as it is before the
+    // layer is laid over it, then copied whole onto the shown picture.
+    // "unreal_region": the same, its whole copies asked as copies of a region with no
+    // box, which some engines prefer; "unreal_boxed": of a region that is all of it.
+    // "unreal_direct": the layer is laid on the shown picture itself, kept before.
+    // "unreal_twice": the picture is kept once more after the layer was laid.
+    // "unreal_split": the picture changes state in two halves, another change between them.
+    // "unreal_neon": the lower right quarter of the picture loses its green before the layer.
+    bool like_unreal() const {
+        return trick_ == "unreal" || trick_ == "unreal_region" || trick_ == "unreal_boxed" ||
+               trick_ == "unreal_direct" || trick_ == "unreal_twice" || trick_ == "unreal_neon" ||
+               trick_ == "unreal_split";
+    }
+    void copy_whole(ID3D12GraphicsCommandList* list, ID3D12Resource* to, ID3D12Resource* from) {
+        if (trick_ != "unreal_region" && trick_ != "unreal_boxed")
+            return list->CopyResource(to, from);
+        const D3D12_TEXTURE_COPY_LOCATION dst = {to, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+                                          src = {from, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        const D3D12_BOX all = {0, 0, 0, UINT(width_), UINT(height_), 1};
+        list->CopyTextureRegion(&dst, 0, 0, 0, &src, trick_ == "unreal_boxed" ? &all : nullptr);
+    }
+    // Unreal without HDR: each view drawn on a texture of its own and copied into its half
+    // of one picture, then the interface blended straight over both. Hellraiser, three ways:
+    // "unreal_sdr": into a picture of its own, copied whole onto the shown one in the end;
+    // a piece of it is blurred and put back between two parts of the interface.
+    // "unreal_sdr_back": into the shown picture itself.
+    // "unreal_sdr_menu": the same under a menu, which puts back what it blurred by one
+    // triangle in the viewport of the whole picture, cut to its panel.
+    // Then what else a game may do:
+    // "_early": the right view's list is recorded one picture ahead.
+    // "_one": all in one list.
+    // "_typeless": eight bits, its own picture typeless and drawn on as sRGB.
+    // "_resize": it changes size.
+    // "_again": left view, interface, right view, and the interface once more.
+    // "_kept": the views are drawn on one picture, and that one copied whole onto another,
+    // which gets the interface.
+    // And where the picture cannot be known without its interface:
+    // "_bare": there is none.
+    // "_covered": the whole picture is drawn anew after the views were copied.
+    // "_between": left view, interface, right view.
+    // "_stale": from the 21st picture on, the right view stays what it was.
+    // "_each": each view has an interface of its own.
+    // "_smaller": put together at half the size, then drawn on the shown picture.
+    bool sdr() const { return trick_.rfind("unreal_sdr", 0) == 0; }
+    bool sdr(const char* which) const { return trick_ == std::string("unreal_sdr_") + which; }
+    bool sdr_on_back() const { return sdr("back") || sdr("menu"); }
+    DXGI_FORMAT sdr_format() const { return sdr("typeless") ? DXGI_FORMAT_R8G8B8A8_UNORM : kShown; }
+    DXGI_FORMAT sdr_view() const {
+        return sdr("typeless") ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : sdr_format();
+    }
+    // Where each target of it is, and each table of what is read.
+    static constexpr UINT kOwn = 6, kEye = 7, kSmall = 9, kFirst = 10, kReadOwn = 2, kReadBack = 4, kReadSmall = 10;
+
+    void make_views() {
+        const UINT w = sdr("smaller") ? width_ / 2 : width_, h = sdr("smaller") ? height_ / 2 : height_;
+        const auto drawn = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        const auto target = [&](ID3D12Resource* r, DXGI_FORMAT format, UINT where) {
+            D3D12_RENDER_TARGET_VIEW_DESC v = {format, D3D12_RTV_DIMENSION_TEXTURE2D, {}};
+            device_->CreateRenderTargetView(r, &v, at(targets_, where));
+        };
+        const auto read = [&](ID3D12Resource* r, DXGI_FORMAT format, UINT table) {
+            D3D12_SHADER_RESOURCE_VIEW_DESC v = {format, D3D12_SRV_DIMENSION_TEXTURE2D,
+                                                 D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, {}};
+            v.Texture2D.MipLevels = 1;
+            for (UINT i = 0; i < 2; ++i) device_->CreateShaderResourceView(r, &v, at(reads_, table + i));
+        };
+        for (UINT eye = 0; eye < 2; ++eye) {
+            eyes_[eye] = texture(width_, height_, sdr_format(), drawn, kTarget);
+            target(eyes_[eye].Get(), sdr_format(), kEye + eye);
+        }
+        if (!sdr_on_back()) {
+            composed_ = texture(w, h, sdr("typeless") ? DXGI_FORMAT_R8G8B8A8_TYPELESS : kShown, drawn,
+                                kTarget);
+            target(composed_.Get(), sdr_view(), kOwn);
+            read(composed_.Get(), sdr_view(), kReadOwn);
+        }
+        for (UINT i = 0; i < 3; ++i) read(backs_[i].Get(), sdr_format(), kReadBack + 2 * i);
+        small_ = texture(width_ / 4, height_ / 4, sdr_view(), drawn, kTarget);
+        target(small_.Get(), sdr_view(), kSmall);
+        read(small_.Get(), sdr_view(), kReadSmall);
+        make_read_back(eyes_[0].Get(), clean_truth_);
+        if (sdr("kept")) {
+            first_ = texture(width_, height_, sdr_format(), drawn, kTarget);
+            target(first_.Get(), sdr_format(), kFirst);
+        }
+    }
+
+    void read_from(ID3D12GraphicsCommandList4* list, UINT table) {
+        D3D12_GPU_DESCRIPTOR_HANDLE g = reads_->GetGPUDescriptorHandleForHeapStart();
+        g.ptr += UINT64(table) * device_->GetDescriptorHandleIncrementSize(
+                                     D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        list->SetGraphicsRootDescriptorTable(1, g);
+    }
+    void tell(ID3D12GraphicsCommandList4* list, float a, float b, float c, float d, float e,
+              float f, float g = 0) {
+        const float values[8] = {a, b, 0, c, d, e, f, g};
+        list->SetGraphicsRoot32BitConstants(0, 8, values, 0);
+    }
+
+    // What the views and the interface go into: a picture of the game's own, or the shown.
+    ID3D12Resource* sheet(UINT shown) const {
+        return sdr_on_back() ? backs_[shown].Get() : composed_.Get();
+    }
+    void one_view(ID3D12GraphicsCommandList4* list, UINT eye, UINT shown, int index) {
+        // The second eye is drawn at the left of its texture, or where it will go.
+        const bool kept = sdr("kept");
+        const float w = float(width_ / 2), x = eye && (sdr_on_back() || kept) ? w : 0;
+        ID3D12Resource *const from = kept ? first_.Get() : eyes_[eye].Get(), *const to = sheet(shown);
+        const auto target = at(targets_, kept ? kFirst : kEye + eye);
+        const D3D12_VIEWPORT view = {x, 0, w, float(height_), 0, 1};
+        const D3D12_RECT all = {0, 0, LONG(width_), LONG(height_)};
+        list->RSSetViewports(1, &view);
+        list->RSSetScissorRects(1, &all);
+        list->OMSetRenderTargets(1, &target, FALSE, nullptr);
+        read_from(list, 0);
+        tell(list, 0, 0, 0, x, eye ? 0.75f : 1.0f, eye ? 0.125f : 0.0f);
+        list->SetPipelineState(eye_pso_.Get());
+        list->DrawInstanced(3, 1, 0, 0);
+        if (eye && sdr("stale") && index >= 20) return;
+        if (kept) {
+            if (!eye) return;
+            barrier(list, from, kTarget, kSource);
+            barrier(list, to, kTarget, D3D12_RESOURCE_STATE_COPY_DEST);
+            list->CopyResource(to, from);
+            barrier(list, to, D3D12_RESOURCE_STATE_COPY_DEST, kTarget);
+            barrier(list, from, kSource, kTarget);
+            if (index == kTruth) copy_out(list, from, kTarget, clean_truth_);
+            return;
+        }
+
+        const auto before = !eye && sdr_on_back() ? D3D12_RESOURCE_STATE_PRESENT : kTarget;
+        barrier(list, from, kTarget, kSource);
+        barrier(list, to, before, D3D12_RESOURCE_STATE_COPY_DEST);
+        const UINT by = sdr("smaller") ? 2 : 1, half = width_ / 2;
+        D3D12_BOX box = {UINT(x), 0, 0, UINT(x) + half / by, height_ / by, 1};
+        D3D12_TEXTURE_COPY_LOCATION src = {from, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
+                                    dst = {to, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
+        list->CopyTextureRegion(&dst, eye * half / by, 0, 0, &src, &box);
+        barrier(list, to, D3D12_RESOURCE_STATE_COPY_DEST, kTarget);
+        if (index == kTruth) {
+            // The truth from the views themselves, not from what they are copied into.
+            dst = {clean_truth_.buffer.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
+            dst.PlacedFootprint = clean_truth_.place;
+            box = {UINT(x), 0, 0, UINT(x) + half, height_, 1};
+            list->CopyTextureRegion(&dst, eye * half, 0, 0, &src, &box);
+        }
+        barrier(list, from, kSource, kTarget);
+    }
+
+    void ink(ID3D12GraphicsCommandList4* list, float part, UINT quads) {
+        tell(list, float(quads), part, 0, 640.0f / float(width_), float(width_ / 2), 0);
+        list->SetPipelineState(ink_pso_.Get());
+        list->DrawInstanced(6 * quads, 1, 0, 0);
+    }
+    void interface_over(ID3D12GraphicsCommandList4* list, UINT shown) {
+        ID3D12Resource* const on = sheet(shown);
+        const auto target = at(targets_, sdr_on_back() ? shown : kOwn), small_one = at(targets_, kSmall);
+        const float w = float(on->GetDesc().Width), h = float(on->GetDesc().Height);
+        const float by = float(width_) / 640.0f;
+        const D3D12_RECT panel = {LONG(420 * by), LONG(250 * by), LONG(540 * by), LONG(310 * by)};
+        list->OMSetRenderTargets(1, &target, FALSE, nullptr);
+        place(list, w, h);
+        read_from(list, 0);
+        if (sdr("covered")) {
+            tell(list, 0, 0, 0, 1, 0, 0);
+            list->SetPipelineState(put_pso_.Get());
+            list->DrawInstanced(3, 1, 0, 0);
+        }
+        if (sdr("bare")) return;
+        if (sdr("each")) {
+            for (UINT eye = 0; eye < 2; ++eye) {
+                const D3D12_VIEWPORT view = {float(eye) * w / 2, 0, w / 2, h, 0, 1};
+                list->RSSetViewports(1, &view);
+                ink(list, 0, 4);
+            }
+            return;
+        }
+        if (sdr("menu")) {
+            ink(list, 2, 1);
+            // Two solid triangles, on a piece of it.
+            const D3D12_RECT piece = {LONG(440 * by), LONG(120 * by), LONG(520 * by), LONG(160 * by)};
+            list->RSSetScissorRects(1, &piece);
+            tell(list, 1, 0, 0, 0, 0, 0, 0.3f);
+            list->SetPipelineState(plain_pso_.Get());
+            list->DrawInstanced(6, 1, 0, 0);
+            place(list, w, h);
+        }
+        ink(list, 0, 4);
+        // What is behind a panel, smaller, then put back.
+        constexpr auto shader = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        barrier(list, on, kTarget, shader);
+        list->OMSetRenderTargets(1, &small_one, FALSE, nullptr);
+        place(list, float(width_ / 4), float(height_ / 4));
+        read_from(list, sdr_on_back() ? kReadBack + 2 * shown : kReadOwn);
+        tell(list, 0, 0, 0, 4, 0, 0);
+        list->SetPipelineState(put_pso_.Get());
+        list->DrawInstanced(3, 1, 0, 0);
+        barrier(list, on, shader, kTarget);
+        barrier(list, small_.Get(), kTarget, shader);
+        list->OMSetRenderTargets(1, &target, FALSE, nullptr);
+        place(list, w, h);
+        if (!sdr("menu")) {
+            const D3D12_VIEWPORT view = {float(panel.left), float(panel.top),
+                                         float(panel.right - panel.left),
+                                         float(panel.bottom - panel.top), 0, 1};
+            list->RSSetViewports(1, &view);
+        }
+        list->RSSetScissorRects(1, &panel);
+        read_from(list, kReadSmall);
+        tell(list, 0, 0, 0, 0.25f, 0, 0);
+        list->DrawInstanced(3, 1, 0, 0);
+        barrier(list, small_.Get(), shader, kTarget);
+        place(list, w, h);
+        ink(list, 1, 10);
+    }
+
+    void show(ID3D12GraphicsCommandList4* list, UINT shown, bool truth) {
+        ID3D12Resource *const back = backs_[shown].Get(), *const on = sheet(shown);
+        constexpr auto shader = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        auto state = kTarget;
+        if (sdr("smaller")) {
+            const auto target = at(targets_, shown);
+            barrier(list, on, kTarget, shader);
+            barrier(list, back, D3D12_RESOURCE_STATE_PRESENT, kTarget);
+            list->OMSetRenderTargets(1, &target, FALSE, nullptr);
+            place(list, float(width_), float(height_));
+            read_from(list, kReadOwn);
+            tell(list, 0, 0, 0, 0.5f, 0, 0);
+            list->SetPipelineState(put_pso_.Get());
+            list->DrawInstanced(3, 1, 0, 0);
+            barrier(list, on, shader, kTarget);
+        } else if (on != back) {
+            state = D3D12_RESOURCE_STATE_COPY_DEST;
+            barrier(list, on, kTarget, kSource);
+            barrier(list, back, D3D12_RESOURCE_STATE_PRESENT, state);
+            list->CopyResource(back, on);
+            barrier(list, on, kSource, kTarget);
+        }
+        if (truth) copy_out(list, back, state, color_truth_);
+        barrier(list, back, state, D3D12_RESOURCE_STATE_PRESENT);
+    }
+
+    // Four lists more, submitted in this order: a view, the other, the interface, the end.
+    // They are never recorded in it.
+    std::vector<ID3D12CommandList*> record_views(UINT shown, int index) {
+        const auto open = [&](int of, UINT what) {
+            Own& own = views_[(of % 3) * 4 + what];
+            must(own.allocator->Reset(), "an allocator");
+            must(own.list->Reset(own.allocator.Get(), nullptr), "a list");
+            own.list->SetGraphicsRootSignature(signature_.Get());
+            own.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ID3D12DescriptorHeap* const heaps[] = {reads_.Get()};
+            own.list->SetDescriptorHeaps(1, heaps);
+            return own.list.Get();
+        };
+        const auto view = [&](int of, UINT eye) {
+            auto* const list = open(of, eye);
+            one_view(list, eye, shown, of);
+            must(list->Close(), "Close");
+        };
+        const auto rest = [&] {
+            auto* const over = open(index, 2);
+            interface_over(over, shown);
+            must(over->Close(), "Close");
+            auto* const end = open(index, 3);
+            show(end, shown, index == kTruth);
+            must(end->Close(), "Close");
+        };
+        const auto list = [&](UINT what) { return views_[(index % 3) * 4 + what].list.Get(); };
+        const bool twice = sdr("again"), between = sdr("between");
+        if (sdr("one") || twice || between) {
+            auto* const all = open(index, 0);
+            one_view(all, 0, shown, index);
+            if (twice || between) interface_over(all, shown);
+            one_view(all, 1, shown, index);
+            if (!between) interface_over(all, shown);
+            show(all, shown, index == kTruth);
+            must(all->Close(), "Close");
+            return {all};
+        }
+        if (sdr("early")) {
+            // The next picture's right view first of all; this one's was, a picture ago.
+            if (!index) view(0, 1);
+            view(index + 1, 1);
+            rest();
+            view(index, 0);
+        } else if (sdr_on_back()) {
+            rest();
+            view(index, 1);
+            view(index, 0);
+        } else {
+            std::thread right([&] { view(index, 1); }), over(rest);
+            view(index, 0);
+            right.join();
+            over.join();
+        }
+        return {list(0), list(1), list(2), list(3)};
+    }
+
+    bool layer_apart() const { return like_cyberpunk() || like_unreal(); }
+    D3D12_RESOURCE_STATES layer_read() const {
+        return like_unreal() ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE : kLayerRead;
+    }
     bool late_pass() const { return trick_=="latewrite" || trick_=="readonly"; }
-    bool separate_lists() const { return trick_=="indoor" || trick_=="orphan"; }
+    bool separate_lists() const {
+        return trick_=="indoor" || trick_=="orphan" || trick_=="indoor_tail" ||
+               trick_=="indoor_redraw" || trick_=="indoor_cycle" || trick_=="indoor_handoff";
+    }
 
     // The depth and its stencil are not always in the same state.
     bool apart() const { return trick_ == "planes" || trick_ == "stencil" || trick_=="checkpoint"; }
@@ -604,10 +975,12 @@ private:
 
     static void barrier(ID3D12GraphicsCommandList4* list, ID3D12Resource* r,
                         D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to,
-                        UINT plane = kAll) {
+                        UINT plane = kAll,
+                        D3D12_RESOURCE_BARRIER_FLAGS half = D3D12_RESOURCE_BARRIER_FLAG_NONE) {
         if (from == to) return;
         D3D12_RESOURCE_BARRIER b = {};
         b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Flags = half;
         b.Transition = {r, plane, from, to};
         list->ResourceBarrier(1, &b);
     }
@@ -684,6 +1057,10 @@ private:
                 }
                 return;
             }
+            if (trick_=="indoor_handoff" && index>=80 && index%3==0) {
+                barrier(list,scene_.Get(),kWrite,between(),0);
+                barrier(list,scene_.Get(),between(),kWrite,0);
+            }
             list->OMSetRenderTargets(1,&target,FALSE,&depth);
             place(list,float(width_),float(height_));
             list->SetPipelineState(scene_pso_.Get());
@@ -704,6 +1081,12 @@ private:
         // Read by the game's shaders while the depth is still being drawn.
         if (which && trick_ == "stencil") barrier(list, scene_.Get(), kWrite, kStencilRead, 1);
         const bool passes = trick_ == "passes" || trick_ == "dropped";
+        if (!which && trick_=="tail_queue") {
+            // End the global live-state history before the stamped draw.
+            D3D12_RESOURCE_BARRIER reuse{};
+            reuse.Type=D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+            list->ResourceBarrier(1,&reuse);
+        }
         if (passes) {
             D3D12_RENDER_PASS_RENDER_TARGET_DESC colour = {};
             colour.cpuDescriptor = target;
@@ -760,6 +1143,11 @@ private:
         const bool missed_copy=which && ((trick_=="multi_stamp_queue" && index>=90 && index%11==0) ||
                                          (pool() && index%3==0));
         if (which && !menu && !missed_copy) square(list, index);
+        // The scene and its frame marker are in the first writing list.
+        // One or two late draws repeat just the marker before the alias.
+        if (trick_=="tail_queue") {
+            if (!which || (index&1)) square(list,index);
+        }
         if (which && competing()) {
             // Hellraiser: two full-resolution depth surfaces on the render
             // queue. The more expensive, later one has the wrong geometry.
@@ -798,7 +1186,7 @@ private:
                 // Invalidate the snapshot taken at the earlier DSV switch.
                 list->OMSetRenderTargets(1,&target,FALSE,&depth);
                 square(list,index);
-            } else if ((trick_!="gap_queue" || index<90 || index%11) &&
+            } else if (trick_!="tail_queue" && (trick_!="gap_queue" || index<90 || index%11) &&
                        // Hellraiser 13:38:53: two originals in a row without any depth.
                        (trick_!="lost_queue" || index<240 || index%60>1)) {
                 list->OMSetRenderTargets(0,nullptr,FALSE,&depth);
@@ -881,7 +1269,7 @@ private:
         ID3D12DescriptorHeap* const heaps[] = {reads_.Get()};
         list->SetDescriptorHeaps(1, heaps);
         list->SetGraphicsRootDescriptorTable(1, reads_->GetGPUDescriptorHandleForHeapStart());
-        barrier(list, layer_.Get(), kLayerRead, kTarget);
+        barrier(list, layer_.Get(), layer_read(), kTarget);
         list->OMSetRenderTargets(1, &whole, FALSE, nullptr);
         list->ClearRenderTargetView(whole, nothing, 0, nullptr);
         place(list, float(width_), float(height_));
@@ -889,13 +1277,13 @@ private:
         const float values[8] = {0, 0, 0, 0, 0, trick_ == "film" ? 1.0f : 0.0f, 0, 0};
         list->SetGraphicsRoot32BitConstants(0, 8, values, 0);
         list->DrawInstanced(3, 1, 0, 0);
-        barrier(list, layer_.Get(), kTarget, kLayerRead, 0);
+        barrier(list, layer_.Get(), kTarget, layer_read(), 0);
         list->OMSetRenderTargets(1, &small_one, FALSE, nullptr);
         place(list, float(width_ / 2), float(height_ / 2));
         list->SetPipelineState(half_pso_.Get());
         list->DrawInstanced(3, 1, 0, 0);
-        barrier(list, layer_.Get(), kTarget, kLayerRead, 1);
-        if (truth) copy_out(list, layer_.Get(), kLayerRead, layer_truth_, 0);
+        barrier(list, layer_.Get(), kTarget, layer_read(), 1);
+        if (truth) copy_out(list, layer_.Get(), layer_read(), layer_truth_, 0);
     }
 
     // The last list: the finished picture, its interface, and the truth once.
@@ -941,6 +1329,17 @@ private:
             for (int i=0;i<3;++i) rows(list,0,100,6.f,.25f);
         }
         if (separate_lists()) {
+            const int phase=trick_=="indoor_cycle" ? (index/80)%3 :
+                (trick_=="indoor_handoff" && index>=80 && index%3==1 ? 1 : 0);
+            if (trick_=="indoor_tail" || trick_=="indoor_redraw" || phase) {
+                // A late list immediately transitions the planes after the
+                // draw. The earlier saved scene is still private and intact.
+                const auto target=at(targets_,3),depth=at(depths_,1);
+                list->OMSetRenderTargets(1,&target,FALSE,&depth);
+                place(list,float(width_),float(height_));
+                list->SetPipelineState(scene_pso_.Get());
+                rows(list,0,(trick_=="indoor_tail" || phase==1) ? 1u : 100u,0,1);
+            }
             // Same plane transitions as the 21:25:57 trace, after the last
             // writing list. At present either plane could still be writable.
             barrier(list,scene_.Get(),kWrite,between(),0);
@@ -956,7 +1355,8 @@ private:
             barrier(list, scene_.Get(), kWrite, between());
         }
         barrier(list, picture_.Get(), kTarget, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-        const bool apart_from_it = like_cyberpunk();
+        if (sdr()) return;          // the rest is on lists of its own: record_views
+        const bool apart_from_it = layer_apart();
         if (apart_from_it) draw_layer(list, truth);
         if (!composed_) barrier(list, back, D3D12_RESOURCE_STATE_PRESENT, kTarget);
         const auto target = at(targets_, composed_ ? 6 : shown);
@@ -970,8 +1370,31 @@ private:
             const float values[8]={0,0,0,0,trick_=="pool_wrong"?2.0f:0.0f,0,0,0};
             list->SetGraphicsRoot32BitConstants(0,8,values,0);
         }
+        if (like_unreal()) {
+            // The finished picture first, alone; and a copy of it as it is.
+            const float values[8] = {};
+            list->SetGraphicsRoot32BitConstants(0, 8, values, 0);
+            list->SetPipelineState(finish_pso_.Get());
+            list->DrawInstanced(3, 1, 0, 0);
+            ID3D12Resource* const final = composed_ ? composed_.Get() : back;
+            if (truth) copy_out(list, final, kTarget, clean_truth_);
+            barrier(list, final, kTarget, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            copy_whole(list, kept_.Get(), final);
+            barrier(list, final, D3D12_RESOURCE_STATE_COPY_SOURCE, kTarget);
+            if (trick_ == "unreal_neon") {
+                const float neon[4] = {1, 0, 1, 1};
+                const D3D12_RECT right = {LONG(width_ / 2), LONG(height_ / 2), LONG(width_), LONG(height_)};
+                list->ClearRenderTargetView(target, neon, 1, &right);
+                list->OMSetRenderTargets(1, &target, FALSE, nullptr);
+            }
+        }
         list->SetPipelineState(apart_from_it ? lay_pso_.Get() : finish_pso_.Get());
         list->DrawInstanced(3, 1, 0, 0);
+        if (trick_ == "unreal_twice") {
+            barrier(list, composed_.Get(), kTarget, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            copy_whole(list, kept_.Get(), composed_.Get());
+            barrier(list, composed_.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, kTarget);
+        }
         if (!apart_from_it) {
             list->SetPipelineState(hud_pso_.Get());
             list->DrawInstanced(3, 1, 0, 0);
@@ -979,9 +1402,13 @@ private:
         if (composed_) {
             // The final operation in the StarRupture report is a copy into BACK.
             if (truth) copy_out(list,composed_.Get(),kTarget,color_truth_);
-            barrier(list,composed_.Get(),kTarget,D3D12_RESOURCE_STATE_COPY_SOURCE);
+            const bool split = trick_ == "unreal_split";
+            barrier(list,composed_.Get(),kTarget,D3D12_RESOURCE_STATE_COPY_SOURCE,kAll,
+                    split ? D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY : D3D12_RESOURCE_BARRIER_FLAG_NONE);
             barrier(list,back,D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_COPY_DEST);
-            list->CopyResource(back,composed_.Get());
+            if (split) barrier(list,composed_.Get(),kTarget,D3D12_RESOURCE_STATE_COPY_SOURCE,kAll,
+                               D3D12_RESOURCE_BARRIER_FLAG_END_ONLY);
+            copy_whole(list,back,composed_.Get());
             barrier(list,back,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_PRESENT);
             barrier(list,composed_.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,kTarget);
             return;
@@ -996,6 +1423,18 @@ private:
     };
     void copy_out(ID3D12GraphicsCommandList4* list, ID3D12Resource* from,
                   D3D12_RESOURCE_STATES state, ReadBack& to, UINT plane = kAll) {
+        make_read_back(from, to);
+        barrier(list, from, state, kSource, plane);
+        D3D12_TEXTURE_COPY_LOCATION src = {}, dst = {};
+        src.pResource = from;
+        src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        dst.pResource = to.buffer.Get();
+        dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        dst.PlacedFootprint = to.place;
+        list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        barrier(list, from, kSource, state, plane);
+    }
+    void make_read_back(ID3D12Resource* from, ReadBack& to) {
         const D3D12_RESOURCE_DESC d = from->GetDesc();
         UINT64 total = 0;
         device_->GetCopyableFootprints(&d, 0, 1, 0, &to.place, nullptr, nullptr, &total);
@@ -1011,15 +1450,6 @@ private:
         must(device_->CreateCommittedResource(&p, D3D12_HEAP_FLAG_NONE, &b,
                                               D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
                                               IID_PPV_ARGS(&to.buffer)), "a read-back");
-        barrier(list, from, state, kSource, plane);
-        D3D12_TEXTURE_COPY_LOCATION src = {}, dst = {};
-        src.pResource = from;
-        src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        dst.pResource = to.buffer.Get();
-        dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-        dst.PlacedFootprint = to.place;
-        list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
-        barrier(list, from, kSource, state, plane);
     }
 
     void keep_truth() {
@@ -1041,6 +1471,10 @@ private:
         if (layer_truth_.buffer) {
             truth_.layer.resize(truth_.rgba.size());
             read(layer_truth_, truth_.layer.data());
+        }
+        if (clean_truth_.buffer) {
+            truth_.clean.resize(truth_.rgba.size());
+            read(clean_truth_, truth_.clean.data());
         }
         read(depth_truth_, truth_.depth.data());
         if (!reversed())
@@ -1066,6 +1500,9 @@ private:
             // The deliberate zero-instance control produces this one warning.
             if (trick_=="empty_queue" && message->Severity==D3D12_MESSAGE_SEVERITY_WARNING &&
                 message->ID==D3D12_MESSAGE_ID_COMMAND_LIST_DRAW_INSTANCE_COUNT_ZERO) continue;
+            // Its neon is cleared in on purpose, not the colour the picture was made for.
+            if (trick_ == "unreal_neon" && message->ID ==
+                D3D12_MESSAGE_ID_CLEARRENDERTARGETVIEW_MISMATCHINGCLEARVALUE) continue;
             if (++errors <= 10) std::printf("Direct3D 12: %s\n", message->pDescription);
         }
         if (errors) throw Failure{"Direct3D 12 complains"};
@@ -1086,20 +1523,34 @@ private:
     ComPtr<ID3D12DescriptorHeap> targets_, depths_, reads_;
     ComPtr<ID3D12RootSignature> signature_;
     ComPtr<ID3D12PipelineState> shadow_pso_, scene_pso_, over_pso_, square_pso_, finish_pso_,
-        hud_pso_, idle_pso_, layer_pso_, half_pso_, lay_pso_, read_pso_, competing_pso_;
+        hud_pso_, idle_pso_, layer_pso_, half_pso_, lay_pso_, read_pso_, competing_pso_,
+        eye_pso_, ink_pso_, plain_pso_, put_pso_;
     ComPtr<ID3D12CommandSignature> dispatch_,indirect_draw_;
     ComPtr<ID3D12Resource> backs_[3], picture_, scene_, spare_, shadow_, other_, arguments_,
-        layer_,composed_;
+        layer_,composed_,kept_,eyes_[2],first_,small_;
+    // "unreal_sdr": four lists a picture, for three pictures: one may be ahead.
+    struct Own {
+        ComPtr<ID3D12CommandAllocator> allocator;
+        ComPtr<ID3D12GraphicsCommandList4> list;
+    };
+    Own views_[12];
     D3D12_RESOURCE_STATES stencil_ = D3D12_RESOURCE_STATE_COMMON;
     UINT width_ = 0, height_ = 0;
-    ReadBack color_truth_, depth_truth_, layer_truth_;
+    ReadBack color_truth_, depth_truth_, layer_truth_, clean_truth_;
     FrameData truth_;
 };
 
 }  // namespace
 
+// What an Unreal game keeps its views' functions in; here with the short framing.
+extern const void* const kStereoTable[] = {fake_stereo::kRectangle, nullptr, nullptr,
+                                           fake_stereo::kPosition, fake_stereo::kShortFraming, nullptr};
+
 int main(int argc, char** argv) {
     Args args(argc, argv);
+    // As an Unreal game told to draw its own two views: its pictures are the same, the
+    // capture add-on reads the argument.
+    const bool own_views = args.flag("-emulatestereo");
     const bool debug = args.flag("--debug");
     const int frames = int(args.number("--frames", 0));
     const auto rest = args.rest();
@@ -1129,9 +1580,20 @@ int main(int argc, char** argv) {
             if (i == Game::kTruth) game.save_truth(rest[1]);
             Sleep(5);
         }
+        // While the device lives, the add-on is there.
+        const int wrong =
+            own_views ? fake_stereo::taken_and_right(kStereoTable, false, game.shape()) : 0;
         if (const unsigned long left = game.close()) {
             std::printf("game: %lu references to the device are left\n", left);
             return 1;
+        }
+        if (wrong) {
+            std::printf("game: its own views were not taken as they should (%d)\n", wrong);
+            return wrong;
+        }
+        if (own_views && fake_stereo::entry(kStereoTable, 4) != fake_stereo::kShortFraming) {
+            std::printf("game: its own functions were not given back\n");
+            return 38;
         }
         std::printf("game: closed well\n");
         return 0;

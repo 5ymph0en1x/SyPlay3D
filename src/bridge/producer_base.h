@@ -35,6 +35,12 @@ public:
     bool wanted();
     LONG64 producer_id() const { return id_; }
     uint32_t engine_generation() const { return seen_engines_; }
+    bool inertia_requested() const {
+        if (!shared_ || !seen_engines_ || uint32_t(InterlockedCompareExchange(
+            &shared_->inertia_engine,0,0))!=seen_engines_) return false;
+        const auto engine=read_word(shared_->engine);
+        return engine_pid(engine)!=0 && engine_count(engine)==seen_engines_;
+    }
     bool regional_requested() const {
         return shared_ && seen_engines_ && uint32_t(InterlockedCompareExchange(
             &shared_->regional_engine,0,0))==seen_engines_ &&

@@ -7,7 +7,7 @@ struct SteadyCB {   // mirrors shaders/steady.hlsl
     int32_t size[2], colour_size[2];
     int32_t reversed, first;
     uint32_t excluded;
-    int32_t pad;
+    int32_t hdr;
 };
 static_assert(sizeof(SteadyCB) == 32);
 
@@ -38,7 +38,8 @@ ID3D11ShaderResourceView* SteadyDepth::process(ID3D11DeviceContext* ctx,
                                                ID3D11ShaderResourceView* colour, bool reversed,
                                                uint64_t id, double ms, uint32_t excluded) {
     const auto d = shape(depth), c = shape(colour);
-    const bool alike = d.Width == width_ && d.Height == height_ && c.Width == colour_width_ &&
+    const bool hdr = c.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+    const bool alike = hdr == hdr_ && d.Width == width_ && d.Height == height_ && c.Width == colour_width_ &&
                        c.Height == colour_height_ && reversed == reversed_;
     if (alike && last_ && id == last_ && ms == last_ms_) return out_.srv.Get();
     if (d.Width != width_ || d.Height != height_) {
@@ -52,7 +53,8 @@ ID3D11ShaderResourceView* SteadyDepth::process(ID3D11DeviceContext* ctx,
     const double gap = ms - last_ms_;
     SteadyCB cb = {{int32_t(d.Width), int32_t(d.Height)}, {int32_t(c.Width), int32_t(c.Height)},
                    reversed, !(alike && last_ && id > last_ && gap > 0 && gap <= kForgetMs),
-                   excluded, 0};
+                   excluded, hdr};
+    hdr_ = hdr;
     width_ = d.Width;
     height_ = d.Height;
     colour_width_ = c.Width;

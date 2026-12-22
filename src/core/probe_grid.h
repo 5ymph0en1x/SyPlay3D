@@ -29,7 +29,7 @@ struct ProbeTag {
         return picture && tick && resource && token && epoch && generation && format && view && space<=2 &&
                side(width) && side(height) && side(dw) && side(dh) &&
                reversed<=1 && flip<=1 && alpha<=1 && dark<=1 && !reserved &&
-               site<=uint32_t(DepthSite::AcrossQueuesSaved) &&
+               site<=uint32_t(DepthSite::AcrossQueuesScene) &&
                state>uint32_t(GeometryState::Expired) && state<=uint32_t(GeometryState::Rejected) &&
                evidence<=uint32_t(GeometryEvidence::Continuity) && edges<=2*kProbeWidth*kProbeHeight &&
                upright>=0 && upright<=1 && flipped>=0 && flipped<=1;

@@ -10,6 +10,8 @@
 
 namespace sj3d {
 
+class AdaptiveRelief;
+
 // Disparities are fractions of the image width.
 struct ReliefSettings {
     float relief = 0.015f;          // of the sky, behind the screen
@@ -56,13 +58,14 @@ public:
 
     // Optional GPU timestamps bracket setup, disparity, matte and the two eyes.
     using Markers = std::array<ComPtr<ID3D11Query>,6>;
-    // Null depth is a missing original. Show this colour in both eyes and
-    // pause convergence briefly. Never pass an old slot as current depth.
+    // Null depth pauses convergence and defaults to identical eyes. The
+    // engine may opt into bounded tracking of the current colour only.
     void render(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* color,
                 ID3D11ShaderResourceView* depth, const DepthLayout& layout,
                 const ReliefSettings& settings, float elapsed_ms = 0.0f,
                 const Markers* markers = nullptr, ReliefOriginal original = {},
-                ID3D11ShaderResourceView* tracking_colour = nullptr);
+                ID3D11ShaderResourceView* tracking_colour = nullptr,
+                AdaptiveRelief* inertia = nullptr);
     // The next picture follows nothing: another game.
     void restart() {
         first_ = true;
@@ -103,10 +106,13 @@ public:
 
 private:
     void resize(uint32_t width, uint32_t height, bool hdr);
+    void project(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* color,
+                 bool fixed_point, const Markers* markers);
 
     ComPtr<ID3D11Device> device_;
-    ComPtr<ID3D11ComputeShader> clear_cs_, gauge_cs_, aim_cs_, close_cs_, disparity_cs_, matte_cs_, eye_cs_, fixed_cs_;
+    ComPtr<ID3D11ComputeShader> clear_cs_, gauge_cs_, aim_cs_, close_cs_, disparity_cs_, matte_cs_, eye_cs_, fixed_cs_, openings_cs_;
     ComPtr<ID3D11Buffer> cb_[2];    // one per eye: no update between them
+    ComPtr<ID3D11Buffer> flat_cb_;
     ComPtr<ID3D11Buffer> gauges_, plane_;
     ComPtr<ID3D11UnorderedAccessView> gauges_uav_, plane_uav_;
     ComPtr<ID3D11ShaderResourceView> gauges_srv_, plane_srv_;
@@ -138,7 +144,7 @@ private:
     Texture surface_hints_;
     uint32_t grid_width_ = 0, grid_height_ = 0;
     void allocate_bubbles(uint32_t w, uint32_t h);
-    Texture closed_, held_, disp_, info_, near_, own_, lent_, eye_[2];
+    Texture closed_, held_, disp_, info_, near_, own_, lent_, openings_, eye_[2];
     ComPtr<ID3D11ShaderResourceView> eye_linear_[2];
     bool hdr_ = false;
     uint32_t width_ = 0, height_ = 0;

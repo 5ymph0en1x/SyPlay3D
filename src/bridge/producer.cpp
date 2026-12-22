@@ -145,7 +145,7 @@ bool BridgeProducer::rebuild(const Shape& shape) {
 
 Publish BridgeProducer::publish(ID3D11DeviceContext* ctx, ID3D11Texture2D* color,
                                 ID3D11ShaderResourceView* depth, const FrameInfo& info,
-                                ID3D11Texture2D* clean) {
+                                ID3D11Texture2D* clean, Extra kind) {
     if (!is_open() || !ctx || !color) {
         error_ = "publish: not open, or no picture";
         return Publish::Failed;
@@ -229,7 +229,7 @@ Publish BridgeProducer::publish(ID3D11DeviceContext* ctx, ID3D11Texture2D* color
     ctx4->SwapDeviceContextState(game_state.Get(), nullptr);
     const uint64_t value = next_value();
     ctx4->Signal(written_fence_.Get(), value);
-    hand_over(index, value, info, depth == nullptr, clean ? Extra::Clean : Extra::None);
+    hand_over(index, value, info, depth == nullptr, clean ? kind : Extra::None);
     return Publish::Done;
 }
 

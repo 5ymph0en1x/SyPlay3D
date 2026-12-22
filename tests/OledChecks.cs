@@ -406,6 +406,23 @@ namespace SyPlay.Oled {
             Expect(Texts.Hz(360.004)=="360,00 Hz","rate in French");
         }
 
+        // The page prepares with the launcher's own tool, and says how long it takes now.
+        static void LeapToolIsShared() {
+            Expect(!LeapTool.Real,"the checks never start SyPlayLeap");
+            Expect(Files.LeapTool==AppFiles.LeapTool,"one tool for both windows");
+            int started=LeapTool.Started;
+            var none=Engine.AskLeap("state");
+            Expect(none.Key==4 && none.Value=="absent" && LeapTool.Started==started,"asked from a check, the tool is not started");
+            Expect(Texts.LeapPreparing.Contains("dix secondes") && Texts.LeapAskFirst.Contains("fenêtre principale") &&
+                   Texts.LeapPrepare=="Préparer le Leap Motion" && Texts.LeapPrepareFailed("x").EndsWith(": x"),"the Leap's preparation in French");
+            Texts.Language="en";
+            try {
+                Expect(Texts.LeapPreparing=="Writing to the Leap Motion, about ten seconds: do not unplug it." &&
+                       Texts.LeapAskFirst=="Accept its preparation in the main window first." &&
+                       Texts.LeapPrepare=="Prepare the Leap Motion","and in English");
+            } finally { Texts.Language="fr"; }
+        }
+
         static void SharedRuntime() {
             Expect(Files.Engine==AppFiles.Engine && Files.Bin==AppFiles.Bin && Files.Captures==AppFiles.Captures,
                 "one renderer and one calibration folder for both windows");
@@ -439,6 +456,7 @@ namespace SyPlay.Oled {
                 string words=why;
                 add("LeapGone "+words,()=>Texts.LeapGone(words));
             }
+            add("LeapPrepareFailed",()=>Texts.LeapPrepareFailed("x"));
             add("EngineSaid",()=>Texts.EngineSaid("x"));
             add("OffTime",()=>Texts.OffTime(123,723));
             add("Share",()=>Texts.Share(717,723));
@@ -477,6 +495,8 @@ namespace SyPlay.Oled {
         }
 
         public static int Main(string[] args) {
+            // SyPlayLeap writes to a real device: no check starts it, whatever the code under test does.
+            LeapTool.Real=false;
             // Started by AskedEnginesAreLetGo: an engine that answers after a while.
             if(args.Length==2 && args[0]=="--pretend-engine") {
                 Thread.Sleep(int.Parse(args[1]));
@@ -497,6 +517,7 @@ namespace SyPlay.Oled {
                 LeapIsFound();
                 CalibrationIsRead();
                 TextsAreSaid();
+                LeapToolIsShared();
                 More(args);
                 Console.WriteLine(count+" checks, 0 failed");
                 return 0;
@@ -577,6 +598,15 @@ namespace SyPlay.Oled {
                 if(inside!=null) words.AddRange(Words(inside));
             }
             return words;
+        }
+
+        static IEnumerable<Button> Buttons(DependencyObject from) {
+            var button=from as Button;
+            if(button!=null) yield return button;
+            foreach(object child in LogicalTreeHelper.GetChildren(from)) {
+                var inside=child as DependencyObject;
+                if(inside!=null) foreach(var each in Buttons(inside)) yield return each;
+            }
         }
 
         static void Draw(string folder,string language) {
@@ -693,6 +723,48 @@ namespace SyPlay.Oled {
             Expect(module.Clock=="leap" && Words(frame).Contains(Texts.LeapAbsent),"chosen, it stays, and its absence is said");
             module.PretendLeap(LeapState.Makers); keep("3-glasses-leap-to-prepare");
             Expect(Words(frame).Contains(Texts.LeapToPrepare),"to be prepared: said");
+            Expect(Words(frame).Contains(Texts.LeapNoTool) && !Words(frame).Contains(Texts.LeapPrepare),"no tool: said, and no button");
+            // With the tool: a button. Here answers stand in for SyPlayLeap, which no check ever starts.
+            int started=LeapTool.Started;
+            var asks=new List<string>();
+            string leapSays="stock new", during="";
+            var ends=new KeyValuePair<int,string>(0,"ready");
+            module.leapRun=arguments=>{
+                asks.Add(arguments);
+                if(arguments=="state") return new KeyValuePair<int,string>(0,leapSays);
+                frame.UpdateLayout();
+                during=string.Join(" | ",Words(frame));
+                return ends;
+            };
+            module.PretendLeap(LeapState.Absent);
+            module.PretendLeap(LeapState.Makers);
+            keep("3-glasses-leap-prepare");
+            Expect(Words(frame).Contains(Texts.LeapPrepare) && !Words(frame).Contains(Texts.LeapNoTool),"the tool is there: a button to prepare");
+            Action press=()=>Buttons(frame).Single(b=>Object.Equals(b.Content,Texts.LeapPrepare)).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            press();
+            Expect(asks.SequenceEqual(new[]{"state"}) && Words(frame).Contains(Texts.LeapAskFirst),
+                   "never accepted: nothing is written, and the main window is where to accept");
+            keep("3-glasses-leap-ask-first");
+            leapSays="stock failed";
+            press();
+            Expect(asks.SequenceEqual(new[]{"state","state"}) && Words(frame).Contains(Texts.LeapAskFirst),"after a failure too");
+            leapSays="stock blocked";
+            press();
+            Expect(asks.All(a=>a=="state") && Words(frame).Contains(Texts.LeapPrepareFailed("stock blocked")),"what else the tool says is told");
+            asks.Clear();
+            leapSays="stock accepted";
+            ends=new KeyValuePair<int,string>(1,"failed: the Leap Motion is back on its maker's firmware");
+            press();
+            Expect(asks.SequenceEqual(new[]{"state","prepare"}),"accepted in the main window: prepared, without accepting anything here");
+            Expect(during.Contains(Texts.LeapPreparing),"said while it writes");
+            Expect(Words(frame).Contains(Texts.LeapPrepareFailed("failed: the Leap Motion is back on its maker's firmware")) &&
+                   Words(frame).Contains(Texts.LeapPrepare),"a failure in the tool's own words, and the button again");
+            asks.Clear();
+            ends=new KeyValuePair<int,string>(0,"ready");
+            press();
+            Expect(asks.SequenceEqual(new[]{"state","prepare"}) && Words(frame).Contains(Texts.LeapReady),"prepared: said");
+            Expect(LeapTool.Started==started,"and no program was started for any of it");
+            module.leapRun=null;
             module.SwitchLanguage(); module.SwitchLanguage();
             Expect(module.Clock=="leap","the choice survives the language");
             module.ChooseSimulated();

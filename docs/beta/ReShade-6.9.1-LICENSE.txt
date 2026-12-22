@@ -1,5 +1,5 @@
-ReShade 6.9.0 x64 - ReShade and bundled component licenses
-https://github.com/crosire/reshade/tree/v6.9.0
+ReShade 6.9.1 x64 - ReShade and bundled component licenses
+https://github.com/crosire/reshade/tree/v6.9.1
 
 The glad source code:
 

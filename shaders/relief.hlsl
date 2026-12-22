@@ -1,4 +1,5 @@
 // From one picture and its true depth to two eyes.
+#include "guide.hlsl"
 //
 // Conventions (those of SyLC): the disparity D is the distance between the two
 // eyes' images of a point, in pixels, positive in front of the screen. The left
@@ -37,6 +38,18 @@ cbuffer ReliefCB : register(b0) {
 
 // Every read below stays inside the picture by itself.
 int in_row(int x) { return clamp(x, 0, size.x - 1); }
+
+// An upscaler's depth is smaller than the picture, and taken at a point that moves
+// inside its pixel from one picture to the next, under a colour that does not. Its
+// contour falls up to one of ITS pixels away from the colour's: that many pixels of
+// the picture more, on either side, may belong to the other side of a step.
+int edge_slack() {
+    float2 ratio = float2(size) / float2(max(depth_size, 1));
+    float larger = max(ratio.x, ratio.y);
+    return larger > 1.01 ? int(ceil(larger)) : 0;
+}
+// How far from a step a pixel may still mix the two sides.
+int soft_reach() { return matte_reach + edge_slack(); }
 
 // ---- disparity --------------------------------------------------------------
 Texture2D<float> HwDepth : register(t0);
@@ -527,6 +540,7 @@ void CS_Close(uint3 id : SV_DispatchThreadID) {
 }
 
 Texture2D<float2> Closed : register(t0);
+Texture2D<float4> EdgeColour : register(t4);
 RWStructuredBuffer<uint> PowerTotals : register(u2);
 RWTexture2D<float> DispOut : register(u0);
 RWTexture2D<unorm float> HeldOut : register(u1);
@@ -556,6 +570,72 @@ float along_row(int2 p, float t) {
                    true_disparity(p + int2(1, 0)), true_disparity(p + int2(2, 0)), t);
 }
 
+// The depth pixel centres do not fall on the same grid as the final
+// colour. Only reconsider a pixel between two measured surfaces. A colour
+// edge alone (text, reflection, texture) can never introduce a new step.
+float3 edge_rgb(int2 p) {
+    return scrgb_guide(EdgeColour[clamp(p,0,size-1)].rgb);
+}
+float edge_error2(float3 a,float3 b) {
+    float3 delta=a-b;
+    return dot(delta,delta);
+}
+float edge_vote(int2 p,int2 axis,int2 lhs,int2 rhs,out float separation) {
+    float3 l=edge_rgb(lhs),r=edge_rgb(rhs),c=edge_rgb(p);
+    separation=edge_error2(l,r);
+    float yes=max(edge_error2(c,r),edge_error2(edge_rgb(p+axis),r));
+    return min(separation,edge_error2(c,l))-4.*yes;
+}
+void check_side(int2 p,int2 z,int2 axis,float here,float other,float d,
+                inout float confidence,inout float chosen) {
+    float gap=abs(here-other);
+    if (gap<=step_px || abs(d-here)>.2*gap) return;
+    int2 next=z+axis;
+    if (any(next<0) || any(next>=depth_size)) return;
+    if (Closed[z].y!=Closed[next].y) return;
+    float a=true_disparity(z-axis),b=true_disparity(next+axis);
+    // Thin bars and sloping walls keep the original reconstruction.
+    if (!is_step(a,here,other,b) || max(abs(here-a),abs(other-b))>.25*gap) return;
+    // Compare the actual pixel to colours just inside both surfaces,
+    // with an extra vote from its immediate neighbour across the step.
+    float2 scale=float2(size)/float2(depth_size);
+    float2 boundary=(float2(z)+.5+.5*float2(axis))*scale;
+    float2 offset=float2(axis)*scale*.95;
+    int2 lhs=int2(floor(boundary-offset)),rhs=int2(floor(boundary+offset));
+    if (axis.x!=0) { lhs.y=p.y; rhs.y=p.y; }
+    else { lhs.x=p.x; rhs.x=p.x; }
+    float separation;
+    float merit=edge_vote(p,axis,lhs,rhs,separation);
+    // A one-pixel highlight may cross the contour and hide it. Only take
+    // the neighbours' decision if the two planes continue on both sides
+    // and both independent colour comparisons prefer the same move.
+    [branch] if (separation<.002 || merit>confidence) {
+        int2 t=axis.yx;
+        float s1,s2;
+        float v1=edge_vote(p+t,axis,lhs+t,rhs+t,s1);
+        float v2=edge_vote(p-t,axis,lhs-t,rhs-t,s2);
+        if (max(abs(true_disparity(z+t)-here),abs(true_disparity(next+t)-other))>=step_px) v1=0.;
+        if (max(abs(true_disparity(z-t)-here),abs(true_disparity(next-t)-other))>=step_px) v2=0.;
+        // Even a strong change needs one supporter along the contour.
+        merit=separation<.002 ? min(v1,v2) : min(merit,max(v1,v2));
+    }
+    if (merit>confidence) { confidence=merit; chosen=other; }
+}
+
+float guided_step(int2 p,float2 at,float d) {
+    int2 z=clamp(int2(floor(at+.5)),0,depth_size-1);
+    int2 direction=int2(at.x>=z.x ? 1 : -1,at.y>=z.y ? 1 : -1);
+    int2 x=int2(direction.x,0),y=int2(0,direction.y);
+    float here=true_disparity(z);
+    float dx=true_disparity(z+x),dy=true_disparity(z+y);
+    float confidence=.008,chosen=d;
+    [branch] if (max(abs(here-dx),abs(here-dy))>step_px) {
+        if (depth_size.x<size.x) check_side(p,z,x,here,dx,d,confidence,chosen);
+        if (depth_size.y<size.y) check_side(p,z,y,here,dy,d,confidence,chosen);
+    }
+    return chosen;
+}
+
 // Keep both projections of every surface inside the picture. The falloff
 // depends on the local displacement, so surfaces on the screen stay put.
 // Linear at the frame, quadratic at the join: |d| never decreases as a
@@ -583,6 +663,7 @@ void CS_Disparity(uint3 id : SV_DispatchThreadID) {
         float2 t = at - c;
         d = between(along_row(c + int2(0, -1), t.x), along_row(c, t.x),
                     along_row(c + int2(0, 1), t.x), along_row(c + int2(0, 2), t.x), t.y);
+        if (all(depth_size<=size) && !(bubble_options&4095)) d=guided_step(p,at,d);
     }
     // SyLC's comfort knee, on the side that can grow without bound: exact up
     // to soft_px, then approaching hard_px without ever reaching it.
@@ -654,7 +735,7 @@ bool step_towards(int2 p, int2 way) {
 void find_step(int2 p, int2 axis, out int2 way, out int k) {
     way = 0;
     k = 0;
-    [loop] for (int i = 0; i < matte_reach && !any(way); ++i) {
+    [loop] for (int i = 0; i < soft_reach() && !any(way); ++i) {
         bool after = step_after(p + axis * i, axis);
         bool before = step_after(p - axis * (i + 1), axis);
         if (after && before)   // a thin bar: the taller side
@@ -668,17 +749,49 @@ void find_step(int2 p, int2 axis, out int2 way, out int k) {
 }
 
 // Mean colour of a side, taken where the edge no longer mixes the two: from
-// matte_reach pixels on, without crossing another step.
+// soft_reach() pixels on, without crossing another step.
 float3 side_colour(int2 p, int2 way) {
     float3 last = Colour[clamp(p, 0, size - 1)].rgb, sum = 0.0;
     float count = 0.0;
-    [loop] for (int k = 1; k <= matte_reach + 2; ++k) {
+    int from = soft_reach(), length = 0;
+    // A smaller depth misplaces the contour at the other end of this side as well:
+    // the colours taken must be as far from that one.
+    bool unsure = edge_slack() > 0;
+    int to_end = unsure ? 2 * from + 2 : from + 2;
+    bool ended = false;
+    [loop] for (int k = 1; k <= to_end; ++k) {
         int2 to = p + way * k;
-        if (outside(to) || step_towards(to - way, way)) break;
-        last = Colour[to].rgb;
-        if (k >= matte_reach) { sum += last; count += 1.0; }
+        ended = ended || outside(to) || step_towards(to - way, way);
+        if (!ended) {
+            last = Colour[clamp(to, 0, size - 1)].rgb;
+            length = k;
+            if (k >= from && k <= from + 2) { sum += last; count += 1.0; }
+        }
     }
-    return count > 0.0 ? sum / max(count, 1.0) : last;
+    float3 mean = count > 0.0 ? sum / max(count, 1.0) : last;
+    // The side ends before that: a spike, a strip of sky between two strands. Its
+    // middle is as far from both contours as one can be.
+    float3 middle = 0.5 * (Colour[clamp(p + way * (length >> 1), 0, size - 1)].rgb +
+                           Colour[clamp(p + way * ((length + 1) >> 1), 0, size - 1)].rgb);
+    return unsure && ended ? middle : mean;
+}
+
+// With a smaller depth the near side may reach, along a row, well past what is
+// near in the picture: a strand a few pixels wide under a branch whose depth came
+// a row too low. The colours side_colour() reads are then the far side's, and the
+// strand would be left behind. The pixels right at the step are the other
+// estimate; of the two, the one further from the far colour is the purer.
+float3 near_colour(int2 p, int2 way, float3 standard, float3 far_ref) {
+    float3 sum = Colour[clamp(p, 0, size - 1)].rgb;
+    float count = 1.0;
+    bool ended = false;
+    [loop] for (int k = 1; k <= 2; ++k) {
+        int2 to = p + way * k;
+        ended = ended || outside(to) || step_towards(to - way, way);
+        if (!ended) { sum += Colour[clamp(to, 0, size - 1)].rgb; count += 1.0; }
+    }
+    float3 close = sum / count;
+    return distance(close, far_ref) > distance(standard, far_ref) ? close : standard;
 }
 
 // A single stroke still has good references on its two sides. Reserve
@@ -696,11 +809,12 @@ int opening_width(int2 p, int2 way) {
 // a trimmed mean around the opening, rejecting other surfaces and outliers.
 float3 background_colour(int2 p, float3 fallback) {
     float d = disp(p);
-    float3 sum = 0.0, lo = 1.0, hi = 0.0;
+    // The full signed FP16 range, including scRGB highlights above 1.
+    float3 sum = 0.0, lo = 65504.0, hi = -65504.0;
     float count = 0.0;
     [unroll] for (int j = -1; j <= 1; ++j) {
         [unroll] for (int i = -1; i <= 1; ++i) {
-            int2 t = p + int2(i, j) * matte_reach;
+            int2 t = p + int2(i, j) * soft_reach();
             if ((i || j) && !outside(t) && abs(disp(t) - d) <= step_px) {
                 float3 c = Colour[clamp(t, 0, size - 1)].rgb;
                 sum += c;
@@ -724,7 +838,7 @@ float background_luma(int2 p, float d) {
 float background_slope(int2 p, int dir) {
     float d = disp(p);
     int stride = clamp(int(round(size.x / 900.0)), 1, 4);
-    int2 first = p + int2(dir * (matte_reach + 1), 0);
+    int2 first = p + int2(dir * (soft_reach() + 1), 0);
     int2 second = first + int2(6 * dir * stride, 0);
     if (outside(second)) return 0.0;
 
@@ -794,7 +908,12 @@ void CS_Matte(uint3 id : SV_DispatchThreadID) {
             // An edge closer to the horizontal is sharp along the column.
             bool level = !any(way) || (step_towards(at + 2 * kRow, column_way) &&
                                        step_towards(at - 2 * kRow, column_way));
-            if (level) { way = column_way; k = column_k; }
+            // A smaller depth misplaces a lying contour by a row or two: along the
+            // row that is several pixels, more than a soft edge is ever wide, and
+            // the near colour found there would be left to the far side. The step
+            // is close by along the column: that is where it is read.
+            bool closer = edge_slack() > 0 && k > edge_slack() && column_k < k;
+            if (level || closer) { way = column_way; k = column_k; }
         }
     }
     if (any(way)) {
@@ -805,6 +924,22 @@ void CS_Matte(uint3 id : SV_DispatchThreadID) {
         float3 other_ref = side_colour(other, way);
         float3 near_ref = is_near ? own_ref : other_ref;
         float3 far_ref = is_near ? other_ref : own_ref;
+        // A misplaced contour shows by half the height of its step. Under a couple
+        // of pixels nothing would be gained, and a texture or a piece of interface
+        // lying across a fold of the ground would be torn between its two sides.
+        float slack = edge_slack() * smoothstep(2.0, 5.0, abs(disp(other) - disp(own)));
+        int unsure = int(round(slack));
+        // What lies beyond a near pixel may be a hole the smaller depth left in
+        // its own object: a slot no wider than a contour may be misplaced, and of
+        // the object's colour. Its far colour is read around it, as the pixels of
+        // the slot do for themselves.
+        [branch] if (unsure > 0 && is_near && disp(own) - disp(other) > 4 * matte_reach) {
+            int slot = opening_width(other, -way);
+            if (slot > 0 && slot <= 2 * unsure) far_ref = background_colour(other, far_ref);
+        }
+        [branch] if (unsure > 0)
+            near_ref = is_near ? near_colour(own, -way, near_ref, far_ref)
+                               : near_colour(other, way, near_ref, far_ref);
         int opening = 0;
         [branch] if (disp(other) - disp(own) > 4 * matte_reach)
             opening = opening_width(own, way);
@@ -823,14 +958,24 @@ void CS_Matte(uint3 id : SV_DispatchThreadID) {
         // The other side's share can only fade with the distance to it: what does
         // not is this side's own texture.
         float share = 1.0, cover = 0.0;
+        // With a smaller depth the step itself may lie anywhere within edge_slack()
+        // of where it was found: up to there a pixel's own colour says which side
+        // it is on, whatever the ragged contour does in between.
         [loop] for (int i = 0; i <= k; ++i) {
             float3 at = Colour[clamp(own - way * i, 0, size - 1)].rgb;
             cover = saturate(dot(at - far_ref, contrast) / max(energy, 1.5e-5));
-            share = min(share, is_near ? 1.0 - cover : cover);
+            if (i >= unsure || i == k) share = min(share, is_near ? 1.0 - cover : cover);
         }
         // Alike colours say nothing, and nothing shows either: 10..30 codes.
-        float trust = smoothstep(0.039, 0.118, sqrt(energy));
-        float allow = trust * (1.0 - smoothstep(1.0, float(matte_reach), k + 0.5));
+        // An HDR picture is light itself: in a dark scene a contour as plain as
+        // day is a tenth of that, and no code at all. There the two sides are
+        // told apart by how many times brighter one is than the other.
+        float level = max(length(near_ref), length(far_ref));
+        float trust = max(smoothstep(0.039, 0.118, sqrt(energy)),
+                          smoothstep(0.10, 0.30, sqrt(energy) / (level + 0.004)));
+        // With a smaller depth the step itself is that uncertain: as far as it may
+        // be misplaced, a pixel of the other side's colour is the other side.
+        float allow = trust * (1.0 - smoothstep(1.0 + slack, matte_reach + slack, k + 0.5));
         share *= allow;
         // What the other side lent is taken back. What is left is the pixel's
         // own texture, but also the other side's, in proportion to its cover:
@@ -875,7 +1020,7 @@ static const float kNone = -1e9;
 // `n`: its own cover first, then what the far pixels carry of it.
 float cover_outwards(int n, int dir, int k, int y) {
     int x = n + dir * k;
-    if (x < 0 || x >= size.x || k > matte_reach) return 0.0;
+    if (x < 0 || x >= size.x || k > soft_reach()) return 0.0;
     uint info = Info[int2(x, y)];
     float a = Near[int2(x, y)].a;
     if (k == 0) return (info & kNearEdge) ? a : 1.0;
@@ -891,14 +1036,34 @@ float3 extend_background(int2 p, int dir, float along, float slope, float3 fallb
         int2 t = int2(p.x + dir * i, int(floor(y)));
         if (outside(t) || outside(t + kColumn)) break;
         if (abs(disp(t) - d) <= step_px && abs(disp(t + kColumn) - d) <= step_px &&
-            abs(disp(t - dir * matte_reach * kRow) - d) <= step_px)
+            abs(disp(t - dir * soft_reach() * kRow) - d) <= step_px)
             return lerp(Own[t].rgb, Own[t + kColumn].rgb, frac(y));
     }
     return fallback;
 }
 
-// Continue a surface past its last pixel n (dir leads into it). Keep the
-// texture of the original reflection for short gaps.
+// Only called for a ray without a visible hit. A short strip of background
+// between two foreground strands must not repeat across a whole opening.
+// Accept vertical support only on the same surface, on BOTH sides of this
+// row. Preserve genuine texture when those witnesses disagree. Work in
+// linear colour without clipping HDR highlights or negative channels.
+float3 supported_background(int2 t, float depth, float3 c, float along) {
+    int2 up=t-kColumn, down=t+kColumn;
+    if (outside(up) || outside(down)) return c;
+    if (abs(disp(up)-depth)>step_px || abs(disp(down)-depth)>step_px ||
+        abs(disp(t)-depth)>step_px) return c;
+    if (((Info[up] | Info[down]) & kNearEdge) ||
+        ((Info[up] & (kFarEdge|kLent)) && Near[up].a>.25) ||
+        ((Info[down] & (kFarEdge|kLent)) && Near[down].a>.25)) return c;
+    float3 a=Own[up].rgb, b=Own[down].rgb;
+    float3 mid=.5*(a+b);
+    float3 err=c-mid, delta=a-b;
+    float floor2=.00012+.0009*dot(mid,mid);
+    float inconsistent=dot(err,err)/(floor2+dot(delta,delta));
+    return lerp(c,mid,smoothstep(1.,4.,inconsistent)*smoothstep(1.,3.,along));
+}
+
+// Continue a surface past its last pixel n (dir leads into it).
 float3 reflected(int n, int dir, float along, int y) {
     int run = 0, wanted = min(int(ceil(along)), 2 * reach);
     bool whole = true;
@@ -907,15 +1072,16 @@ float3 reflected(int n, int dir, float along, int y) {
         whole = gap >= 0 && gap < size.x - 1 && (Info[int2(in_row(gap), y)] & kStep) == 0;
     }
     if (!whole) --run;
-    float at = 0.0;
-    if (run > 0) {
-        at = fmod(along, 2.0 * run);
-        if (at > run) at = 2.0 * run - at;
-    }
-    at = n + dir * at;
+    // Let a narrow strip tend towards its centre, instead of carrying
+    // the opposite silhouette or tiling across the entire opening.
+    float at = n + dir * min(along,float(run)) *
+               (1.-.5*saturate((along-run)/max(1.,float(run))));
     int m = int(floor(at));
-    return lerp(Own[int2(in_row(m), y)].rgb, Own[int2(in_row(m + 1), y)].rgb,
-                saturate(at - m));
+    float3 c=lerp(Own[int2(in_row(m), y)].rgb, Own[int2(in_row(m + 1), y)].rgb,
+                  saturate(at - m));
+    [branch] if (along>1.)
+        c=supported_background(int2(in_row(int(round(at))),y),disp(int2(n,y)),c,along);
+    return c;
 }
 
 float3 beyond(int n, int dir, float along, int y) {
@@ -973,11 +1139,32 @@ int2 visible_span(int2 p, int lo, int hi, float half_eye) {
         float b = n + 1 + half_eye * Disp[t + kRow];
         if (a <= p.x && p.x <= b && b > a &&
             !(Info[t] & (kStep | kNearEdge)) && !(Info[t + kRow] & kNearEdge)) {
-            if (eye_sign > 0) r.y = min(r.y, n + matte_reach + 2);
-            else r.x = max(r.x, n - matte_reach - 2);
+            if (eye_sign > 0) r.y = min(r.y, n + soft_reach() + 2);
+            else r.x = max(r.x, n - soft_reach() - 2);
         }
     }
     return int2(max(first, min(r.x, r.z)), min(last, max(r.y, r.w)));
+}
+
+// Compare reconstructions at the same projected position. Adjacent rays
+// can start from different source columns at a ragged silhouette. Store
+// only uncovered rays, never let a measured foreground lend its colour.
+// Cross thread-group boundaries through a separate immutable surface.
+// The sentinel is outside the entire possible disparity range.
+static const float kCovered=4096.;
+RWTexture2D<float4> GapOut : register(u1);
+Texture2D<float4> Openings : register(t5);
+[numthreads(8,8,1)]
+void CS_Openings(uint3 tid : SV_DispatchThreadID) {
+    int2 p=int2(tid.xy);
+    if (any(p>=size) || p.y==0 || p.y==size.y-1) return;
+    float4 centre=Openings[p];
+    if (centre.w==kCovered) return;
+    float4 a=Openings[p-kColumn],b=Openings[p+kColumn];
+    if (abs(a.w-centre.w)>step_px || abs(b.w-centre.w)>step_px) return;
+    float3 mid=.5*(a.rgb+b.rgb),delta=a.rgb-b.rgb,err=centre.rgb-mid;
+    float relative=dot(err,err)/(.00012+.0009*dot(mid,mid)+dot(delta,delta));
+    if (relative>1.) EyeOut[p]=float4(lerp(centre.rgb,mid,smoothstep(1.,4.,relative)),0.);
 }
 
 void render_eye(int2 p, bool exhaustive) {
@@ -998,13 +1185,13 @@ void render_eye(int2 p, bool exhaustive) {
     // D is in [-relief_px, hard_px]. In economy mode each half of the
     // search needs only its signed displacement plus the matte and rounding
     // guard. A single bound for both sides would waste work near infinity.
-    int behind = int(ceil(0.5 * relief_px)) + matte_reach + 2;
-    int ahead = int(ceil(0.5 * hard_px)) + matte_reach + 2;
+    int behind = int(ceil(0.5 * relief_px)) + soft_reach() + 2;
+    int ahead = int(ceil(0.5 * hard_px)) + soft_reach() + 2;
     int lo = matte_reach < 3 ? (eye_sign > 0 ? ahead : behind) : reach;
     int hi = matte_reach < 3 ? (eye_sign > 0 ? behind : ahead) : reach;
     int2 span = int2(max(p.x - lo, 0), min(p.x + hi, size.x - 2));
     if (!exhaustive) span = visible_span(p, lo, hi, half_eye);
-    if (any(p >= size)) return;
+    if (any(p>=size)) return;
     // An empty span still needs the ordinary gap fallback.
     const int first = min(span.x, size.x - 1), last = span.y;
     float d0 = Disp[int2(first, p.y)];
@@ -1050,15 +1237,20 @@ void render_eye(int2 p, bool exhaustive) {
             // The near side goes on a little beyond its last pixel's centre.
             float o = (x - (n + half_eye * dn)) * dir;
             if (two_layers) {
-                if (o >= 0.0 && o < matte_reach + 1 && dn > edge_d) {
+                // A smaller depth leaves holes in a thin object: two strands of it,
+                // a few pixels of far depth in between. Each strand fades out over
+                // the other one. At one same depth the greater cover is the
+                // object's, not whichever strand is a hundredth of a pixel nearer.
+                float same = edge_slack() > 0 ? step_px : 0.0;
+                if (o >= 0.0 && o < soft_reach() + 1 && dn > edge_d - same) {
                     int k = int(o);
                     float a0 = cover_outwards(n, dir, k, p.y);
                     float a1 = cover_outwards(n, dir, k + 1, p.y);
                     float a = lerp(a0, a1, o - k);
-                    if (a > 0.004) {
+                    if (a > 0.004 && (dn > edge_d + same || a > edge_a)) {
                         float3 c0 = Near[int2(in_row(n + dir * k), p.y)].rgb;
                         float3 c1 = Near[int2(in_row(n + dir * (k + 1)), p.y)].rgb;
-                        edge_d = dn;
+                        edge_d = max(edge_d, dn);
                         edge_a = a;
                         edge_c = lerp(c0 * a0, c1 * a1, o - k) / max(a, 1e-3);
                     }
@@ -1079,7 +1271,7 @@ void render_eye(int2 p, bool exhaustive) {
         i0 = i1;
     }
     float3 colour;
-    float invented = 0.0;
+    float invented = 0.0, background=kCovered;
     if (solid_d > kNone) {
         colour = lerp(Own[int2(solid_j, p.y)].rgb,
                       Own[int2(in_row(solid_j + 1), p.y)].rgb, solid_u);
@@ -1091,6 +1283,13 @@ void render_eye(int2 p, bool exhaustive) {
         invented = 1.0;
         bool2 known = gap < 1e8;
         bool from_left = eye_sign > 0.0 ? known.x : !known.y;
+        if (any(known)) {
+            int2 far_px=int2(from_left ? gap_px.x : gap_px.y,p.y);
+            // A measured oblique line crosses the opening at a different
+            // height in each column. Its peak is not an isolated echo.
+            float direction=round(Own[far_px].a*255.);
+            if (direction==0. || direction==5.) background=disp(far_px);
+        }
         float3 left = known.x ? beyond(gap_px.x, -1, gap.x, p.y) : 0.0;
         float3 right = known.y ? beyond(gap_px.y, 1, gap.y, p.y) : 0.0;
         colour = from_left ? left : right;
@@ -1114,6 +1313,7 @@ void render_eye(int2 p, bool exhaustive) {
     // A soft edge from an adjacent row is real coverage too. In particular
     // the repair pass must not overwrite it as an empty disocclusion.
     if (lent_d > solid_d) invented *= 1.0 - lent_a;
+    GapOut[p]=invented==1. ? float4(colour,background) : float4(0.,0.,0.,kCovered);
     EyeOut[p] = float4(colour, 1.0 - invented);
 }
 

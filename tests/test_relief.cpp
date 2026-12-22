@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include <DirectXPackedVector.h>
 #include "check.h"
 #include "core/capture.h"
 #include "core/layout.h"
@@ -228,6 +229,228 @@ TEST(relief_a_fleeing_floor_is_never_cut) {
     CHECK_MSG(steps == 0 && holes == 0, "%d steps, %d holes", steps, holes);
     // ... and there was a floor: the sky at the top, the screen plane at the bottom.
     CHECK(r.disparity[600] < -25.0f && r.disparity[(kH - 1) * kW + 600] > 0.5f);
+}
+
+TEST(relief_openings_require_two_matching_rows_across_group_boundary) {
+    // Test the projected surface separately, including the boundary
+    // between adjacent 8x8 groups. Red here is intentionally above SDR.
+    constexpr int w=16,h=16;
+    struct Pixel { float r,g,b,d; };
+    std::vector<Pixel> input(w*h,{.3f,.3f,.3f,-6.f});
+    for (int x=0;x<w;x++) input[8*w+x]={4.f,.1f,.1f,-6.f};
+    input[8*w+1].d=4096.f;     // measured
+    input[7*w+2].d=4096.f;     // adjacent measured row
+    input[9*w+3].d=5.f;        // other surface
+    input[7*w+4].r=4.f;        // coherent detail
+    auto* dev=gpu().device.Get();
+    auto* ctx=gpu().ctx.Get();
+    auto source=make_texture(dev,w,h,DXGI_FORMAT_R32G32B32A32_FLOAT,
+                             D3D11_BIND_SHADER_RESOURCE,input.data(),w*sizeof(Pixel));
+    std::vector<float> red(w*h,4.f);
+    auto eye=make_texture(dev,w,h,DXGI_FORMAT_R32_FLOAT,
+                          D3D11_BIND_UNORDERED_ACCESS,red.data(),w*sizeof(float));
+    struct Constants {
+        int size[4]={w,h};
+        float fields[8]={};
+        float step=.75f,tail[31]={};
+    } constants;
+    static_assert(sizeof(Constants)==176);
+    D3D11_BUFFER_DESC desc{sizeof(Constants),D3D11_USAGE_DEFAULT,D3D11_BIND_CONSTANT_BUFFER};
+    D3D11_SUBRESOURCE_DATA data{&constants};
+    ComPtr<ID3D11Buffer> cb;
+    check(dev->CreateBuffer(&desc,&data,&cb),"opening constants");
+    const auto cs=shaders().compute(dev,"relief.hlsl","CS_Openings");
+    ctx->ClearState();
+    ctx->CSSetConstantBuffers(0,1,cb.GetAddressOf());
+    ctx->CSSetShaderResources(5,1,source.srv.GetAddressOf());
+    ctx->CSSetUnorderedAccessViews(0,1,eye.uav.GetAddressOf(),nullptr);
+    ctx->CSSetShader(cs.Get(),nullptr,0);
+    ctx->Dispatch(2,2,1);
+    ctx->ClearState();
+    auto out=grab_floats(eye.tex.Get());
+    for (int x=0;x<w;x++) {
+        const bool real=x>=1 && x<=4;
+        CHECK(std::abs(out[8*w+x]-(real ? 4.f : .3f))<.001f);
+    }
+}
+
+TEST(relief_isolated_row_does_not_repeat_in_an_opening) {
+    constexpr int w=640,h=96;
+    std::vector<float> z(w*h);
+    std::vector<uint8_t> rgb(w*h*4,255);
+    for (int y=0;y<h;++y) for (int x=0;x<w;++x) {
+        const bool front=x>=160 && x<480;
+        z[y*w+x]=front ? .02f : 0.f;
+        // A short mark is visible in the background on either side.
+        // Project both real marks. Neither should echo into the gap.
+        const bool mark=y==48 && ((x>=146 && x<=153) || (x>=486 && x<=493));
+        for (int c=0;c<3;c++) rgb[4*(y*w+x)+c]=front ? 12 : mark ? 30 : 170;
+    }
+    const auto tex=make_texture(gpu().device.Get(),w,h,DXGI_FORMAT_R8G8B8A8_UNORM,
+                                D3D11_BIND_SHADER_RESOURCE,rgb.data(),w*4);
+    const auto depth=make_texture(gpu().device.Get(),w,h,DXGI_FORMAT_R32_FLOAT,
+                                  D3D11_BIND_SHADER_RESOURCE,z.data(),w*4);
+    auto s=true_geometry(16.f/w);
+    s.convergence_q=.01f;
+    for (bool economy:{false,true}) {
+        s.economy=economy;
+        auto r=run(tex.srv.Get(),depth.srv.Get(),true,s);
+        for (const Image* eye:{&r.left,&r.right}) {
+            int restored=0,echoes=0,marks=0;
+            for (int x=120;x<520;x++) {
+                const auto* p=eye->at(x,48);
+                if (p[3]<32) { ++restored; if (p[0]<120) ++echoes; }
+                if (p[3]>245 && p[0]>=29 && p[0]<=31) ++marks;
+            }
+            std::printf("    opening %d px, echoes %d, original marks %d px\n",restored,echoes,marks);
+            CHECK(restored>=12 && echoes==0 && marks>=8);
+        }
+    }
+}
+
+TEST(relief_guided_steps_at_fractional_resolution) {
+    // Alternate the subpixel phase of a 58% depth grid against HDR
+    // silhouettes. Test both sides of each step, with and without a
+    // colour cue. A moving highlight on a single plane has no authority.
+    constexpr int w=2560,h=1440,dw=1488,dh=836;
+    std::vector<float> z(dw*dh);
+    for (int y=0;y<dh;++y) for (int x=0;x<dw;++x)
+        z[y*dw+x]=((x/93+y/209)&1) ? .015f : .005f;
+    const auto depth=make_texture(gpu().device.Get(),dw,dh,DXGI_FORMAT_R32_FLOAT,
+                                  D3D11_BIND_SHADER_RESOURCE,z.data(),dw*4);
+    ReliefRenderer renderer(gpu().device.Get(),shaders());
+    ReliefSettings s;
+    s.relief=8.f/w;
+    s.convergence_q=.01f;
+    s.soft=s.hard=.06f;
+    std::vector<uint16_t> rgb(size_t(w)*h*4,0x3c00);
+    for (int shift:{-1,0,1,2}) {
+        const bool blank=shift==2;
+        const int offset=blank ? 0 : shift;
+        for (int y=0;y<h;++y) for (int x=0;x<w;++x) {
+            const size_t i=(y*w+x)*4;
+            bool near_pixel=((std::max(0,x-offset)/160+std::max(0,y-offset)/360)&1)!=0;
+            // FP16 4.0 and .125. The thin reflection belongs to a wall.
+            rgb[i]=rgb[i+1]=rgb[i+2]=!blank && (near_pixel || x%160==40) ? 0x4400 : 0x3000;
+        }
+        auto colour=make_texture(gpu().device.Get(),w,h,DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                 D3D11_BIND_SHADER_RESOURCE,rgb.data(),8*w);
+        renderer.render(gpu().ctx.Get(),colour.srv.Get(),depth.srv.Get(),true,s);
+        const auto d=grab_floats(renderer.disparity().tex.Get());
+        int wrong=0,checked=0,contours=0;
+        for (int y=8;y<h-8;++y) for (int x=96;x<w-96;++x) {
+            const bool edge_x=(x+3)%160<6,edge_y=(y+3)%360<6;
+            if (edge_x && edge_y) continue;
+            const bool near_pixel=(((x-offset)/160+(y-offset)/360)&1)!=0;
+            if (edge_x || edge_y) ++contours;
+            ++checked;
+            wrong+=!(std::abs(d[y*w+x]-(near_pixel ? 4.f : -4.f))<.01f);
+        }
+        std::printf("    HDR shift %+d blank %d: %d wrong, %d contour pixels, %d total\n",
+                    offset,int(blank),wrong,contours,checked);
+        CHECK(wrong==0);
+    }
+}
+
+TEST(relief_a_smaller_jittered_depth_leaves_no_contour_behind) {
+    // An upscaler's depth: 58% of the picture, sampled at a point that moves
+    // inside its pixel from one picture to the next, under a colour that is
+    // smoothed and does not move. The depth's contour falls up to one of ITS
+    // pixels away from the colour's, and a thin blade is caught in one row and
+    // missed in the next. Whatever the phase, a dark blade against a bright sky
+    // must leave none of its edge behind in the sky, and stay whole itself.
+    constexpr int w=1280,h=720,dw=744,dh=418;
+    constexpr float kFar=200.f,kNear=24.f,kNearD=-13.f,kReliefPx=38.4f;
+    ReliefRenderer renderer(gpu().device.Get(),shaders());
+    ReliefSettings s;
+    s.relief=kReliefPx/w;
+    s.convergence_q=.01f;
+    s.soft=s.hard=.06f;
+    const float near_q=s.convergence_q*(1.f+kNearD/kReliefPx);
+    // A broad blade, then a spike a few pixels across; edges smoothed over two
+    // pixels, then over three; held upright, then lying down: one pixel of the
+    // depth up or down is then several pixels of the picture along a row.
+    struct Blade { float half,soft; bool lying,night; };
+    // Then a strand of four pixels: the depth has two of them for it at most, and
+    // holes where it has none. Last the same at night, in an HDR picture whose
+    // values are light itself: a sky of 2 nits behind a blade of a quarter of one,
+    // as plain to the eye as by day and a tenth of a code apart.
+    for (const Blade blade:{Blade{30,1,false},{30,1.5f,false},{3,1,false},{3,1.5f,false},
+                            {30,1.5f,true},{4,1.5f,true},{2,1,false},{2,1,true},
+                            {30,1.5f,false,true},{4,1.5f,true,true},{2,1,true,true}}) {
+        const float half=blade.half,soft=blade.soft;
+        // What one level of the daylight picture is worth in the night one.
+        const float unit=.025f/kFar;
+        const auto distance=[&](float x,float y,float shift) {
+            x-=w*.5f+shift;
+            y-=h*.5f;
+            return blade.lying ? std::abs(y-.5f*x)/std::sqrt(1.25f)-half
+                               : std::abs(x-.3f*y)/std::sqrt(1.09f)-half;
+        };
+        std::vector<uint8_t> rgba(size_t(w)*h*4,255);
+        for (int y=0;y<h;++y) for (int x=0;x<w;++x) {
+            const float cover=std::clamp(.5f-.5f*distance(x+.5f,y+.5f,0)/soft,0.f,1.f);
+            const auto v=uint8_t(std::lround(kFar+(kNear-kFar)*cover));
+            std::fill_n(&rgba[(size_t(y)*w+x)*4],3,v);
+        }
+        std::vector<uint16_t> light(blade.night ? rgba.size() : 0);
+        for (size_t i=0;i<light.size();++i)
+            light[i]=DirectX::PackedVector::XMConvertFloatToHalf(i%4==3 ? 1.f : rgba[i]*unit);
+        const auto colour=blade.night
+            ? make_texture(gpu().device.Get(),w,h,DXGI_FORMAT_R16G16B16A16_FLOAT,
+                           D3D11_BIND_SHADER_RESOURCE,light.data(),w*8)
+            : make_texture(gpu().device.Get(),w,h,DXGI_FORMAT_R8G8B8A8_UNORM,
+                           D3D11_BIND_SHADER_RESOURCE,rgba.data(),w*4);
+        // An eye's green, in the levels of the daylight picture.
+        const auto level=[&](const Image& seen,int x,int y) {
+            if (!blade.night) return float(seen.at(x,y)[1]);
+            uint16_t half_float;
+            std::memcpy(&half_float,&seen.px[(size_t(y)*w+x)*8+2],2);
+            return DirectX::PackedVector::XMConvertHalfToFloat(half_float)/unit;
+        };
+        const auto left_behind=[&](int zw,int zh,float jx,float jy) {
+            std::vector<float> z(size_t(zw)*zh);
+            for (int y=0;y<zh;++y) for (int x=0;x<zw;++x)
+                z[size_t(y)*zw+x]=distance((x+.5f+jx)*w/zw,(y+.5f+jy)*h/zh,0)<0 ? near_q : .0001f;
+            const auto depth=make_texture(gpu().device.Get(),zw,zh,DXGI_FORMAT_R32_FLOAT,
+                                          D3D11_BIND_SHADER_RESOURCE,z.data(),zw*4);
+            renderer.restart();
+            renderer.render(gpu().ctx.Get(),colour.srv.Get(),depth.srv.Get(),true,s);
+            int count=0;
+            for (int eye=0;eye<2;++eye) {
+                const Image seen=grab(renderer.eye(eye).tex.Get());
+                // The left eye sees a point at x + D/2, the right one at x - D/2.
+                const float shift=(eye ? -.5f : .5f)*kNearD;
+                for (int y=8;y<h-8;++y) for (int x=w/4;x<3*w/4;++x) {
+                    // Away from where the blade's soft edge truly is: sky, or blade.
+                    const float d=distance(x+.5f,y+.5f,shift);
+                    // An eighth of the range: what shows as a line in the sky.
+                    if (d>=soft+2.f) count+=kFar-level(seen,x,y)>32.f;
+                    // The heart of a strand is all there is of it: no hole there.
+                    if (d<=(half<3.f ? -1.5f : -soft-2.f)) count+=level(seen,x,y)-kNear>32.f;
+                }
+            }
+            return count;
+        };
+        for (const bool economy:{false,true}) {
+            s.economy=economy;
+            // The reference: a depth the size of the picture, where the colour is.
+            const int whole=left_behind(w,h,0,0);
+            int worst=0;
+            for (const auto [jx,jy]:{std::pair{-.45f,-.45f},{0.f,0.f},{.45f,.45f},{-.45f,.45f},{.45f,-.45f}})
+                worst=(std::max)(worst,left_behind(dw,dh,jx,jy));
+            std::printf("    blade %.0f px %s%s, edge %.0f px, economy %d: %d pixels out of place "
+                        "with a whole depth, at worst %d with a smaller one\n",2*half,
+                        blade.lying ? "lying" : "upright",blade.night ? " at night" : "",
+                        2*soft,int(economy),whole,worst);
+            // The economy's soft edge is a pixel narrower: it may miss the widest
+            // misplacement of a lying contour, here and there.
+            CHECK_MSG(whole==0 && worst<=(economy ? 160 : 0),
+                      "blade %.0f px %s%s, edge %.0f px, economy %d",2*half,
+                      blade.lying ? "lying" : "upright",blade.night ? " at night" : "",
+                      2*soft,int(economy));
+        }
+    }
 }
 
 TEST(relief_a_steep_wall_is_never_cut) {

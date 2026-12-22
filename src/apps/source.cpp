@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 
+#include "bridge/own_views.h"
 #include "apps/args.h"
 #include "bridge/producer.h"
 #include "core/capture.h"
@@ -40,6 +41,15 @@ int main(int argc, char** argv) try {
     view.hud = args.flag("--hud") || baked_hud;
     view.weapon = args.flag("--weapon");
     const bool warp = args.flag("--warp");
+    // Started as a game told to draw its own two views is: the engine reads it on
+    // the command line, and takes the picture for those two views.
+    args.flag("-emulatestereo");
+    // And as one whose capture made it draw each view as an eye's whole picture: it
+    // says so where the engine reads it.
+    const bool whole_views = args.flag("--whole-views");
+    // The replay's layer is the game's interface alone, and its picture comes without
+    // it: as the capture sends a game that draws its own two views.
+    const bool over = args.flag("--over");
     const char* replay = args.value("--replay");
     const int resize_every = int(args.number("--resize-every", 0));
     const uint32_t burn = uint32_t((std::max)(args.number("--burn", 0), 0.0));
@@ -55,7 +65,7 @@ int main(int argc, char** argv) try {
         std::fprintf(stderr,
                      "sj3d_source [--size 2560x1440] [--fps 60] [--frames N] [--seconds N] "
                      "[--reversed] [--hud | --baked-hud] [--weapon]\n            "
-                     "[--resize-every N] [--burn rounds] [--warp] [--replay capture.sj3d]\n");
+                     "[--resize-every N] [--burn rounds] [--warp] [--replay capture.sj3d] [--whole-views] [--over]\n");
         return 2;
     }
     const Gpu gpu = make_gpu(warp);
@@ -64,6 +74,15 @@ int main(int argc, char** argv) try {
     FrameTextures recorded;
     FrameInfo info{};
     info.reversed_depth=view.reversed;
+    ViewsLink views;
+    if (whole_views && views.create(GetCurrentProcessId())) {
+        ViewsBlock* told = views.block();
+        views_float(told->shape, float(width) / float(height));
+        views_float(told->horizon, kViewsHorizon);
+        views_float(told->field, 90.0f);
+        InterlockedExchange(&told->calls, 1);
+        InterlockedExchange(&told->state, LONG(ViewsState::applied));
+    }
     if (replay) {
         FrameData f;
         std::string why;
@@ -71,7 +90,7 @@ int main(int argc, char** argv) try {
             std::fprintf(stderr,"replay: %s\n",why.c_str());
             return 1;
         }
-        if (!f.layer.empty() || view.hud || view.weapon || view.reversed || resize_every) {
+        if ((!f.layer.empty() && !over) || view.hud || view.weapon || view.reversed || resize_every) {
             std::fprintf(stderr,"replay expects a Direct3D 11 capture without scene overrides\n");
             return 2;
         }
@@ -145,10 +164,16 @@ int main(int argc, char** argv) try {
         const double before = now_ms();
         info.frame_id=uint64_t(i)+1;
         info.qpc=qpc.QuadPart;
+        const bool laid_over = replay && over && recorded.layer.tex;
+        // A game that draws its views asks how to frame each, every picture.
+        if (ViewsBlock* told = views.block(); told && told->state == LONG(ViewsState::applied))
+            InterlockedExchangeAdd(&told->calls, 2);
         const Publish result = bridge.publish(gpu.ctx.Get(),
             replay ? recorded.color.tex.Get() : scene.color().tex.Get(),
             replay ? recorded.depth.srv.Get() : scene.depth().srv.Get(),info,
-            replay ? recorded.clean.tex.Get() : view.hud && !baked_hud ? clean.color().tex.Get() : nullptr);
+            laid_over ? recorded.layer.tex.Get() :
+            replay ? recorded.clean.tex.Get() : view.hud && !baked_hud ? clean.color().tex.Get() : nullptr,
+            laid_over ? Extra::Over : Extra::Clean);
         // The first pictures after a connection create the textures.
         if (result == Publish::Done && count[int(Publish::Done)] > 2)
             worst_publish = (std::max)(worst_publish, now_ms() - before);

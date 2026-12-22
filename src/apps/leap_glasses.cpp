@@ -165,7 +165,11 @@ public:
             close();
             return LeapLack::Broken;
         }
-        if (open(kLoader)) {
+        // The loader belongs to SyPlayLeap for as long as it is at work: not even opened, since only one program
+        // can hold it. A Leap in any other state is told as it is: the tool also holds its mutex to look at one.
+        const bool tool = leap_tool_at_work();
+        if (tool && plugged_in(L"VID_F182&PID_0B00")) return LeapLack::Preparing;
+        if (!tool && open(kLoader)) {
             const LeapLack loaded = load(stop);
             close();
             if (loaded != LeapLack::None) return loaded;
@@ -277,6 +281,19 @@ private:
 };
 
 }  // namespace
+
+std::filesystem::path leap_emitter(const std::filesystem::path& captures, const std::filesystem::path& beside) {
+    const std::filesystem::path own = captures / L"leap" / L"emitter.img";
+    std::error_code ignored;
+    return std::filesystem::is_regular_file(own, ignored) ? own : beside / L"leap" / L"emitter.img";
+}
+
+bool leap_tool_at_work() {
+    const HANDLE tool = OpenMutexW(SYNCHRONIZE, FALSE, L"Local\\SyPlay3D-LeapTool");
+    if (!tool) return false;
+    CloseHandle(tool);
+    return true;
+}
 
 std::unique_ptr<LeapLink> leap_over_usb(std::filesystem::path program) {
     return std::make_unique<LeapOverUsb>(std::move(program));

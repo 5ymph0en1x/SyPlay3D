@@ -44,6 +44,7 @@ struct FrameInfo {
     ColorSpace color_space = ColorSpace::Sdr;
     uint32_t excluded_region = 0; // current 4x3 mask only
     bool double_exclusion = false; // only the separate checked encoding may set this
+    bool relayed = false;          // current colour supplied during a sensor hold
 };
 
 // What comes with a picture to tell its interface from its scene.
@@ -51,7 +52,10 @@ enum class Extra : uint32_t {
     None,
     Clean,                         // the same picture before its interface
     Layer,                         // the interface alone: its colour, its opacity
+    Over,                          // the same, and the picture comes without it
 };
+// Read by a shader into a picture of its own, not copied as it is.
+inline bool is_layer(Extra kind) { return kind == Extra::Layer || kind == Extra::Over; }
 
 struct SlotState {
     alignas(8) volatile LONG64 word;   // see SlotWord
@@ -94,6 +98,9 @@ struct BridgeShared {
     uint32_t width, height;
     uint32_t depth_width, depth_height;
     uint32_t color_format;
+    // v9 padding. Only the requesting engine generation owns presentation
+    // during gaps. The sensor still owns proof of every depth measurement.
+    volatile LONG inertia_engine;
     // Handles valid in the producer's process; the consumer duplicates them.
     uint64_t color_handle[kSlots], depth_handle[kSlots];
     uint64_t extra_handle[kSlots];  // 0 = this game's interface is not told apart
@@ -111,6 +118,10 @@ struct BridgeShared {
 };
 
 static_assert(offsetof(BridgeShared,producer)==16 && sizeof(SlotState)==56);
+static_assert(offsetof(BridgeShared,inertia_engine)==60 && offsetof(BridgeShared,color_handle)==64 &&
+              offsetof(BridgeShared,slot)==232);
+// Always flat to v9 readers, including readers of either mask encoding.
+inline constexpr uint32_t kRelayedColour=0x524c5901u;
 inline bool single_region(uint32_t mask) {
     return mask && mask<=0xfff && !(mask&(mask-1));
 }

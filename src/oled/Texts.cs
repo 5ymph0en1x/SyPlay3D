@@ -102,6 +102,12 @@ namespace SyPlay.Oled {
             "Le Leap Motion est dans son état d’origine. Il faut y écrire notre programme, à refaire après chaque débranchement.",
             "The Leap Motion is as its maker made it. Our program has to be written to it, again each time it is unplugged."); } }
         public static string LeapReady { get { return T("Le Leap Motion est prêt.","The Leap Motion is ready."); } }
+        public static string LeapPrepare { get { return T("Préparer le Leap Motion","Prepare the Leap Motion"); } }
+        public static string LeapPreparing { get { return T("Écriture dans le Leap Motion, dix secondes environ : ne pas le débrancher.",
+            "Writing to the Leap Motion, about ten seconds: do not unplug it."); } }
+        public static string LeapAskFirst { get { return T("Accepte d’abord sa préparation dans la fenêtre principale.",
+            "Accept its preparation in the main window first."); } }
+        public static string LeapPrepareFailed(string words) { return T("Le Leap Motion n’est pas prêt : ","The Leap Motion is not ready: ")+words; }
         public static string LeapNoTool { get { return T("L’outil qui le prépare n’est pas avec ce module.",
             "The tool that prepares it is not with this module."); } }
         public static string LeapSetting { get { return T("Le Leap Motion cale les lunettes.","The Leap Motion is setting the glasses."); } }

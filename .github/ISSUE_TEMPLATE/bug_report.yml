@@ -10,14 +10,16 @@ body:
     attributes:
       label: Where did the problem appear?
       options:
-        - Game library, hidden games or preparation
+        - Game library, covers, hidden games or preparation
         - AutoCalibrate or local profiles
         - ReShade mode or add-on detection
         - Ten-second test
         - Game launch or connection
         - Stereo image or HUD
+        - The game's own two eyes (Unreal Engine)
         - Full-SBS or Katanga output
         - Shutter glasses or emitter timing
+        - Preparing the Leap Motion
         - LeiaSR or ghost reduction
         - Display recovery
         - Other
@@ -46,7 +48,7 @@ body:
     id: steps
     attributes:
       label: Steps to reproduce
-      description: Explain what happened in Test 3D and in the game. Mention any other active mods.
+      description: Explain what happened in Test 3D and in the game. Say whether Relief was on Depth or The game's two eyes. Mention any other active mods.
     validations:
       required: true
   - type: textarea

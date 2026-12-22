@@ -4,6 +4,7 @@
 #include "addon/capture_policy.h"
 #include "core/auto_budget.h"
 #include "addon/depth_survey.h"
+#include "addon/scene_pass.h"
 #include "bridge/recipe_channel.h"
 #include "addon/depth_follow.h"
 #include "check.h"
@@ -13,6 +14,71 @@ using namespace sj3d;
 namespace {
 
 constexpr FrameWatch::Id kScene = 10, kShadow = 11, kOverlay = 12, kHalf = 13;
+
+TEST(depth_scene_pass_isolated_gap_never_competes_with_the_full_pool) {
+    RecurringTail pool[2];
+    for (unsigned i=1;i<=180;++i) CHECK(!pool[i%2].observe(i,5,i%3==0));
+    RecurringTail r;
+    CHECK(!r.observe(1,2,true));
+    CHECK(!r.observe(1,2,true));
+    CHECK(r.observe(4,2,true));
+    CHECK(!r.observe(5,3,true));
+    CHECK(!r.observe(16,3,true));
+    CHECK(r.observe(17,3,true));
+    CHECK(!r.observe(18,3,false));
+    CHECK(!r.observe(19,3,true));
+}
+
+TEST(depth_scene_pass_private_receipt_requires_writer_and_order) {
+    ObservedRoute r{};
+    r.clears=1;
+    r.start({2,38,8});
+    r.reuse(49,false);
+    r.draw({2,49,8});
+    const auto allowed=[](ObservedRoute a,bool stamp) {
+        a.checkpoint({2,49,8},{},stamp);
+        a.draw({2,107,8});
+        a.reuse(132,false);
+        CHECK(!a.copy && a.refused({1,137,9},1,9,true));
+        return can_probe_foreign_pass(a,{1,137,9},1,2,{1083432,40,0},{1083435,41,0});
+    };
+    CHECK(!allowed(r,false) && allowed(r,true));
+    auto other=r; other.reuse(49,true); CHECK(!allowed(other,true));
+    other=r; other.touch({3,49,8},false); CHECK(!allowed(other,true));
+    other=r; other.write.serial=48; CHECK(!allowed(other,true));
+    other=r; other.clear.thread=6; CHECK(!allowed(other,true));
+}
+
+TEST(depth_scene_pass_stamped_tail_does_not_weaken_full_writer_rules) {
+    ObservedRoute r{};
+    r.clears=1;
+    r.start({2,34,8});
+    r.draw({2,98,8});
+    r.checkpoint({2,98,8},{34,98});
+    r.draw({2,102,8});
+    r.touch({2,106,8},false);
+    r.reuse(129,false);
+    const QueuePairOrder::Submission colour{1,134,9};
+    const auto accepts=[&](ObservedRoute route,Work work=Work{1083447,41,0}){
+        return can_probe_foreign_pass(route,colour,1,2,{1083444,40,0},work);
+    };
+    CHECK(r.refused(colour,1,9,true)!=nullptr);
+    CHECK(accepts(r) && accepts(r,{1083450,42,0}));
+    CHECK(!accepts(r,{1083453,43,0}) && !accepts(r,{2300000,41,0}));
+    CHECK(!accepts(r,{1083447,41,1}) && !accepts(r,{1083444,40,0}));
+    auto other=r; other.draw({2,131,8}); CHECK(!accepts(other));
+    other=r; other.draw({3,110,8}); CHECK(!accepts(other));
+    other=r; other.clears=2; CHECK(!accepts(other));
+    other=r; other.partials=1; CHECK(!accepts(other));
+    other=r; other.discards=1; CHECK(!accepts(other));
+    other=r; other.checkpoint({2,110,8},{}); CHECK(!accepts(other));
+    other=r; other.touch({2,135,8},false); CHECK(!accepts(other));
+    DepthSurvey::Candidate c{};
+    c.site=DepthSite::AcrossQueuesScene;
+    c.queue=2;
+    CHECK(DepthSurvey::valid_source(c,true) && !DepthSurvey::valid_source(c,false));
+    c.queue=0; CHECK(!DepthSurvey::valid_source(c,true));
+}
 
 FrameWatch game(uint32_t w = 2560, uint32_t h = 1440) {
     FrameWatch f;
@@ -54,6 +120,206 @@ TEST(depth_survey_explores_secondary_views_without_shadow_maps) {
     CHECK(choices.size()==2 && choices[0].depth==kScene && choices[1].depth==kHalf);
     f.next_frame();
     CHECK(f.candidates().empty());
+}
+
+TEST(depth_scene_pass_requires_current_local_copy_with_most_geometry) {
+    DepthOrder order;
+    ObservedRoute route;
+    route.start({1,2,7});
+    ++route.clears;
+    order.clear(1,2);
+    route.touch({1,10,7},true);
+    order.draw(1,10);
+    order.snapshot(1,10);
+    const Work final{1592703,249,0};
+    const auto eligible=[&](Work cut) { return can_probe_scene_pass(order,route,1,cut,final); };
+    const Work pass{1550000,248,0};
+    CHECK(!eligible(pass)); // a complete copy has its own existing path
+    order.transition(1,11,false);
+    order.draw(1,29);
+    route.touch({1,29,7},true);
+    CHECK(!order.saved(1) && eligible(pass));
+    CHECK(!eligible({15000,248,0}) && !eligible({1550000,67,0}));
+    CHECK(!eligible({1550000,248,1}) && !eligible({1550000,249,0}));
+    CHECK(!can_probe_scene_pass(order,route,2,pass,final));
+    route.partials=1; CHECK(!eligible(pass)); route.partials=0;
+    route.discards=1; CHECK(!eligible(pass)); route.discards=0;
+    route.alias=30; CHECK(!eligible(pass)); route.alias=0;
+    route.clears=2; CHECK(!eligible(pass)); route.clears=1;
+    route.foreign=true; CHECK(!eligible(pass)); route.foreign=false;
+    order.snapshot(1,30);
+    CHECK(!eligible(pass)); // a later unproven copy overwrote this allocation
+    order.clear(1,31);
+    CHECK(!order.scene_pass(1));
+    CHECK(!can_probe_scene_pass(DepthOrder{},route,1,pass,final));
+}
+
+TEST(depth_scene_pass_interleaved_with_complete_pool) {
+    DepthSurvey survey;
+    FrameWatch::Choice scene{};
+    scene.shape={1708,964,1};
+    std::vector<DepthSurvey::Candidate> choices={{scene,DepthSite::AcrossQueuesScene,true,true,0,2,true}};
+    LayerAnalysis good{};
+    good.edges=300; good.flip_y=false; good.upright=.92f;
+    int observations[2]={},shown[2]={};
+    for (int i=0;i<48;i++) {
+        choices[0].scene.depth=kScene+((i/2)%2);
+        choices[0].site=i%2 ? DepthSite::AcrossQueuesSaved : DepthSite::AcrossQueuesScene;
+        const auto now=300.+i*17.;
+        const auto pick=survey.choose(choices,now,true);
+        if (pick.show==0) {
+            CHECK(observations[i%2]>=3);
+            ++shown[i%2];
+        }
+        if (pick.probe==0) {
+            survey.submitted(choices[0].token,now);
+            survey.observe(choices[0].token,good);
+            ++observations[i%2];
+        }
+    }
+    CHECK(shown[0]>=6 && shown[1]>=6);
+}
+
+TEST(depth_scene_pass_foreign_pool_requires_its_own_consensus) {
+    DepthSurvey survey;
+    FrameWatch::Choice scene{};
+    scene.depth=kScene;
+    scene.shape={1708,964,1};
+    std::vector<DepthSurvey::Candidate> choices={{scene,DepthSite::AcrossQueuesScene,true,true,0,2,true}};
+    LayerAnalysis good{};
+    good.edges=300;
+    good.flip_y=false;
+    good.upright=.92f;
+    for (int i=0;i<3;++i) {
+        choices[0].scene.depth=kScene+(i%2);
+        const auto now=300.+i*17.;
+        const auto pick=survey.choose(choices,now,true);
+        CHECK(pick.show<0 && pick.probe==0);
+        survey.submitted(choices[0].token,now);
+        survey.observe(choices[0].token,good);
+    }
+    CHECK(survey.choose(choices,355,false).show==0);
+    const auto pass=choices[0].token;
+    choices[0].site=DepthSite::AcrossQueuesSaved;
+    CHECK(survey.choose(choices,372,false).show<0 && choices[0].token!=pass);
+    choices[0].site=DepthSite::AcrossQueuesScene;
+    choices[0].queue=3;
+    CHECK(survey.choose(choices,389,false).show<0 && choices[0].token!=pass);
+    CHECK(!survey.observe(pass,good));
+    for (int i=0;i<3;++i) {
+        survey.choose(choices,500.+i*80.,true);
+        survey.observe(choices[0].token,good);
+    }
+    CHECK(survey.choose(choices,680,false).show==0);
+    LayerAnalysis wrong{};
+    wrong.edges=300;
+    survey.observe(choices[0].token,wrong);
+    CHECK(survey.choose(choices,695,false).show<0);
+}
+
+TEST(depth_scene_pass_needs_its_own_geometry_and_releases_on_contradiction) {
+    DepthSurvey survey;
+    FrameWatch::Choice scene{};
+    scene.depth=kScene;
+    std::vector<DepthSurvey::Candidate> choices={{scene,DepthSite::AcrossLists,true,false}};
+    LayerAnalysis good{};
+    good.edges=300;
+    good.flip_y=false;
+    good.upright=.92f;
+    for (int i=0;i<3;++i) {
+        const auto now=280.+i*9.;
+        const auto pick=survey.choose(choices,now,true);
+        CHECK(pick.show<0 && pick.probe==0);
+        survey.submitted(choices[0].token,now);
+        survey.observe(choices[0].token,good);
+    }
+    CHECK(survey.choose(choices,300,false).show==0);
+    const auto token=choices[0].token;
+    choices[0].site=DepthSite::ScenePass;
+    for (int i=0;i<3;++i) {
+        const auto now=310.+i*9.;
+        const auto pick=survey.choose(choices,now,true);
+        CHECK(pick.show<0 && pick.probe==0 && choices[0].token!=token);
+        survey.submitted(choices[0].token,now);
+        survey.observe(choices[0].token,good);
+    }
+    CHECK(survey.choose(choices,340,false).show==0);
+    LayerAnalysis wrong{};
+    wrong.edges=300;
+    survey.observe(choices[0].token,wrong);
+    CHECK(survey.choose(choices,350,false).show<0);
+    CHECK(briefly_hold_local_depth(1032.,1000.));
+    CHECK(!briefly_hold_local_depth(1034.,1000.));
+    CHECK(!briefly_hold_local_depth(1700.,1000.));
+    CHECK(!briefly_hold_local_depth(950.,1000.));
+}
+
+TEST(depth_scene_pass_limits_initial_probes_on_a_blank_screen) {
+    DepthSurvey survey;
+    FrameWatch::Choice scene{};
+    scene.depth=kScene;
+    std::vector<DepthSurvey::Candidate> choices={{scene,DepthSite::ScenePass,true,false}};
+    for (double now:{0.,9.,18.}) {
+        const auto pick=survey.choose(choices,now,true);
+        CHECK(pick.show<0 && pick.probe==0);
+        survey.submitted(choices[0].token,now);
+        survey.observe(choices[0].token,LayerAnalysis{});
+    }
+    CHECK(survey.choose(choices,27.,true).probe<0);
+    CHECK(survey.choose(choices,95.,true).probe==0);
+}
+
+TEST(depth_scene_pass_alternating_checkpoint_keeps_split_capture_warm) {
+    SplitCapture copies;
+    CHECK(!copies.enable(1,false,true,false));
+    CHECK(copies.enable(2,false,false,false));
+    CHECK(copies.enable(3,false,false,true));
+    CHECK(copies.enable(4,false,true,false));
+    CHECK(!copies.enable(5,true,true,false));
+    CHECK(copies.enable(123,false,true,false));
+    CHECK(!copies.enable(124,false,true,false));
+}
+
+TEST(depth_scene_pass_local_handoff_probes_privately_without_extending_the_gap) {
+    FrameWatch::Choice scene{},other{};
+    scene.depth=kScene;
+    other.depth=kShadow;
+    LayerAnalysis good{};
+    good.edges=300; good.flip_y=false; good.upright=.92f;
+    for (auto target:{DepthSite::AfterWrite,DepthSite::AcrossLists,DepthSite::ScenePass}) {
+        const auto initial=target==DepthSite::AcrossLists ? DepthSite::AfterWrite : DepthSite::AcrossLists;
+        DepthSurvey survey;
+        std::vector<DepthSurvey::Candidate> choices={{scene,initial,true,false}};
+        for (double now:{0.,80.,160.}) {
+            const auto pick=survey.choose(choices,now,true,false,kScene);
+            CHECK(pick.probe==0 && !pick.hold && pick.show<0);
+            survey.submitted(choices[0].token,now);
+            survey.observe(choices[0].token,good);
+        }
+        CHECK(survey.choose(choices,200.,false).show==0);
+        survey.delivered(200.);
+        const auto old=choices[0].token;
+        choices={{other,DepthSite::Present,true,false},{scene,target,true,false}};
+        auto delayed=survey;
+        CHECK(delayed.choose(choices,216.,false,false,kScene).hold);
+        CHECK(!delayed.choose(choices,234.,false,false,kScene).hold);
+        auto refused=survey;
+        CHECK(!refused.choose(choices,209.,true,false,kShadow).hold);
+        choices[1].reversed=false;
+        CHECK(!refused.choose(choices,210.,true,false,kScene).hold);
+        choices[1].reversed=true;
+        for (double now:{209.,218.,227.}) {
+            const auto pick=survey.choose(choices,now,true,false,kScene);
+            CHECK(pick.probe==1 && pick.show<0 && pick.hold);
+            CHECK(choices[1].token!=old);
+            survey.submitted(choices[1].token,now);
+            survey.observe(choices[1].token,good);
+        }
+        CHECK(survey.choose(choices,236.,false,false,kScene).show==1);
+        survey.delivered(236.);
+        survey.forget(kScene);
+        CHECK(!survey.choose(choices,245.,true,false,kScene).hold);
+    }
 }
 
 TEST(depth_survey_two_queues_never_publish_a_provisional_or_stale_pair) {
@@ -784,6 +1050,96 @@ struct WitnessedSurvey {
 constexpr auto Yes=WitnessVerdict::Agree,No=WitnessVerdict::Against,Mute=WitnessVerdict::Neutral;
 } // namespace
 
+TEST(depth_scene_pass_hogwarts_last_eight_switches) {
+    // Recorded order, elapsed milliseconds, upright alignments and durations
+    // at 09:22:25-27. The log has no pixels. Supply synthetic witness votes
+    // for the two openings recorded at 44003 and 44157.
+    DepthSurvey survey;
+    FrameWatch::Choice scene{};
+    scene.depth=kScene;
+    using C=DepthSurvey::Candidate;
+    std::vector<C> full={{scene,DepthSite::AcrossLists,true,false}};
+    std::vector<C> pass={{scene,DepthSite::ScenePass,true,false}};
+    std::vector<C> late={{scene,DepthSite::AfterWrite,true,false}};
+    auto measure=[&](std::vector<C>& route,double now,float score,WitnessVerdict vote) {
+        survey.choose(route,now,true,false,kScene);
+        const auto token=route[0].token;
+        auto a=WitnessedSurvey::weak();
+        a.edges=1550; a.upright=score; a.flipped=.013f; a.coverage=.044f;
+        survey.observe(token,a,now);
+        survey.testify(token,WitnessedSurvey::say(vote),now);
+    };
+    for (int i=0;i<5;++i) {
+        measure(late,100.*i,.06f,Mute);
+        measure(full,100.*i+20,i<3?.06f:.139f,Yes);
+        measure(pass,100.*i+40,.127f,Yes);
+    }
+    CHECK(survey.track(full[0].token)->rejected);
+    CHECK(!survey.track(pass[0].token)->validated);
+    CHECK(survey.choose(pass,450,false,false,kScene).show<0); // no full picture yet
+    const int tick[]={0,219,422,563,625,1094,1235,1360};
+    const int duration[]={32,31,31,15,16,16,15,15};
+    const float score[]={.127f,.127f,.134f,.135f,.138f,.144f,.131f,.150f};
+    unsigned live=0,held=0;
+    for (int i=0;i<8;++i) {
+        const auto now=500.+tick[i];
+        measure(full,now-16,.139f,Yes);
+        CHECK(survey.choose(full,now-15,false,false,kScene).show==0);
+        survey.delivered(now-15);
+        auto& next=i==5 ? late:pass;
+        const auto p=survey.choose(next,now,true,false,kScene);
+        if (p.show==0) { ++live; survey.delivered(now); }
+        else if (p.hold) ++held;
+        CHECK(i==5 ? p.hold && p.show<0 : p.show==0);
+        measure(next,now+1,score[i],i==5?Mute:Yes);
+        CHECK(survey.choose(full,now+duration[i],false,false,kScene).show==0);
+        survey.delivered(now+duration[i]);
+    }
+    std::printf("    final eight: %u fresh scene copies, %u private handoffs\n",live,held);
+    CHECK(live==7 && held==1);
+}
+
+TEST(depth_scene_pass_witness_support_cannot_renew_its_own_reference) {
+    DepthSurvey survey;
+    FrameWatch::Choice scene{};
+    scene.depth=kScene;
+    std::vector<DepthSurvey::Candidate> full={{scene,DepthSite::AcrossLists,true,false}},
+        pass={{scene,DepthSite::ScenePass,true,false}};
+    auto a=WitnessedSurvey::weak();
+    a.upright=.132f;
+    for (int i=0;i<5;++i) {
+        const double now=i*100.;
+        survey.choose(full,now,true,false,kScene);
+        survey.observe(full[0].token,WitnessedSurvey::good(),now);
+        survey.choose(pass,now+1,true,false,kScene);
+        survey.observe(pass[0].token,a,now+1);
+        if (i<4) survey.testify(pass[0].token,WitnessedSurvey::say(Yes),now+1);
+    }
+    CHECK(survey.choose(full,410,false,false,kScene).show==0);
+    survey.delivered(410);
+    const auto waiting=survey.choose(pass,420,false,false,kScene);
+    CHECK(waiting.show<0 && waiting.hold); // four is not five
+    CHECK(!survey.choose(pass,445,false,false,kScene).hold);
+    const auto id=pass[0].token;
+    survey.testify(id,WitnessedSurvey::say(Yes),446);
+    CHECK(survey.choose(pass,447,false,false,kShadow).show<0);
+    CHECK(survey.choose(pass,448,false,false,kScene).show==0);
+    survey.delivered(448);
+    auto denied=survey;
+    denied.testify(id,WitnessedSurvey::say(No),449);
+    CHECK(denied.choose(pass,450,false,false,kScene).show<0);
+    denied=survey;
+    denied.observe(id,LayerAnalysis{},449);
+    CHECK(denied.choose(pass,450,false,false,kScene).show<0);
+    denied=survey;
+    denied.end_recovery();
+    CHECK(denied.choose(pass,450,false,false,kScene).show<0);
+    CHECK(survey.choose(pass,504,false,false,kScene).show==0);
+    survey.delivered(504);
+    CHECK(survey.choose(pass,505,false,false,kScene).show<0);
+    CHECK(!survey.choose(pass,539,false,false,kScene).hold);
+}
+
 TEST(depth_survey_witnesses_open_a_dark_route) {
     for (const auto site:{DepthSite::Present,DepthSite::AcrossQueuesSaved}) {
         WitnessedSurvey s(site);
@@ -878,6 +1234,17 @@ TEST(depth_survey_probe_rhythm) {
 }
 
 // A game that rents its depth textures from a pool: one lineage, many faces.
+TEST(depth_lineage_stamped_scene_and_retained_secondary) {
+    std::vector<DepthRival> p={{1708,964,19,1,51,1093068,true,2,true,false},
+                               {1708,964,19,1,53,215682,false,2,false,true}};
+    CHECK(depth_heir(p,0) && !depth_heir(p,1));
+    auto other=p; other[0].stamped=false; CHECK(!depth_heir(other,0));
+    other=p; other[1].writer=3; CHECK(!depth_heir(other,0));
+    other=p; other[1].accepted=true; CHECK(!depth_heir(other,0));
+    other=p; other[1].uncleared=false; CHECK(!depth_heir(other,0));
+    other=p; other[1].vertices=600000; CHECK(!depth_heir(other,0));
+}
+
 TEST(depth_lineage_heir_is_alone_and_heaviest) {
     const DepthRival main{2560,1440,19,1,100,900000,true};
     auto light=main;

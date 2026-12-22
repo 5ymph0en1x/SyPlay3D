@@ -58,11 +58,13 @@ try {
 
 $options = @('/nologo','/platform:x64','/optimize+','/utf8output','/codepage:65001','/warnaserror+',
     "/lib:$framework\WPF",'/reference:PresentationCore.dll,PresentationFramework.dll,WindowsBase.dll,System.Xaml.dll,System.Web.Extensions.dll,System.Windows.Forms.dll,Microsoft.CSharp.dll',
-    "$source\Games.cs","$source\Addon.cs","$source\Profiles.cs",
+    "$source\Games.cs","$source\Addon.cs","$source\ReShadeNews.cs","$source\Profiles.cs",
     "/resource:$root\profiles\official.txt,official.txt",
     "/resource:$source\Launcher.xaml,Launcher.xaml","/resource:$source\locales\fr.json,fr.json",
     "$source\Locale.cs","$source\Runtime.cs","$source\Session.cs","$source\Launcher.cs",
-    "$source\Glasses.cs","$source\LeiaSettings.cs",
+    "$source\OwnViews.cs","$source\GameIni.cs","$source\Manage.cs",
+    "$source\Library.cs","$source\Artwork.cs","$source\Gamepad.cs","$source\Chrome.cs",
+    "$source\Glasses.cs","$source\LeapTool.cs","$source\LeiaSettings.cs",
     "$root\src\oled\ShutterOptions.cs","$root\src\oled\Oled.cs","$root\src\oled\Texts.cs",
     "$root\src\oled\Model.cs","$root\src\oled\Engine.cs","/resource:$root\src\oled\Oled.xaml,Oled.xaml")
 $plugin = Join-Path $Destination 'sylc_jeux3d.addon64'

@@ -24,13 +24,17 @@
 #include "addon/common.h"
 #include "addon/continuity_observer.h"
 #include "addon/depth_order.h"
+#include "addon/scene_pass.h"
 #include "addon/depth_survey.h"
 #include "bridge/recipe_channel.h"
 #include "addon/depth_follow.h"
 #include "bridge/depth_lifecycle_log.h"
 #include "addon/frame_watch.h"
 #include "addon/layer_watch.h"
+#include "addon/kept_watch.h"
+#include "addon/parts_watch.h"
 #include "addon/pass_log.h"
+#include "addon/step_trace.h"
 #include "addon/plane_state.h"
 #include "bridge/producer12.h"
 #include "bridge/depth_copy.h"
@@ -43,6 +47,9 @@ namespace api = reshade::api;
 
 // The engine asked how a picture is made.
 std::atomic<bool> diary_on = false;
+// And, with it, where in that picture a colour is born.
+enum class Steps { off, learning, taking, before_only };
+std::atomic<Steps> steps_on = Steps::off;
 
 // What a pipeline does, in AddressTable's bits; the comparison is in the upper four.
 constexpr uint8_t kWrites = 1, kTests = 2, kBlends = 4, kMasked = 8;
@@ -111,6 +118,8 @@ struct Backup {
     ComPtr<ID3D12Resource> texture;
     uint64_t bytes=0;
     bool across_lists=false;
+    SplitCapture split;
+    RecurringTail tail;
     bool stamp_copies=false;
     ComPtr<ID3D12Resource> marker;
 };
@@ -160,11 +169,29 @@ struct Record {
             if (r.Get() == native(id)) return;
         kept_layers.emplace_back(native(id));
     }
-    void layer(uint64_t id, LayerWatch::What what, float value = 0) {
-        const LayerWatch::Event e{id, what, value};
+    // The pictures as the game had them when it kept copies: ours of them, taken there,
+    // in the order of the Kept events that name them.
+    std::vector<ComPtr<ID3D12Resource>> cleans;
+    void layer(uint64_t id, LayerWatch::What what, float value = 0, uint64_t on = 0,
+               bool blended = false) {
+        const LayerWatch::Event e{id, what, value, on, blended};
         if (!layers.empty() && layers.back() == e) return;
         if (id) keep_layer(id);
         layers.push_back(e);
+    }
+    // A picture put together from its views: what happens to those that may be it, and
+    // our twins that got a view with it, which live as long as a list that writes them.
+    std::vector<PartsWatch::Event> parts;
+    std::vector<ComPtr<ID3D12Resource>> twins;
+    // The steps looked at (StepTrace), and where their rows go.
+    std::vector<int> steps;
+    ComPtr<ID3D12Resource> steps_in;
+    std::vector<Move> turns;            // the changes of state they would be told by
+    void part(const PartsWatch::Event& e) {
+        if (parts.empty() || !(parts.back() == e)) parts.push_back(e);
+    }
+    void keep_twin(const ComPtr<ID3D12Resource>& twin) {
+        if (std::find(twins.begin(), twins.end(), twin) == twins.end()) twins.push_back(twin);
     }
     void forget() {
         std::erase_if(kept, [this](const ComPtr<ID3D12Resource>& r) {
@@ -186,6 +213,7 @@ struct __declspec(uuid("b7c1a5f2-3f0e-4c3d-9a61-5d2d4b7e8f10")) ListState {
     bool bound_pipeline=false;
     uint32_t target_count = 0;
     uint64_t targets[4] = {};           // only known while a picture is being told
+    bool untouched = false;             // the first of them: not drawn on yet since it was bound
     uint64_t depth = 0;
     uint64_t shown = 0;
     bool writable_view = false;
@@ -199,7 +227,12 @@ struct __declspec(uuid("b7c1a5f2-3f0e-4c3d-9a61-5d2d4b7e8f10")) ListState {
     uint64_t layer = 0;
     float layer_width = 0, layer_height = 0;
     bool elsewhere = false;             // other targets, the shown picture apart
+    uint64_t elsewhere_on = 0;          // the first of them
     uint64_t spoiled[4] = {};           // those that could have held one, if bound alone
+    // A game's own two views: the targets that may be the picture it puts together.
+    PartsWatch::Event canvas[4] = {};
+    uint32_t canvases = 0;
+    bool canvas_told = false;           // several at once: said once, with the first draw
     bool dropped_at_end = false;        // the render pass does not keep its depth
     bool suspending = false;
     bool in_pass = false;
@@ -232,6 +265,15 @@ struct __declspec(uuid("b7c1a5f2-3f0e-4c3d-9a61-5d2d4b7e8f10")) ListState {
         record.layers.clear();
         record.layer_states.clear();
         record.kept_layers.clear();
+        record.cleans.clear();
+        record.parts.clear();
+        record.twins.clear();
+        record.steps.clear();
+        record.steps_in.Reset();
+        record.turns.clear();
+        untouched = false;
+        canvases = 0;
+        elsewhere_on = 0;
         view = {};
     }
 };
@@ -246,6 +288,8 @@ public:
     // The textures that may hold an interface, and those that are shown.
     AddressTable layers;
     static constexpr uint8_t kMayHold = 1, kShown = 2;
+    // A game's own two views: the pictures it may put together, while they live.
+    AddressTable sheets;
     bool seeking() const { return armed_ && active_; }
 
     // At DSV creation ReShade distinguishes a view with no read-only flags
@@ -502,7 +546,13 @@ public:
             auto& history=order_[m.id];
             if (m.to==kSplitCopy || m.to==kLocalCopy) {
                 if (m.to==kSplitCopy) history.snapshot(lane,serial);
-                routes_[m.id].snapshot(submission);
+                const bool stamped_writer=m.to==kSplitCopy && !replay &&
+                    std::any_of(list.record.cuts.begin(),list.record.cuts.end(),[&](const auto& cut) {
+                        return cut.first==m.id && cut.second.site==DepthSite::AcrossLists &&
+                               cut.second.stamp && cut.second.scene.work.draws;
+                    });
+                routes_[m.id].checkpoint(submission,m.to==kSplitCopy ?
+                    history.scene_pass(lane) : DepthOrder::Chain{},stamped_writer);
                 continue;
             }
             PlaneState& state = of(planes_, m.id);
@@ -513,11 +563,12 @@ public:
                 uint32_t usage=0;
                 history.transition(lane,serial,m.to==kWritten && state.certain(usage) && usage==kWritten);
             } else if (m.to == kDrawnWith) {
-                route.touch(submission,true);
+                route.draw(submission);
                 state.drawn();
                 history.draw(lane,serial);
             } else {
                 ++route.clears;
+                route.scene_copy=0;
                 route.start(submission);
                 state.is_now(m.to);
                 history.clear(lane,serial);
@@ -534,8 +585,29 @@ public:
         for (const auto& [id, votes] : list.record.greater) of(frame_.greater, id) += votes;
         for (const auto& r : list.record.kept_layers)
             frame_.keep_layer(uint64_t(uintptr_t(r.Get())));
-        for (const LayerWatch::Event& e : list.record.layers)
+        const int first_clean = int(frame_.cleans.size());
+        frame_.cleans.insert(frame_.cleans.end(), list.record.cleans.begin(),
+                             list.record.cleans.end());
+        for (const LayerWatch::Event& e : list.record.layers) {
+            using What = LayerWatch::What;
             layer_watch_.add(e, e.id ? float(native(e.id)->GetDesc().Width) : 0.0f);
+            // The same, for the picture a game keeps before it lays its interface.
+            if (e.what == What::Laid || e.what == What::Covered) kept_watch_.drawn(e.id);
+            else if (e.what == What::Kept) kept_watch_.kept(e.on, first_clean + int(e.value));
+            else if (e.what == What::Stood) kept_watch_.stood(e.on);
+            else if ((e.what == What::Elsewhere || e.what == What::Final) && e.on)
+                kept_watch_.drew(e.on, e.value, e.blended);
+        }
+        for (const PartsWatch::Event& e : list.record.parts) parts_watch_.add(e, lane);
+        for (const auto& twin : list.record.twins) frame_.keep_twin(twin);
+        frame_.steps.insert(frame_.steps.end(), list.record.steps.begin(), list.record.steps.end());
+        // ReShade does not tell the two halves of a change of state: a change that comes
+        // twice in a row is one, and nothing may be copied between them.
+        for (const Move& turn : list.record.turns) {
+            Move& last = of(turned_, turn.id);
+            split_ = split_ || (last.id == turn.id && last.from == turn.from && last.to == turn.to);
+            last = turn;
+        }
         for (const auto& [id, state] : list.record.layer_states) of(layer_states_, id) = state;
         frame_.draws += list.record.draws;
         frame_.aliases = list.record.moves.empty() ? frame_.aliases + list.record.aliases
@@ -574,6 +646,7 @@ public:
             return;
         }
         ++pictures_;
+        shown_is(desc);
         if (!opened_) open();
         FrameWatch::Choice choice = frame_.watch.choose();
         if (choice.depth && choice.cleared_to >= 0.0f) reversed_ = choice.cleared_to < 0.5f;
@@ -602,15 +675,32 @@ public:
             publish(queue, choice, back, stamp.QuadPart, space,raw_space,desc);
 
         // Lists recorded before the question say nothing: the second picture is told.
+        // Asked for while a picture was being told for another reason: told anew, with them.
+        if (telling_ && steps_on == Steps::off) want_steps(4);
         if (telling_ == 1) {
-            bridge_.write_diary(diary(choice, back, desc, space));
+            told_text_ = diary(choice, back, desc, space);
+            if (steps_on != Steps::off) steps_.close(queue, frame_.steps);
             diary_on = false;
+            steps_on = Steps::off;
+        }
+        steps_.presented();
+        // The steps are read once the card is done with them, some pictures later.
+        std::string steps;
+        if (!told_text_.empty() && (!steps_.waiting() || steps_.read(steps))) {
+            const size_t passes = told_text_.find("\npasses:\n");
+            if (!steps.empty() && passes != std::string::npos)
+                told_text_.insert(passes, "\n" + steps + (split_ ? "  (this game changes states in two halves: nothing is looked at once written)\n" : ""));
+            bridge_.write_diary(told_text_);
+            told_text_.clear();
         }
         if (telling_) {
+            // One picture to learn how the game changes states, before those looked at.
+            if (telling_ == 3 && steps_on == Steps::learning) steps_on = split_ ? Steps::before_only : Steps::taking;
             --telling_;
-        } else if (wanted && bridge_.diary_asked()) {
+        } else if (wanted && told_text_.empty() && bridge_.diary_asked()) {
             telling_ = 2;
             diary_on = true;
+            want_steps(3);
         }
         width_ = uint32_t(desc.Width);
         height_ = desc.Height;
@@ -626,7 +716,12 @@ public:
         frame_.watch.next_frame();
         frame_.forget();
         layer_watch_.next_frame();
+        kept_watch_.next_frame();
+        parts_watch_.next_frame();
         frame_.kept_layers.clear();
+        frame_.cleans.clear();
+        frame_.steps.clear();
+        end_parts();
     }
 
     // The game is about to give its swap chain another size, or to drop it.
@@ -645,7 +740,235 @@ public:
         bridge_.finish();
     }
 
+    // A game that draws its own two views lays its interface over both at once. When
+    // it keeps a copy of its picture before it does (Unreal, in HDR), so do we: the
+    // shown picture's twin, as it was then. Called where the game makes its own copy:
+    // `from` is in the state a copy needs. Gives the address of ours, 0 without one.
+    uint64_t keep_clean(api::command_list* list, ListState& s, uint64_t from) {
+        // Counted since the start, for the diary: why a game's copies are of no use.
+        const auto count = [](std::atomic<uint32_t>& n) {
+            n.fetch_add(1, std::memory_order_relaxed);
+            return uint64_t(0);
+        };
+        count(copies_seen_);
+        auto* commands = reinterpret_cast<ID3D12GraphicsCommandList*>(uintptr_t(list->get_native()));
+        if (!commands || commands->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT || s.in_pass)
+            return count(copies_in_pass_);
+        ID3D12Resource* const source = native(from);
+        D3D12_RESOURCE_DESC d = source->GetDesc();
+        const uint64_t shape = shown_shape_.load(std::memory_order_relaxed);
+        if (!shape || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+            shape_of(d) != shape || d.SampleDesc.Count != 1 || d.DepthOrArraySize != 1 ||
+            d.MipLevels != 1)
+            return count(copies_other_);
+        ComPtr<ID3D12Resource> texture;
+        {
+            // A lock of its own, held for a moment: lists are recorded while others run.
+            const std::lock_guard lock(clean_mutex_);
+            // Several, in turn: a game may keep more than one copy in a frame, and the
+            // one the engine was last given is left alone.
+            clean_turn_ = (clean_turn_ + 1) % int(std::size(clean_));
+            ComPtr<ID3D12Resource>& ours = clean_[clean_turn_];
+            if (ours && shape_of(ours->GetDesc()) != shape) ours.Reset();
+            if (!ours && !make_twin(d, ours)) return count(copies_failed_);
+            texture = ours;
+        }
+        commands->CopyResource(texture.Get(), source);
+        // It lives as long as a list that writes it, whatever the size becomes.
+        s.record.layer(0, LayerWatch::What::Kept, float(s.record.cleans.size()), from);
+        s.record.cleans.push_back(texture);
+        count(copies_kept_);
+        return uint64_t(uintptr_t(texture.Get()));
+    }
+
+    // The steps of a picture, when the engine asks for them, `after` pictures from now.
+    void want_steps(int after) {
+        if (!own_views_mode() || !own_views_steps() || !steps_.begin(device_)) return;
+        telling_ = after;
+        split_ = false;
+        turned_.clear();
+        steps_on = Steps::learning;
+    }
+    // What a texture holds now, in a state that is certain.
+    void look(api::command_list* list, ListState& s, uint64_t id, D3D12_RESOURCE_STATES state, const char* when) {
+        const int step = steps_.take(
+            reinterpret_cast<ID3D12GraphicsCommandList*>(uintptr_t(list->get_native())), native(id), state,
+            s.record.steps_in);
+        if (step < 0) return;
+        s.record.steps.push_back(step);
+        char text[48];
+        std::snprintf(text, sizeof text, "step %d, %s:", step, when);
+        s.record.log.note(text, native(id));
+    }
+    // The list is about to draw on the first of its targets, for the first time since it
+    // was bound: what it holds now is what all before this made of it.
+    void look_before(api::command_list* list, ListState& s) {
+        s.untouched = false;
+        look(list, s, s.targets[0], D3D12_RESOURCE_STATE_RENDER_TARGET, "before what follows");
+    }
+    // The list has just made something written, by a draw or a compute, something to read.
+    void look_after(api::command_list* list, ListState& s, const Move& turn) {
+        constexpr uint32_t reads = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_COPY_SOURCE |
+                                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        const Steps now = steps_on;
+        if (now == Steps::learning && StepTrace::fits(native(turn.id)->GetDesc())) s.record.turns.push_back(turn);
+        if (now == Steps::taking && !s.in_pass && turn.to && !(turn.to & ~reads) &&
+            (turn.from == D3D12_RESOURCE_STATE_RENDER_TARGET || turn.from == D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+            look(list, s, turn.id, D3D12_RESOURCE_STATES(turn.to), "once written");
+    }
+
+    // A picture that may be the shown one, or be copied whole onto it.
+    bool like_shown(uint64_t id, D3D12_RESOURCE_DESC& d) const {
+        const uint64_t shape = shown_shape_.load(std::memory_order_relaxed);
+        uint8_t bits;
+        // Only one that lives is looked at: a view may outlast its picture.
+        if (!shape || (!sheets.get(id, bits) && (!layers.get(id, bits) || bits != kShown)))
+            return false;
+        d = native(id)->GetDesc();
+        return shape_of(d) == shape;
+    }
+    static bool one_picture(const D3D12_RESOURCE_DESC& d) {
+        return d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.SampleDesc.Count == 1 &&
+               d.DepthOrArraySize == 1 && d.MipLevels == 1;
+    }
+    // Nothing of what `id` held is left, or can be told.
+    void covered(ListState& s, uint64_t id) const {
+        D3D12_RESOURCE_DESC d;
+        if (like_shown(id, d))
+            s.record.part({PartsWatch::What::Covered, id, 0, 0, {}, int(d.Width), int(d.Height)});
+    }
+
+    // A game without HDR puts its picture together from its two views, then blends its
+    // interface straight over it (see PartsWatch). Called where the game copies a region
+    // of `from`, which is in the state a copy needs: the same goes into a twin of ours,
+    // at the same place. No resource of the game's is touched, nor changes state.
+    void keep_part(api::command_list* list, ListState& s, uint64_t from, uint32_t from_part,
+                   const api::subresource_box* from_box, uint64_t on,
+                   const api::subresource_box* to_box) {
+        const auto count = [](std::atomic<uint32_t>& n) { n.fetch_add(1, std::memory_order_relaxed); };
+        const D3D12_RESOURCE_DESC a = native(from)->GetDesc();
+        if (a.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) return;
+        count(parts_seen_);
+        D3D12_RESOURCE_DESC d;
+        if (!like_shown(on, d)) return count(parts_other_);
+        D3D12_BOX box = {0, 0, 0, 0, 0, 1};
+        if (from_box) {
+            box = {UINT(from_box->left), UINT(from_box->top), 0, UINT(from_box->right),
+                   UINT(from_box->bottom), 1};
+        } else {
+            const uint32_t mip = from_part % (std::max)(uint32_t(a.MipLevels), 1u);
+            box.right = (std::max)(UINT(a.Width >> mip), 1u);
+            box.bottom = (std::max)(a.Height >> mip, 1u);
+        }
+        if (box.right <= box.left || box.bottom <= box.top) return;
+        PartsWatch::Event e = {PartsWatch::What::Part, on, from};
+        e.at.left = to_box ? int(to_box->left) : 0;
+        e.at.top = to_box ? int(to_box->top) : 0;
+        e.at.right = e.at.left + int(box.right - box.left);
+        e.at.bottom = e.at.top + int(box.bottom - box.top);
+        e.width = int(d.Width);
+        e.height = int(d.Height);
+        // A piece of an interface, or of what is drawn for it: no view is so small.
+        if (e.at.area() * 8 < int64_t(e.width) * e.height) return count(parts_small_);
+        e.twin = twin_of_part(list, s, e, a, d, from_part, box);
+        count(e.twin ? parts_kept_ : parts_missed_);
+        s.record.part(e);
+    }
+
+    // Size and kind of format in one number: what a twin of the shown picture has. The
+    // kind, not the format: a game may keep its twin typeless, and copies between the
+    // formats of one family are whole copies all the same.
+    static uint64_t shape_of(const D3D12_RESOURCE_DESC& d) {
+        return (uint64_t(d.Width) & 0xFFFFFF) | (uint64_t(d.Height & 0xFFFFFF) << 24) |
+               (uint64_t(family(d.Format)) << 48);
+    }
+    static DXGI_FORMAT family(DXGI_FORMAT f) {
+        switch (f) {
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS: case DXGI_FORMAT_R10G10B10A2_UNORM:
+            return DXGI_FORMAT_R10G10B10A2_TYPELESS;
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS: case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+            return DXGI_FORMAT_R8G8B8A8_TYPELESS;
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS: case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+            return DXGI_FORMAT_B8G8R8A8_TYPELESS;
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS: case DXGI_FORMAT_R16G16B16A16_FLOAT:
+            return DXGI_FORMAT_R16G16B16A16_TYPELESS;
+        default: return f;
+        }
+    }
+    void shown_is(const D3D12_RESOURCE_DESC& d) {
+        shown_format_.store(uint32_t(d.Format), std::memory_order_relaxed);
+        shown_shape_.store(shape_of(d), std::memory_order_relaxed);
+    }
+
 private:
+    // Of the shown picture's own format: the game's may be the typeless one of the same
+    // family, which nothing can read. Always left ready to be copied into.
+    bool make_twin(D3D12_RESOURCE_DESC d, ComPtr<ID3D12Resource>& ours) {
+        d.Format = DXGI_FORMAT(shown_format_.load(std::memory_order_relaxed));
+        d.Alignment = 0;
+        d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        d.Flags = D3D12_RESOURCE_FLAG_NONE;
+        D3D12_HEAP_PROPERTIES mem{};
+        mem.Type = D3D12_HEAP_TYPE_DEFAULT;
+        return SUCCEEDED(device_->CreateCommittedResource(&mem, D3D12_HEAP_FLAG_NONE, &d,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&ours)));
+    }
+    uint64_t twin_of_part(api::command_list* list, ListState& s, const PartsWatch::Event& e,
+                          const D3D12_RESOURCE_DESC& source, const D3D12_RESOURCE_DESC& like,
+                          uint32_t from_part, const D3D12_BOX& box) {
+        auto* commands = reinterpret_cast<ID3D12GraphicsCommandList*>(uintptr_t(list->get_native()));
+        // Nobody to show it to; or the interface comes apart by itself, which is better;
+        // or the numbers are those of an HDR screen, where a difference is no interface.
+        if (!active_ || layered_ || !plain_ || !commands || s.in_pass || source.SampleDesc.Count != 1 ||
+            family(source.Format) != family(like.Format) ||
+            commands->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT)
+            return 0;
+        ComPtr<ID3D12Resource> texture;
+        {
+            const std::lock_guard lock(clean_mutex_);
+            PartTwin& ours = part_twins_[turns_.take(e.on, e.at)];
+            if (ours.texture && shape_of(ours.texture->GetDesc()) != shape_of(like))
+                old_twins_.push_back(std::exchange(ours, {}));
+            if (!ours.texture && !make_twin(like, ours.texture)) return 0;
+            ours.used = now_ms();
+            texture = ours.texture;
+        }
+        D3D12_TEXTURE_COPY_LOCATION to{}, from{};
+        to.Type = from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        to.pResource = texture.Get();
+        from.pResource = native(e.from);
+        from.SubresourceIndex = from_part;
+        commands->CopyTextureRegion(&to, UINT(e.at.left), UINT(e.at.top), 0, &from, &box);
+        s.record.keep_twin(texture);
+        return uint64_t(uintptr_t(texture.Get()));
+    }
+    // The picture was shown: our twins that got its views are free for the next one. A
+    // list may be reset while the card still runs it, so none is given back before it was
+    // of no use for long.
+    void end_parts() {
+        const double now = now_ms();
+        const std::lock_guard lock(clean_mutex_);
+        uint32_t used = 0;
+        for (const auto& twin : frame_.twins) {
+            const auto ours = std::find_if(std::begin(part_twins_), std::end(part_twins_),
+                [&](const PartTwin& t) { return t.texture == twin; });
+            if (ours == std::end(part_twins_)) {
+                old_twins_.push_back({twin, now});
+                continue;
+            }
+            ours->used = now;
+            used |= 1u << (ours - std::begin(part_twins_));
+        }
+        frame_.twins.clear();
+        turns_.shown(used);
+        const auto idle = [&](const PartTwin& t) { return now - t.used > kTwinIdleMs; };
+        for (PartTwin& t : part_twins_)
+            if (t.texture && idle(t)) t = {};
+        std::erase_if(old_twins_, idle);
+    }
+
     void reset_observers() {
         passive_.reset();
         corner_.reset();
@@ -720,11 +1043,15 @@ private:
         const LayerWatch::Layer layer = layer_watch_.choose();
         if (!layer.id || native(layer.id) == back) return {};
         const D3D12_RESOURCE_DESC ours = native(layer.id)->GetDesc(), shown = back->GetDesc();
+        // The producer lends itself a layer whose state it is told; otherwise the
+        // layer has to be readable as it is.
+        const uint32_t state = of(layer_states_, layer.id);
         if (ours.Width != shown.Width || ours.Height != shown.Height ||
-            !(of(layer_states_, layer.id) & kShaderReads))
+            !(own_views_mode() ? state != 0 : (state & kShaderReads) != 0))
             return {};
         return layer;
     }
+
 
     enum Skip : unsigned {
         NoQueue=1, OtherQueue=2, Dimension=4, Array=8, Mips=16, Samples=32, Flags=64, Format=128
@@ -770,12 +1097,12 @@ private:
         // Avoid copying every geometry list when a later local checkpoint
         // already captures this entire scene (e.g. the outdoor path).
         const auto* end=frame_.watch.content(id);
-        store.across_lists=!clear && !std::any_of(frame_.cuts.begin(),frame_.cuts.end(),
-            [&](const auto& entry) {
-                const auto& c=entry.second;
-                return entry.first==id && c.site!=DepthSite::AcrossLists &&
-                       end && end->work.draws==c.scene.work.draws;
-            });
+        const auto cut=std::find_if(frame_.cuts.begin(),frame_.cuts.end(),
+            [&](const auto& entry){return entry.first==id;});
+        const bool complete=cut!=frame_.cuts.end() && end &&
+            end->work.draws==cut->second.scene.work.draws;
+        const bool split=complete && cut->second.site==DepthSite::AcrossLists;
+        store.across_lists=store.split.enable(pictures_,clear,complete && !split,split && !stamp);
         armed_=true;
     }
 
@@ -783,7 +1110,7 @@ private:
     // Also require that the surviving cut covers the whole scene and that
     // no later copy to the same allocation replaced it with a different cut.
     ID3D12Resource* saved_writer(const FrameWatch::Choice& scene,ID3D12CommandQueue* queue,
-                                Stamp12* proof) {
+                                Stamp12* proof,bool scene_pass=false) {
         const auto cut=std::find_if(frame_.cuts.begin(),frame_.cuts.end(),
             [&](const auto& e){return e.first==scene.depth;});
         if (cut==frame_.cuts.end() || cut->second.queue!=queue ||
@@ -793,6 +1120,9 @@ private:
         const auto store=std::find_if(backups_.begin(),backups_.end(),
             [&](const auto& e){return e.first==scene.depth;});
         if (store==backups_.end() || store->second.armed_until<pictures_) return nullptr;
+        if (scene_pass && (!proof || !cut->second.stamp || !store->second.marker)) return nullptr;
+        const bool repeated=store->second.tail.observe(pictures_,uintptr_t(queue),scene_pass);
+        if (scene_pass && !repeated) return nullptr;
         if (proof && cut->second.stamp && store->second.marker)
             *proof={store->second.marker.Get(),cut->second.stamp};
         return store->second.texture.Get();
@@ -812,14 +1142,22 @@ private:
 
     // Which routes may inherit the evidence of the last pictures. Every depth
     // buffer of this one has its say, even those that were refused.
-    static void name_heirs(const std::vector<FrameWatch::Choice>& all,
-                           std::vector<DepthSurvey::Candidate>& options) {
+    template<class Sources>
+    void name_heirs(const std::vector<FrameWatch::Choice>& all,
+                    std::vector<DepthSurvey::Candidate>& options,const Sources& sources) {
         std::vector<DepthRival> picture;
         for (const auto& c:all) {
             const auto desc=native(c.depth)->GetDesc();
+            const auto o=std::find_if(options.begin(),options.end(),
+                [&](const auto& option){return option.scene.depth==c.depth;});
+            const auto route=routes_.find(c.depth);
+            const bool known=route!=routes_.end();
+            const bool uncleared=known && !route->second.clear.queue && !route->second.clears &&
+                !route->second.partials && !route->second.discards && !route->second.invalid &&
+                !c.work.indirect && route->second.write.queue==route->second.last.queue;
             picture.push_back({c.shape.width,c.shape.height,uint32_t(desc.Format),desc.SampleDesc.Count,
-                c.work.draws,c.work.vertices,std::any_of(options.begin(),options.end(),
-                    [&](const auto& o){return o.scene.depth==c.depth;})});
+                c.work.draws,c.work.vertices,o!=options.end(),known ? route->second.write.queue : 0,
+                o!=options.end() && sources[o-options.begin()].proof.expected!=0,uncleared});
         }
         for (auto& o:options) for (size_t i=0;i<all.size();++i) if (all[i].depth==o.scene.depth) {
             o.format=picture[i].format;
@@ -1052,6 +1390,7 @@ private:
             if (writer) ++foreign;
         };
         unsigned unknown=0,skipped=0,reasons=0;
+        uint64_t uncertain_primary=0;
         std::string skip_details;
         const auto output=of(outputs_,uint64_t(uintptr_t(back)));
         const auto candidates=frame_.watch.candidates();
@@ -1077,6 +1416,115 @@ private:
             inspect(trace,frame_.watch.lost().depth);
             life_.push(trace);
         };
+        const bool relay=bridge_.inertia_requested();
+        const auto account=[&](Publish result,bool flat,bool apart) {
+            CaptureStats stats=ledger_.add(result,now_ms()-before,0.0,flat,apart);
+            stats.flat+=bridge_.forced_flat()+bridge_.relayed_trials();
+            stats.sent+=bridge_.additional_pairs()+bridge_.relayed_trials();
+            stats.repeated=uint32_t(repeated_);
+            bridge_.tell(stats);
+        };
+        // The survey can retain evidence without freezing the display.
+        // Send only the back buffer, without touching any rejected texture
+        // or renewing the time of the last verified pair.
+        const auto gap=[&](DepthDelivery reason) {
+            if (!relay) { record(reason); return; }
+            FrameInfo current{pictures_,qpc,reversed_};
+            current.color_space=space;
+            current.relayed=true;
+            const auto sent=bridge_.publish(queue,{back,D3D12_RESOURCE_STATE_PRESENT},{},current);
+            if (sent==Publish::Done) ++relayed_;
+            if (sent==Publish::Failed) reset_observers();
+            record(sent==Publish::Done ? DepthDelivery::Colour :
+                   sent==Publish::Busy ? DepthDelivery::Busy :
+                   sent==Publish::Settling ? DepthDelivery::Settling :
+                   sent==Publish::Idle ? DepthDelivery::Idle : DepthDelivery::Failed);
+            account(sent,true,false);
+        };
+        // A game that draws its own two views: no depth is of any use, and its
+        // interface lies across both. When it drew that apart and laid it over a
+        // picture it had kept a copy of, the picture goes as it was before, with
+        // the interface beside it.
+        over_=without_=false;
+        views_note_.clear();
+        if (own_views_mode()) {
+            const LayerWatch::Layer layer=layer_for(back);
+            KeptWatch::Found found;
+            if (!layer.id)
+                found.why=layer_watch_.choose().id ? "its layer cannot be read"
+                                                   : "no layer of an interface was found";
+            else
+                found=kept_watch_.under(layer.id,float(native(layer.id)->GetDesc().Width),
+                                        uint64_t(uintptr_t(back)));
+            if (found.copy>=int(frame_.cleans.size())) found={-1,false,"the copy kept is gone"};
+            layered_=found.copy>=0;
+            plain_=space==ColorSpace::Sdr;
+            // Without HDR: the picture as its views were put together, before the interface
+            // was blended over them.
+            PartsWatch::Found made;
+            if (found.copy<0) made=plain_ ? parts_watch_.under(uint64_t(uintptr_t(back)),uintptr_t(queue))
+                                          : PartsWatch::Found{0,"nothing is taken back from an HDR picture"};
+            ID3D12Resource* twin=nullptr;       // of its two views, or of the picture whole
+            for (const auto* ours : {&frame_.twins,&frame_.cleans})
+                for (const auto& t : *ours)
+                    if (made.twin && made.twin==uint64_t(uintptr_t(t.Get()))) twin=t.Get();
+            views_note_=found.copy>=0 ? std::string("interface apart, over the picture kept before it")+
+                                        (found.same ? "" : " (kept from another picture)")
+                        : twin ? std::string("interface blended over its two views, which go "
+                                              "without it too")
+                                : std::string("interface in the picture: ")+found.why+"; "+
+                                  (made.twin ? "our copy of its views is gone" : made.why);
+            views_note_+=" ("+kept_watch_.account()+"; "+parts_watch_.account()+")";
+            {
+                char since[160];
+                std::snprintf(since,sizeof since,"; since the start %u whole copies of pictures "
+                              "seen: %u kept, %u not twins of the shown picture, %u in a pass, "
+                              "%u not made",copies_seen_.load(),copies_kept_.load(),
+                              copies_other_.load(),copies_in_pass_.load(),copies_failed_.load());
+                views_note_+=since;
+                std::snprintf(since,sizeof since,"; %u copies of regions: %u made into ours too, "
+                              "%u not, %u too small, %u onto no twin of the shown picture",
+                              parts_seen_.load(),parts_kept_.load(),parts_missed_.load(),
+                              parts_small_.load(),parts_other_.load());
+                views_note_+=since;
+            }
+            if (twin) {
+                FrameInfo current{pictures_,qpc,reversed_};
+                current.color_space=space;
+                const Publish sent=bridge_.publish(queue,{back,D3D12_RESOURCE_STATE_PRESENT},{},
+                    current,Extra::Clean,{twin,D3D12_RESOURCE_STATE_COPY_DEST});
+                if (sent==Publish::Failed) {
+                    reset_observers();
+                    say(reshade::log::level::error, "SyPlay3D: " + bridge_.last_error());
+                }
+                record(sent==Publish::Done ? DepthDelivery::Flat :
+                       sent==Publish::Busy ? DepthDelivery::Busy :
+                       sent==Publish::Settling ? DepthDelivery::Settling :
+                       sent==Publish::Idle ? DepthDelivery::Idle : DepthDelivery::Failed);
+                without_=sent==Publish::Done;
+                account(sent,true,without_);
+                return;
+            }
+            if (found.copy>=0) {
+                ID3D12Resource* const clean=frame_.cleans[size_t(found.copy)].Get();
+                FrameInfo current{pictures_,qpc,reversed_};
+                current.color_space=space;
+                const Publish sent=bridge_.publish(queue,
+                    {clean,D3D12_RESOURCE_STATE_COPY_DEST},{},current,Extra::Over,
+                    {native(layer.id),state_of_usage(of(layer_states_,layer.id))},layer.empty_alpha);
+                if (sent==Publish::Failed) {
+                    reset_observers();
+                    say(reshade::log::level::error, "SyPlay3D: " + bridge_.last_error());
+                }
+                record(sent==Publish::Done ? DepthDelivery::Flat :
+                       sent==Publish::Busy ? DepthDelivery::Busy :
+                       sent==Publish::Settling ? DepthDelivery::Settling :
+                       sent==Publish::Idle ? DepthDelivery::Idle : DepthDelivery::Failed);
+                over_=sent==Publish::Done;
+                account(sent,true,over_);
+                return;
+            }
+        }
         for (const auto& c:candidates) {
             auto* observed=inspect(trace,c.depth);
             const bool primary=!choice.saved && c.depth==choice.depth;
@@ -1086,6 +1534,7 @@ private:
             const char* refused=nullptr;
             const char* scene_detail=nullptr;
             ID3D12Resource* saved_depth=nullptr;
+            const FrameWatch::Choice* scene_pass=nullptr;
             Stamp12 proof;
             const auto it=routes_.find(c.depth);
             if (!touch.queue || !queue) mask|=NoQueue;
@@ -1122,8 +1571,7 @@ private:
                     refused=route.refused(output,uintptr_t(queue),thread,proof.expected && saved_depth);
                     if (preserve_scene && !refused && !saved_depth) refused="saved depth incomplete";
                     // A recording thread can miss the non-blocking backup.
-                    // Leave the entire previous pair on screen. Nothing from
-                    // this interval (including its depth) is ever submitted.
+                    // The missing copy must never supply depth.
                     // A second eligible surface must not inherit the win
                     // just because the better copy missed one recording.
                     if (refused && preserve_scene && !route.invalid_order(output,uintptr_t(queue)) &&
@@ -1133,12 +1581,36 @@ private:
                             observed->mask=mask|OtherQueue;
                             strncpy_s(observed->reason,refused,_TRUNCATE);
                         }
-                        record(DepthDelivery::MissingCopy);
+                        gap(DepthDelivery::MissingCopy);
                         follow_.held(pictures_);
-                        ++missing_copies_;
+                        if (!relay) ++missing_copies_;
                         if (telling_==1)
-                            selection_=std::string("depth survey: holding stereo pair, ")+refused+"\n";
+                            selection_=std::string(relay?"depth survey: colour only, ":"depth survey: holding stereo pair, ")+refused+"\n";
                         return;
+                    }
+                    // Give a transient loss of the complete copy its usual
+                    // grace period first. Never pass an earlier checkpoint
+                    // off as a full copy or reuse its motion history.
+                    if (refused && confirm && !saved_depth) {
+                        const auto cut=std::find_if(frame_.cuts.begin(),frame_.cuts.end(),
+                            [&](const auto& entry){return entry.first==c.depth;});
+                        if (cut!=frame_.cuts.end() && cut->second.site==DepthSite::AcrossLists &&
+                            cut->second.stamp) {
+                            if (!route.scene_copy) ++scene_unordered_;
+                            else if (!can_probe_foreign_pass(route,output,uintptr_t(queue),
+                                uintptr_t(touch.queue),cut->second.scene.work,c.work)) ++scene_ineligible_;
+                            else {
+                                Stamp12 receipt{};
+                                auto* snapshot=saved_writer(cut->second.scene,touch.queue,&receipt,true);
+                                if (snapshot && receipt.expected && receipt.buffer) {
+                                    ++scene_candidates_;
+                                    scene_pass=&cut->second.scene;
+                                    proof=receipt;
+                                    saved_depth=snapshot;
+                                    refused=nullptr;
+                                } else ++scene_wait_;
+                            }
+                        }
                     }
                 }
                 if (refused) mask|=OtherQueue;
@@ -1194,7 +1666,8 @@ private:
                 continue;
             }
             if (saved_depth) {
-                add(c,DepthSite::AcrossQueuesSaved,
+                add(scene_pass ? *scene_pass : c,
+                    scene_pass ? DepthSite::AcrossQueuesScene : DepthSite::AcrossQueuesSaved,
                     {saved_depth,D3D12_RESOURCE_STATE_COPY_DEST},primary,touch.queue,proof);
                 continue;
             }
@@ -1208,13 +1681,14 @@ private:
                 if (observed) observed->uncertain=true;
                 ++unknown;
                 ++unsure_;
+                if (primary && !cross) uncertain_primary=c.depth;
                 if (!cross) arm(c.depth);
                 continue;
             }
             add(c,cross?DepthSite::AcrossQueues:DepthSite::Present,
                 {native(c.depth),state_of_usage(usage)},primary,cross?touch.queue:nullptr);
         }
-        name_heirs(candidates,options);
+        name_heirs(candidates,options,sources);
         const bool output_changed=queue!=last_present_ || last_chain_!=chains_.current();
         // A genuinely empty frame can keep the votes for the same short
         // gap as the displayed pair. An unsafe or mixed writer never can.
@@ -1235,17 +1709,26 @@ private:
             const auto& c=cut.scene;
             if (cut.queue!=queue || of(touched_,id).queue!=queue ||
                 c.work.score()<kSceneScore || !scene_shaped(c.shape,width_,height_)) continue;
-            if (cut.site==DepthSite::AcrossLists) {
-                const auto it=order_.find(id);
-                if (it==order_.end() || !it->second.saved(reinterpret_cast<uintptr_t>(queue))) continue;
-            }
             const auto* end=frame_.watch.content(id);
-            if (cut.site!=DepthSite::BeforeClear && (!end || end->work.draws!=c.work.draws)) continue;
+            auto site=cut.site;
+            if (site==DepthSite::AcrossLists) {
+                const auto it=order_.find(id);
+                const auto lane=reinterpret_cast<uintptr_t>(queue);
+                if (!end || it==order_.end()) continue;
+                if (!it->second.saved(lane)) {
+                    const auto route=routes_.find(id);
+                    if (uncertain_primary!=id || route==routes_.end() ||
+                        !can_probe_scene_pass(it->second,route->second,lane,c.work,end->work)) continue;
+                    site=DepthSite::ScenePass;
+                }
+            }
+            if (site!=DepthSite::BeforeClear && site!=DepthSite::ScenePass &&
+                (!end || end->work.draws!=c.work.draws)) continue;
             const auto saved=std::find_if(backups_.begin(),backups_.end(),
                 [&](const auto& b){return b.first==id;});
             if (saved==backups_.end() || !saved->second.texture || saved->second.armed_until<pictures_)
                 continue;
-            add(c,cut.site,{saved->second.texture.Get(),D3D12_RESOURCE_STATE_COPY_DEST},false);
+            add(c,site,{saved->second.texture.Get(),D3D12_RESOURCE_STATE_COPY_DEST},false);
         }
 
         // A route owns its own texture and proof. Never take the queue from
@@ -1275,16 +1758,18 @@ private:
         const bool recovering=single && sources[0].proof.expected && survey_.recent(before);
         if (options.empty() && survey_.wait_for_route(before)) {
             follow_.held(pictures_);
-            record(DepthDelivery::NoRoute);
-            ++empty_routes_;
-            if (telling_==1) selection_="depth survey: holding stereo pair, route lost\n"+skip_details;
+            gap(DepthDelivery::NoRoute);
+            if (!relay) ++empty_routes_;
+            if (telling_==1) selection_=(relay?"depth survey: colour only, route lost\n":
+                "depth survey: holding stereo pair, route lost\n")+skip_details;
             return;
         }
         // Depths saved before a clear: name_heirs() knows nothing of them.
         for (auto& o:options) if (!o.format)
             for (const auto& [id,plane]:planes_) if (id==o.scene.depth) { o.format=plane.format; o.samples=plane.samples; }
         remember(uint32_t(colour_desc.Width),colour_desc.Height,before);
-        auto pick=survey_.choose(options,before,!bridge_.probing(),recovering);
+        const auto local_main=foreign || output_changed ? 0 : uncertain_primary;
+        auto pick=survey_.choose(options,before,!bridge_.probing(),recovering,local_main);
         // Observe the actual result of choose. Never retain a native reference
         // or modify an option, token, clock, vote or receipt.
         if(route_trace_.enabled()) {
@@ -1318,7 +1803,7 @@ private:
             ++skipped;
         }
         // The bridge can join one foreign source per submission. Probe a
-        // challenger privately, leaving the last complete pair on screen.
+        // challenger privately, relaying only colour to a willing engine.
         // On the first good frame after a gap, display the winner first.
         bool competing=DepthSurvey::separate_probe(options,pick);
         if (competing && !survey_.recent(before)) {
@@ -1333,7 +1818,8 @@ private:
             follow_.disarm();
         }
         const auto* sole=single ? survey_.tracked(options,0) : nullptr;
-        const bool eligible=sole && options[0].primary && sources[0].proof.expected &&
+        const bool eligible=sole && sole->site==DepthSite::AcrossQueuesSaved &&
+                            options[0].primary && sources[0].proof.expected &&
                             !unknown && !changed && !output_changed && bridge_.can_watch();
         const bool probe_only=pick.hold || competing || (route_track && pick.show<0 && !route_track->rejected);
         const char* gate=nullptr;
@@ -1381,7 +1867,6 @@ private:
                 info.own_from=own.from;
                 info.own_to=own.to;
             }
-            if (!maintaining) sure_at_=before;
         } else if (unknown) {
             say(reshade::log::level::warning,
                 "SyPlay3D: depth state uncertain, searching for a verified alternative");
@@ -1490,11 +1975,10 @@ private:
                 }
             }
         }
-        if (probe_only && !probe.token && !maintaining) { record(DepthDelivery::Hold); return; }
-        // Short gaps in certainty can reuse the previous displayed picture,
-        // but must never starve a new geometric measurement.
-        if (!depth.resource && !probe.token && unknown && before-sure_at_<1000.) {
-            record(DepthDelivery::Uncertain);
+        if (probe_only && !probe.token && !maintaining) { gap(DepthDelivery::Hold); return; }
+        // Wait for evidence without starving a new geometric measurement.
+        if (!depth.resource && !probe.token && unknown && survey_.brief_gap(before)) {
+            gap(DepthDelivery::Uncertain);
             return;
         }
         const LayerWatch::Layer layer=!render && (depth.resource || probe.token) ?
@@ -1519,10 +2003,11 @@ private:
             follow_.reset();
             if (maintaining) depth={};
             follow=FollowMode::Off;
-            if (probe_only && !probe.token) { record(DepthDelivery::Hold); return; }
+            if (probe_only && !probe.token) { gap(DepthDelivery::Hold); return; }
         }
         const bool split=watching && follow!=FollowMode::Off;
         const bool join=depth.resource || probe.token || split;
+        info.relayed=relay && probe_only && !maintaining && follow==FollowMode::Off;
         const Publish result=bridge_.publish(queue,{back,D3D12_RESOURCE_STATE_PRESENT},
                                              probe_only && !maintaining ? Picture{} : depth,info,Extra::Layer,extra,layer.empty_alpha,probe,
                                              join ? render : nullptr,join ? stamp : Stamp12{},probe_only,origin,
@@ -1534,7 +2019,7 @@ private:
                result==Publish::Idle ? DepthDelivery::Idle :
                result==Publish::Failed ? DepthDelivery::Failed :
                conditional(follow) ? DepthDelivery::Tracking :
-               probe_only ? DepthDelivery::Private :
+               info.relayed ? DepthDelivery::Colour : probe_only ? DepthDelivery::Private :
                depth.resource ? DepthDelivery::Depth : DepthDelivery::Flat);
         if (result==Publish::Done && !probe_only && pick.show>=0) focus_=choice.depth;
         if (render && telling_==1 && (depth.resource || probe.token))
@@ -1543,6 +2028,7 @@ private:
         // Even a probe that exceeded the temporary texture budget must yield
         // its turn to the next candidate.
         if (probe.token && result==Publish::Done) {
+            if (options[pick.probe].site==DepthSite::AcrossQueuesScene) ++scene_probes_;
             survey_.submitted(probe.token,before);
             // At most one readback is in flight. Failed receipts are
             // discarded by the bridge and never become measurements.
@@ -1565,17 +2051,20 @@ private:
             }
         }
         if (result==Publish::Done) {
-            if (probe_only) { ++private_probes_; return; }
-            if (pick.show>=0) survey_.delivered(before);
+            if (probe_only) {
+                ++private_probes_;
+                if (info.relayed) { ++relayed_; account(result,true,false); }
+                return;
+            }
+            if (pick.show>=0) {
+                if (options[pick.show].site==DepthSite::AcrossQueuesScene) ++scene_submissions_;
+                survey_.delivered(before);
+            }
             else survey_.end_recovery();
         }
         if (result == Publish::Failed)
             say(reshade::log::level::error, "SyPlay3D: " + bridge_.last_error());
-        CaptureStats stats = ledger_.add(result, now_ms() - before, 0.0, !depth.resource, layer.id != 0);
-        stats.flat+=bridge_.forced_flat();
-        stats.sent+=bridge_.additional_pairs();
-        stats.repeated = uint32_t(repeated_);
-        bridge_.tell(stats);
+        account(result,!depth.resource,layer.id!=0);
     }
 
     uint32_t told_state(uint64_t id) {
@@ -1601,6 +2090,10 @@ private:
             " | tracking: %llu maintained, %llu denied, %llu flat watches\n",
             missing_copies_,empty_routes_,private_probes_,static_cast<unsigned long long>(bridge_.mismatches()),
             bridge_.maintained(),bridge_.denied(),bridge_.watched());
+        add("colour relay: %s, %u submitted during depth checks\n",
+            bridge_.inertia_requested()?"engine controls inertia":"legacy hold",relayed_+bridge_.relayed_trials());
+        add("stamped scene pass: %u candidates, %u probes submitted, %u pairs submitted, %u unordered, %u ineligible, %u pending\n",
+            scene_candidates_,scene_probes_,scene_submissions_,scene_unordered_,scene_ineligible_,scene_wait_);
         add("depth recovery: %llu searched, %llu recovered, %llu refused\n",
             bridge_.searched(),bridge_.recovered(),bridge_.refused());
         add("state unsure %u times%s; resources that took another's place since the last work on "
@@ -1627,10 +2120,14 @@ private:
             add("interface: apart, %ux%u, format %d, %u kinds of draws, alpha %g where empty, "
                 "state 0x%X%s\n",
                 uint32_t(d.Width), d.Height, int(d.Format), layer.draws, layer.empty_alpha,
-                of(layer_states_, layer.id), layer_for(back).id ? "" : ": NOT TAKEN");
-        } else {
+                of(layer_states_, layer.id),
+                over_ ? ", laid over the picture kept before it"
+                      : layer_for(back).id ? "" : ": NOT TAKEN");
+        } else if (!without_) {
             out += "interface: left in the picture\n";
         }
+        if (without_) out += "interface: in the picture, which goes without it too\n";
+        if (!views_note_.empty()) out += "two views: " + views_note_ + "\n";
         out += selection_;
         out += ledger_.text();
         if (!bridge_.last_error().empty()) add("last error: %s\n", bridge_.last_error().c_str());
@@ -1676,10 +2173,6 @@ private:
     uint64_t last_gate_token_=0;
     uint64_t last_denied_=0;
     // Observations are attached to existing lifetime and per-picture entries.
-    // QueuePairOrder::start resets only the base, so a second full clear is visible.
-    struct ObservedRoute : QueuePairOrder {
-        uint32_t clears=0,partials=0,discards=0;
-    };
     struct ObservedPlane : PlaneState {
         uint64_t id=0,born=0;
         uint32_t width=0,height=0,samples=0,format=0;
@@ -1707,7 +2200,9 @@ private:
     uint64_t corner_epoch_=0;
     bool corner_ready_=false;
     GeometrySample pending_score_;
-    unsigned missing_copies_=0,empty_routes_=0,private_probes_=0;
+    unsigned missing_copies_=0,empty_routes_=0,private_probes_=0,relayed_=0;
+    unsigned scene_candidates_=0,scene_probes_=0,scene_submissions_=0;
+    unsigned scene_unordered_=0,scene_ineligible_=0,scene_wait_=0;
     uint64_t last_mismatches_=0;
     uint64_t submitted_=0;
     std::unordered_map<uint64_t,DepthOrder> order_;
@@ -1722,6 +2217,32 @@ private:
     std::atomic<bool> armed_=false,active_=false;
     std::string selection_;
     bool published_=false,published_reversed_=false;
+    // For a game that draws its own two views: our twins of its picture before its
+    // interface, what the shown picture is like, and whether the last one went so.
+    ComPtr<ID3D12Resource> clean_[4];
+    int clean_turn_=0;
+    std::mutex clean_mutex_;
+    std::atomic<uint32_t> copies_seen_{0}, copies_kept_{0}, copies_other_{0}, copies_in_pass_{0},
+                          copies_failed_{0};
+    KeptWatch kept_watch_;
+    // The same for a game without HDR: ours, that get its two views as it copies them.
+    struct PartTwin {
+        ComPtr<ID3D12Resource> texture;
+        double used = 0;
+    };
+    static constexpr double kTwinIdleMs = 2000;
+    PartTwin part_twins_[TwinTurns::kPlaces];   // these three under clean_mutex_
+    std::vector<PartTwin> old_twins_;           // of another size: the card may not be done
+    TwinTurns turns_;
+    PartsWatch parts_watch_;
+    std::atomic<uint32_t> parts_seen_{0}, parts_kept_{0}, parts_missed_{0}, parts_small_{0},
+                          parts_other_{0};
+    std::atomic<bool> layered_=false;   // the last picture's interface was apart
+    std::atomic<bool> plain_=true;      // and it was one for an ordinary screen
+    std::string views_note_;        // two views: how the interface went, for the diary
+    std::atomic<uint64_t> shown_shape_{0};
+    std::atomic<uint32_t> shown_format_{0};
+    bool over_=false, without_=false;
     uint32_t height_=0;
     std::vector<std::pair<uint64_t, ObservedPlane>> planes_;       // of every depth buffer
     std::vector<std::pair<uint64_t, Touch>> touched_;
@@ -1734,13 +2255,16 @@ private:
     LayerWatch layer_watch_;
     bool reversed_ = false;
     int telling_ = 0;
+    StepTrace steps_;
+    std::vector<std::pair<uint64_t, Move>> turned_;     // the last change of state of each
+    bool split_ = false;                // some come in two halves
+    std::string told_text_;             // written, but for the steps the card still copies
     uint64_t pictures_ = 0, repeated_ = 0;
     uint32_t unsure_ = 0;
     uint64_t spin_count_=0;
     double spin_ms_=0, worst_spin_ms_=0;
     DepthStatus status_=DepthStatus::Absent;
     unsigned skip_reported_=0;
-    double sure_at_ = -1e9;
     uint32_t width_ = 0;                // of the last picture
     MainChain chains_;
     Ledger ledger_;
@@ -1847,6 +2371,10 @@ void on_init_resource(api::device* device, const api::resource_desc& desc,
             may_hold_an_interface(native(resource.handle)))
             if (Capture* c = capture_of(device))
                 c->layers.put(resource.handle, Capture::kMayHold);
+        if (own_views_mode() && desc.type == api::resource_type::texture_2d &&
+            (desc.usage & api::resource_usage::render_target) != api::resource_usage::undefined &&
+            Capture::one_picture(native(resource.handle)->GetDesc()))
+            if (Capture* c = capture_of(device)) c->sheets.put(resource.handle, 1);
         if (desc.type != api::resource_type::texture_2d ||
             (desc.usage & api::resource_usage::depth_stencil) == api::resource_usage::undefined)
             return;
@@ -1871,6 +2399,7 @@ void on_destroy_resource(api::device* device, api::resource resource) {
         uint8_t bits;
         if (c && c->depths.get(resource.handle, bits)) c->depth_gone(resource.handle);
         if (c && c->layers.get(resource.handle, bits)) c->layer_gone(resource.handle);
+        if (c) c->sheets.remove(resource.handle);
     });
 }
 // What is shown is never a layer, and must not be held: the game could not resize it.
@@ -1901,6 +2430,8 @@ void bind(api::command_list* list, ListState& s, uint32_t count,
         s.targets[i] = diary_on && targets[i].handle
                            ? list->get_device()->get_resource_from_view(targets[i]).handle
                            : 0;
+    const Steps looking = steps_on;
+    s.untouched = (looking == Steps::taking || looking == Steps::before_only) && s.target_count && s.targets[0];
     s.depth = next ? s.record.introduce(next) : 0;
     s.writable_view=s.depth && (s.capture.seeking() || diary_on) && s.capture.writable(depth.handle,s.depth);
     s.record.watch.bind(s.depth);
@@ -1908,17 +2439,26 @@ void bind(api::command_list* list, ListState& s, uint32_t count,
     s.layer = 0;
     s.shown = 0;
     s.elsewhere = false;
+    s.elsewhere_on = 0;
     std::fill(std::begin(s.spoiled), std::end(s.spoiled), 0);
-    const bool alone = count == 1 && !s.depth;
+    s.canvases = 0;
+    s.canvas_told = false;
+    const bool alone = count == 1 && !s.depth, views = own_views_mode();
     for (uint32_t i = 0; i < (std::min)(count, 4u); ++i) {
         if (!targets[i].handle) continue;
         const uint64_t target = list->get_device()->get_resource_from_view(targets[i]).handle;
         uint8_t bits;
+        D3D12_RESOURCE_DESC like;
+        if (views && s.capture.like_shown(target, like))
+            s.canvas[s.canvases++] = {count == 1 ? PartsWatch::What::Drew : PartsWatch::What::Covered,
+                                      target, 0, 0, {}, int(like.Width), int(like.Height)};
         if (!s.capture.layers.get(target, bits)) {
+            if (!s.elsewhere) s.elsewhere_on = target;
             s.elsewhere = true;
         } else if (bits == Capture::kShown) {
             s.shown=target;
         } else if (bits == Capture::kMayHold && !alone) {
+            if (!s.elsewhere) s.elsewhere_on = target;
             s.elsewhere = true;
             s.spoiled[i] = target;
         } else if (bits == Capture::kMayHold) {
@@ -1936,10 +2476,32 @@ void tell_layers(ListState& s, uint64_t vertices) {
     if (s.target_count && (s.pipeline & kMasked)) return;
     for (const uint64_t id : s.spoiled)
         if (id) s.record.layer(id, What::Covered);
-    if (s.elsewhere) s.record.layer(0, What::Elsewhere, s.view.width);
+    const bool views = own_views_mode(), blended = views && (s.pipeline & kBlends);
+    if (s.elsewhere)
+        s.record.layer(0, What::Elsewhere, s.view.width, views ? s.elsewhere_on : 0, blended);
+    // A game that draws its own two views may lay its interface on the shown picture
+    // itself: told too, for the picture it kept before.
+    if (s.shown && views) s.record.layer(0, What::Final, s.view.width, s.shown, blended);
     if (over_all_of_the_layer(s))
         s.record.layer(s.layer, s.pipeline & kBlends || vertices != 3 ? What::Laid
                                                                       : What::Covered);
+}
+
+// And for the picture a game puts together from its two views. `corners` is 0 when only
+// the card knows how many there are.
+void tell_parts(ListState& s, uint64_t corners, bool blended) {
+    if (!s.canvases || (s.pipeline & kMasked)) return;
+    if (s.canvas[0].what == PartsWatch::What::Drew) {
+        PartsWatch::Event e = s.canvas[0];
+        e.at = {int(s.view.x), int(s.view.y), int(s.view.x + s.view.width),
+                int(s.view.y + s.view.height)};
+        e.corners = uint8_t((std::min)(corners, uint64_t(7)));
+        e.blended = blended;
+        s.record.part(e);
+    } else if (!s.canvas_told) {
+        for (uint32_t i = 0; i < s.canvases; ++i) s.record.part(s.canvas[i]);
+        s.canvas_told = true;
+    }
 }
 
 void on_bind_targets(api::command_list* list, uint32_t count, const api::resource_view* targets,
@@ -1979,6 +2541,9 @@ bool on_begin_pass(api::command_list* list, uint32_t count,
         api::resource_view views[4] = {};
         for (uint32_t i = 0; i < count && i < 4; ++i) views[i] = targets[i].view;
         bind(list, *s, count, views, depth ? depth->view : api::resource_view{});
+        if (s->untouched && (flags & api::render_pass_flags::resume) == api::render_pass_flags::none)
+            s->capture.look_before(list, *s);
+        s->untouched = false;           // no copy inside
         s->suspending=(flags & api::render_pass_flags::suspend)!=api::render_pass_flags::none;
         s->dropped_at_end =
             s->depth && depth->depth_store_op == api::render_pass_store_op::discard;
@@ -1993,6 +2558,13 @@ bool on_begin_pass(api::command_list* list, uint32_t count,
             }
         }
         s->in_pass=true;
+        // A pass that does not begin with what a target held.
+        if (own_views_mode() &&
+            (flags & api::render_pass_flags::resume)==api::render_pass_flags::none)
+            for (uint32_t i = 0; i < count && i < 4; ++i)
+                if (targets[i].view.handle && targets[i].load_op != api::render_pass_load_op::load)
+                    s->capture.covered(
+                        *s, list->get_device()->get_resource_from_view(targets[i].view).handle);
         if (s->layer && targets[0].load_op == api::render_pass_load_op::clear)
             s->record.layer(s->layer, LayerWatch::What::Emptied, targets[0].clear_color[3]);
     });
@@ -2001,9 +2573,12 @@ bool on_begin_pass(api::command_list* list, uint32_t count,
 bool on_clear_target(api::command_list* list, api::resource_view view, const float color[4],
                      uint32_t rects, const api::rect*) {
     guarded([&] {
-        ListState* s = view.handle && !rects ? list_of(list) : nullptr;
+        const bool views = own_views_mode();
+        ListState* s = view.handle && (!rects || views) ? list_of(list) : nullptr;
         if (!s) return;
         const uint64_t id = list->get_device()->get_resource_from_view(view).handle;
+        if (views) s->capture.covered(*s, id);      // in part: which one is not worth telling
+        if (rects) return;
         uint8_t bits;
         if (!s->capture.layers.get(id, bits) || bits != Capture::kMayHold) return;
         s->record.layer(id, LayerWatch::What::Emptied, color[3]);
@@ -2093,7 +2668,12 @@ void on_barrier(api::command_list* list, uint32_t count, const api::resource* re
     guarded([&] {
         ListState* s = list_of(list);
         if (!s) return;
+        const bool views = own_views_mode();
         for (uint32_t i = 0; i < count; ++i) {
+            // Another takes its place, or a shader may write anywhere in it.
+            if (views && (from[i] == api::resource_usage::undefined ||
+                          (to[i] & api::resource_usage::unordered_access) != 0))
+                s->capture.covered(*s, resources[i].handle);
             // Not a change of state: another resource takes the place in memory, or this
             // one begins there.
             if (from[i] == api::resource_usage::undefined) {
@@ -2105,6 +2685,9 @@ void on_barrier(api::command_list* list, uint32_t count, const api::resource* re
             uint8_t bits;
             if (from[i] == to[i] || !resources[i].handle) continue;
             const auto id=resources[i].handle;
+            // Said after the whole call: one that changes twice in it is no longer as told here.
+            if (steps_on != Steps::off && std::count_if(resources, resources + count, [&](api::resource r) { return r.handle == id; }) == 1)
+                s->capture.look_after(list, *s, {id, uint32_t(from[i]), uint32_t(to[i])});
             constexpr uint32_t shader_read=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
                                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
             const bool exit_write=uint32_t(from[i])==kWritten && uint32_t(to[i])==shader_read;
@@ -2150,9 +2733,11 @@ void drawn(api::command_list* list, uint64_t vertices, uint32_t indirect) {
             if (diary_on) s->record.log.note("empty direct draw ignored");
             return;
         }
+        if (s->untouched && !s->in_pass && !(s->pipeline & kMasked)) s->capture.look_before(list, *s);
         ++s->record.draws;
         if (s->shown && !(s->pipeline & kMasked)) s->record.output=s->shown;
         tell_layers(*s, vertices);
+        tell_parts(*s, indirect ? 0 : vertices, (s->pipeline & kBlends) != 0);
         if (!s->depth) {
             const int compare=s->pipeline>>4;
             const int sign=(compare==D3D12_COMPARISON_FUNC_GREATER ||
@@ -2239,12 +2824,26 @@ bool on_indirect(api::command_list* list, api::indirect_command type, api::resou
     return false;
 }
 
-void note_copy(api::command_list* list, const char* what, api::resource from, api::resource to) {
+void note_copy(api::command_list* list, const char* what, api::resource from, api::resource to,
+               bool whole = false) {
     guarded([&] {
         ListState* s = to.handle ? list_of(list) : nullptr;
         uint8_t bits;
-        if (s && s->capture.layers.get(to.handle,bits) && bits==Capture::kShown)
-            s->record.output=to.handle;
+        const bool shown = s && s->capture.layers.get(to.handle,bits) && bits==Capture::kShown;
+        if (shown) s->record.output=to.handle;
+        // A game that draws its own two views: a picture copied whole onto the shown
+        // one stood for it, and one copied elsewhere before that was kept as it was.
+        if (s && whole && from.handle && own_views_mode()) {
+            uint64_t twin = 0;
+            // Kept from any picture that cannot hold an interface: the shown one too.
+            if (shown) s->record.layer(0, LayerWatch::What::Stood, 0, from.handle);
+            else if (!s->capture.layers.get(from.handle, bits) || bits == Capture::kShown)
+                twin = s->capture.keep_clean(list, *s, from.handle);
+            D3D12_RESOURCE_DESC d;
+            if (s->capture.like_shown(to.handle, d))
+                s->record.part({PartsWatch::What::Whole, to.handle, from.handle, twin, {},
+                                int(d.Width), int(d.Height)});
+        }
         if (s && diary_on && native(to.handle)->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D)
             s->record.log.note(what, native(from.handle), " ->", native(to.handle));
     });
@@ -2261,14 +2860,37 @@ void watch_depth_copy(api::command_list* list, api::resource from) {
 }
 bool on_copy(api::command_list* list, api::resource from, api::resource to) {
     watch_depth_copy(list,from);
-    note_copy(list, "copy", from, to);
+    note_copy(list, "copy", from, to, true);
     return false;
 }
 bool on_copy_region(api::command_list* list, api::resource from, uint32_t subresource,
-                    const api::subresource_box*, api::resource to, uint32_t,
-                    const api::subresource_box*, api::filter_mode) {
+                    const api::subresource_box* from_box, api::resource to, uint32_t to_part,
+                    const api::subresource_box* to_box, api::filter_mode) {
     if (!subresource) watch_depth_copy(list,from);
-    note_copy(list, "copy part of", from, to);
+    // A game that draws its own two views: all of one picture onto all of another of
+    // the same size is a whole copy by another name, with boxes or without.
+    bool whole = false;
+    if (!subresource && !to_part && from.handle && to.handle && own_views_mode())
+        guarded([&] {
+            const D3D12_RESOURCE_DESC a = native(from.handle)->GetDesc(),
+                                      b = native(to.handle)->GetDesc();
+            const auto all = [&](const api::subresource_box* box) {
+                return !box || (!box->left && !box->top && !box->front && box->right == a.Width &&
+                                box->bottom == a.Height && box->back <= 1);
+            };
+            whole = a.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+                    b.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && a.Width == b.Width &&
+                    a.Height == b.Height && a.MipLevels == 1 && b.MipLevels == 1 &&
+                    a.DepthOrArraySize == 1 && b.DepthOrArraySize == 1 && all(from_box) &&
+                    all(to_box);
+        });
+    note_copy(list, whole ? "copy" : "copy part of", from, to, whole);
+    if (!whole && !to_part && from.handle && to.handle && own_views_mode())
+        guarded([&] {
+            if (ListState* s = list_of(list))
+                s->capture.keep_part(list, *s, from.handle, subresource, from_box, to.handle,
+                                     to_box);
+        });
     return false;
 }
 
@@ -2294,6 +2916,7 @@ void on_execute_bundle(api::command_list* list, api::command_list* bundle) {
         s->record.draws += b->record.draws;
         // The bundle can be replayed against several parents. Never mutate it.
         if (s->shown && b->loose.colour) s->record.output=s->shown;
+        if (b->loose.colour) tell_parts(*s, 0, false);
         if (s->depth && b->loose.written.draws) {
             s->record.worked_on(s->depth,kDrawnWith);
             s->record.watch.draw_bundle(b->loose.written);

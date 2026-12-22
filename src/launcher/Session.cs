@@ -176,25 +176,28 @@ namespace SyPlay {
         const string KatangaPrefix="SYPLAY KATANGA ";
         const string LeapPrefix="SYPLAY LEAP ";
         const string CardPrefix="SYPLAY CARD ";
+        const string ArgumentPrefix="SYPLAY VIEWS ARGUMENT ";
+        const string SeenPrefix="SYPLAY VIEWS SEEN ";
         readonly Action<string> stable;
         bool started, connected, reported, stopping, ended;
         int failure;
         public Session(Dispatcher dispatcher, string arguments, Action launch,
                        Action<string> status, Action<int> done, Action<CalibrationUpdate> onCalibration=null,
-                       Action<string> onStable=null) {
+                       Action<string> onStable=null, string program=null) {
             ui=dispatcher;
             update=status;
             calibration=onCalibration;
             stable=onStable;
             finish=done;
             startSource=launch;
-            engine.StartInfo=AppFiles.Hidden(AppFiles.Engine,arguments);
+            engine.StartInfo=AppFiles.Hidden(program??AppFiles.Engine,arguments);
             engine.StartInfo.RedirectStandardOutput=true;
             engine.StartInfo.RedirectStandardError=true;
             engine.OutputDataReceived+=(s,e)=> {
                 if (e.Data=="SYPLAY READY" || e.Data=="SYPLAY CONNECTED" ||
                     e.Data=="SYPLAY LEIA PANEL" || e.Data=="SYPLAY LEIA IMAGE" ||
                     e.Data=="SYPLAY FRAMEGEN UNAVAILABLE" || GameFrameGen.Phase(e.Data)!=null ||
+                    ViewsPhase(e.Data)!=null ||
                     (e.Data!=null && e.Data.StartsWith(DepthPrefix,StringComparison.Ordinal)) ||
                     (e.Data!=null && e.Data.StartsWith(StablePrefix,StringComparison.Ordinal)) ||
                     (e.Data!=null && e.Data.StartsWith(KatangaPrefix,StringComparison.Ordinal)) ||
@@ -208,6 +211,25 @@ namespace SyPlay {
             };
             watchdog=new DispatcherTimer { Interval=TimeSpan.FromMilliseconds(350) };
             watchdog.Tick+=(s,e)=>Poll();
+        }
+        // What the engine says of a game's own two views: whether the game was told to draw them, then what it sees
+        // of them, a word at a time. Null for any other line, and for a word that is not known here.
+        internal static string ViewsPhase(string line) {
+            if(line==null) return null;
+            if(line.StartsWith(ArgumentPrefix,StringComparison.Ordinal))
+                switch(line.Substring(ArgumentPrefix.Length)) {
+                    case "yes": return "views:yes";
+                    case "no": return "views:no";
+                }
+            if(line.StartsWith(SeenPrefix,StringComparison.Ordinal))
+                switch(line.Substring(SeenPrefix.Length)) {
+                    case "two": return "views:two";
+                    case "blind": return "views:blind";
+                    case "single": return "views:single";
+                    case "split": return "views:split";
+                    case "apart": return "views:apart";
+                }
+            return null;
         }
         public string Error { get; private set; }
         public void Start() {
@@ -262,6 +284,7 @@ namespace SyPlay {
                     stable(path);
                 }
             }
+            else if(started && ViewsPhase(line)!=null) update(ViewsPhase(line));
             else if(connected && GameFrameGen.Phase(line)!=null) update(GameFrameGen.Phase(line));
             else if (line=="SYPLAY FRAMEGEN UNAVAILABLE") update("framegen-unavailable");
             else if(started && calibration!=null) {
@@ -312,33 +335,75 @@ namespace SyPlay {
             finish(result);
         }
 
-        public static ProcessStartInfo GameStart(Game game) {
+        public const string OwnViewsArgument="-emulatestereo";
+        // Fixed words and two numbers, never the player's text. Unreal's own arguments
+        // for a window of a given size, larger than the screen allowed.
+        public static string OwnViewsArguments(bool ownViews,int width=0,int height=0) {
+            if(!ownViews) return "";
+            if(width<640 || height<360 || width>16384 || height>16384) return OwnViewsArgument;
+            return OwnViewsArgument+" -windowed -ResX="+width.ToString(CultureInfo.InvariantCulture)+
+                " -ResY="+height.ToString(CultureInfo.InvariantCulture)+" -ForceRes";
+        }
+        [DllImport("user32.dll",CharSet=CharSet.Unicode)]
+        static extern bool EnumDisplaySettingsW(string device,int mode,IntPtr settings);
+        // The main screen's size in real pixels. Unknown when Windows does not say, or says nonsense.
+        public static Pixels MainScreen() {
+            const int size=220; // DEVMODEW: its own size at 68, the picture's at 172 and 176
+            IntPtr mode=Marshal.AllocHGlobal(size);
+            try {
+                for(int i=0;i<size;i++) Marshal.WriteByte(mode,i,0);
+                Marshal.WriteInt16(mode,68,(short)size);
+                if(!EnumDisplaySettingsW(null,-1,mode)) return default(Pixels);
+                var screen=new Pixels(Marshal.ReadInt32(mode,172),Marshal.ReadInt32(mode,176));
+                return screen.Width>=640 && screen.Height>=360 && screen.Width<=8192 && screen.Height<=8192 ? screen : default(Pixels);
+            } finally { Marshal.FreeHGlobal(mode); }
+        }
+        // Processes of that name, but for the engine reading a game's program for this launcher: it shows nothing.
+        internal static int Others(string name) {
+            int count=0;
+            foreach(var process in Process.GetProcessesByName(name))
+                using(process) if(process.Id!=ViewsAnswer.Reading) ++count;
+            return count;
+        }
+        internal static bool Running(string exe) {
+            return !String.IsNullOrEmpty(exe) && Others(Path.GetFileNameWithoutExtension(exe))!=0;
+        }
+        // `steam`: Steam's program, looked for when null. Only it can pass a game its arguments; "" leaves Steam's
+        // own address, and the launch options set in Steam.
+        public static ProcessStartInfo GameStart(Game game,bool ownViews=false,int width=0,int height=0,string steam=null) {
             if(game==null || !game.Eligible || !Games.IsGame(game.Exe)) throw new FileNotFoundException();
             if(game.Standalone) {
                 if(!Games.StillEligible(game)) throw new InvalidOperationException();
-                return new ProcessStartInfo(game.Exe) {
+                // A fixed word, never the player's text: no command is built from input.
+                return new ProcessStartInfo(game.Exe,OwnViewsArguments(ownViews,width,height)) {
                     UseShellExecute=false,WorkingDirectory=Path.GetDirectoryName(game.Exe)
                 };
             }
             uint id;
             if(!UInt32.TryParse(game.SteamId,out id) || id==0) throw new InvalidOperationException();
+            if(ownViews) steam=steam??Games.SteamProgram();
+            if(ownViews && steam!="")
+                return new ProcessStartInfo(steam,"-applaunch "+id.ToString(CultureInfo.InvariantCulture)+" "+
+                    OwnViewsArguments(true,width,height)) {
+                    UseShellExecute=false,WorkingDirectory=Path.GetDirectoryName(steam)
+                };
             return new ProcessStartInfo("steam://rungameid/"+id) {
                 UseShellExecute=true,WorkingDirectory=game.Root
             };
         }
-        public static void StartGame(Game game,bool demo,string format) {
+        // True when a game was started: not the test, nor one that was open already.
+        public static bool StartGame(Game game,bool demo,string format,bool ownViews=false,int width=0,int height=0) {
             if (demo) {
                 string rate=format.EndsWith(":60") || format.StartsWith("fsbs") || format=="katanga" || format=="sequential"
                     ? "60" : format.EndsWith(":50")?"50":"24";
                 using (Process.Start(AppFiles.Hidden(AppFiles.Source,
                     "--size 1280x720 --fps "+rate+" --seconds 10 --hud"))) {}
-                return;
+                return false;
             }
-            var info=GameStart(game);
-            var active=Process.GetProcessesByName(Path.GetFileNameWithoutExtension(game.Exe));
-            foreach (var p in active) p.Dispose();
-            if (active.Length!=0) return;
+            var info=GameStart(game,ownViews,width,height);
+            if (Running(game.Exe)) return false;
             using (Process.Start(info)) {}
+            return true;
         }
     }
 }

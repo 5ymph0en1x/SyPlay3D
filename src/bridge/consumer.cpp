@@ -94,7 +94,16 @@ void BridgeConsumer::regional_depth(bool enable) {
     else InterlockedCompareExchange(&shared_->regional_engine,0,LONG(engine_generation()));
 }
 
+void BridgeConsumer::inertia(bool enable) {
+    if (enable==inertia_) return;
+    inertia_=enable && in_charge();
+    if (!shared_ || !engine_) return;
+    if (inertia_) InterlockedExchange(&shared_->inertia_engine,LONG(engine_generation()));
+    else InterlockedCompareExchange(&shared_->inertia_engine,0,LONG(engine_generation()));
+}
+
 void BridgeConsumer::disconnect() {
+    if(inertia_)inertia(false);
     if(regional_)regional_depth(false);
     drop_textures();
     if (shared_) {
@@ -247,7 +256,7 @@ void BridgeConsumer::prefer_verified(int& chosen, SlotWord& chosen_word,
         return !slot.flat || excluded_tile(slot.flat, true, true);
     };
     const SlotState& last = shared_->slot[chosen];
-    if (live(last)) return;
+    if (live(last) || (inertia_ && last.flat==kRelayedColour)) return;
     const int64_t shown_at = last.qpc;
     LARGE_INTEGER f;
     QueryPerformanceFrequency(&f);
@@ -316,14 +325,18 @@ bool BridgeConsumer::acquire(ID3D11DeviceContext4* ctx, BridgeFrame& out,
             out.info.excluded_region = excluded_tile(slot.flat,regional_,true);
             out.info.double_exclusion = two_regions(out.info.excluded_region);
             out.info.flat = slot.flat != 0 && !out.info.excluded_region;
+            out.info.relayed = inertia_ && slot.flat==kRelayedColour;
+            if (out.info.relayed) out.depth.Reset();
             last_live_ = !out.info.flat;
             out.info.own_from = slot.own_from;
             out.info.own_to = slot.own_to;
             out.info.color_space = ColorSpace(slot.color_space);
             out.clean.Reset();
             out.layer.Reset();
+            out.over.Reset();
             if (Extra(slot.extra) == Extra::Clean) out.clean = extra_[newest];
             if (Extra(slot.extra) == Extra::Layer) out.layer = extra_[newest];
+            if (Extra(slot.extra) == Extra::Over) out.over = extra_[newest];
             return true;
         }
         const double left = deadline - now_ms();

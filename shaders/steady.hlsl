@@ -17,13 +17,14 @@
 //
 // No earlier picture is ever shown for this one: a plane is only kept where the
 // depth of THIS picture has just found the other one of the pair.
+#include "guide.hlsl"
 cbuffer SteadyCB : register(b0) {
     int2 size;            // the depth
     int2 colour_size;
     int reversed;
     int first;            // nothing before this picture
     uint excluded;        // tiles whose depth is not the picture's
-    int pad;
+    int hdr;
 };
 Texture2D<float> Depth : register(t0);
 Texture2D<float4> Colour : register(t1);
@@ -45,7 +46,8 @@ bool same(float a, float b) { return abs(a - b) <= kSame * max(a, b); }
 uint3 colour_at(int2 p) {
     p = clamp(p, 0, size - 1);
     int2 c = min(int2((p + 0.5) * float2(colour_size) / float2(size)), colour_size - 1);
-    return uint3(round(saturate(Colour[c].rgb) * 255.0));
+    float3 rgb = Colour[c].rgb;
+    return uint3(round((hdr ? scrgb_guide(rgb) : saturate(rgb)) * 255.0));
 }
 
 // The game's noise is under one code; a surface that moves changes the pixel or

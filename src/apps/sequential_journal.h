@@ -71,6 +71,7 @@ inline const char* leap_reason(LeapLack lack) {
         case LeapLack::NoProgram: return "missing or invalid emitter.img";
         case LeapLack::Taken: return "busy";
         case LeapLack::Broken: return "device error";
+        case LeapLack::Preparing:   // SyPlayLeap has it: said as while it is looked for
         default: return "being set";
     }
 }

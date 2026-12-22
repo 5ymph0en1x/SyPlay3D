@@ -9,14 +9,15 @@
 namespace sj3d {
 namespace fs = std::filesystem;
 
-namespace {
-fs::path program_folder() {
-    std::vector<wchar_t> text(32768);
-    const auto n = GetModuleFileNameW(nullptr, text.data(), DWORD(text.size()));
-    if (!n || n >= text.size()) throw std::runtime_error("Cannot locate SyPlay3D");
-    return fs::path(text.data()).parent_path();
+const fs::path& program_folder() {
+    static const auto folder = [] {
+        std::vector<wchar_t> text(32768);
+        const auto n = GetModuleFileNameW(nullptr, text.data(), DWORD(text.size()));
+        if (!n || n >= text.size()) throw std::runtime_error("Cannot locate SyPlay3D");
+        return fs::path(text.data()).parent_path();
+    }();
+    return folder;
 }
-}  // namespace
 
 const fs::path& resources() {
     static const auto root = [] {

@@ -90,6 +90,9 @@ public:
     // card: the presenter takes the pair once the card has finished it.
     void update(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* left,
                 ID3D11ShaderResourceView* right, double capture_ms = 0, float gain = 1);
+    // The screen's size: an eye of that size is shown as it is.
+    int width() const { return width_; }
+    int height() const { return height_; }
     bool hdr() const { return hdr_; }
     // Signalled once per beat of the glasses: the moment to prepare the next pair. Later
     // when the card is still at the last one: more work would only put it further behind.

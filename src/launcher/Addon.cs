@@ -16,7 +16,27 @@ namespace SyPlay {
     // Only the files below can be installed or removed. Never interpret a receipt as a list of paths.
     internal static class Addon {
         public const string Full = "0CEE63F9C9F13F3AC909C5B4903F4DBB4B719A7AB3B4F13B0DEAF83C814B94F7";
+        // Shipped until 0.5.21: still recognised beside a game, and replaced by the next one.
         public const string Full69 = "2057AD24F5AADFFA94D58DA9160B8058146E34FBFEAF08AB2C0143AF4EFC563C";
+        public const string Full691 = "DF86E94E6ED75C8CC19866A33064CA6467E6122F8BCDB595F8D234241540852B";
+        internal const string Release057 = "0FAF59D741F1680554241A7FB2AE88F18D2C30B75A8FC536B487EB87FAF4238D";
+        // 0.5.16: whole views, the pointer not yet carried across a window larger than the screen.
+        internal const string Release0516 = "350200F926861E32D626C6326EFB47D59EBF92E98783ECE8D9398BF66F5EA55A";
+        internal const string Release0517 = "9B8B8D72BF9211656225EF26EC13793A92E344054773D63EA4A19DBB1D57295B";
+        internal const string Release0518 = "3C3EF5C3FA35842B5020058B4432CE1DA0C11FBB8238EB85FC53F3C71365E3F7";
+        // 0.5.20 and 0.5.21 share the same capture add-on.
+        internal const string Release0520 = "03AE15420242672355F99B4BB4A9EDA3DA0C0808C097DC048A5FCF7D1BC837D6";
+        internal const string Release0519 = "8EDD1E6FE1F5057505C93911634467A32937B70F1F588DA0EBE8CDA0D8E06BE2";
+        // 0.5.8 through 0.5.15: the last capture that left a game's own two views as the game frames them.
+        internal const string Release058 = "AA6DCB6913AB52B806A91E7ABEA44943740BFA1C69E2BD76CB185B517ED0BBFD";
+        // 0.5.5 and 0.5.6 share the same capture add-on.
+        internal const string Release055 = "0A4A837854690483050E02995AF9E3D82D1808629560AACB19ACF0180EFFA8DC";
+        // 0.5.3 and 0.5.4 shipped the same sensor.
+        internal const string Release054 = "F4D7139D5AE1E625F973612365F2EECFD8DA684D86F35131A65BE5CD14E96A95";
+        internal const string Release052 = "CB4070116417C419C0AFA7450342CCFB41BECBD939FA278C6DA600EE195C33C0";
+        internal const string Release051 = "AABA69DAF0F2A228FBDBD88969E2CEE6FE424F9D85A812595B595007D4C7B8C3";
+        internal const string Release050 = "1FDB7B3F19F266A7E88A992EBA63B1938F08D0E5E20C2552085514E45B8348F1";
+        internal const string Release040 = "12D8E328D0E95FB2FE013368E792543FC8ED8A7B7D1BAB78D69A12942FF866B8";
         internal const string Release030 = "4CF3F40B328F5C00643A1908BD424558B9CC26A6D98C233619EB8CB7BDF2D03F";
         internal const string LocalSmallPass = "C43FFF4D02F6714132E1422DE6436D9D30D0634D81F80A4703470B1F87D79801";
         internal const string LocalDepth = "630CADF35C198146E21D1CA97FF29F5D8DA983D62D4B060AEBC6D81155C441A7";
@@ -104,10 +124,13 @@ namespace SyPlay {
         // Receipt signatures are shared with installed add-ons. Keep their exact bytes.
         const string CaptureHeader="SyPlay 3D v3 CaptureOnly";
 
-        static string RuntimeHash(CaptureMode mode) { return mode==CaptureMode.Standard?Full:Full69; }
-        static string RuntimePath(CaptureMode mode) { return mode==CaptureMode.Standard?AppFiles.ReShade:AppFiles.ReShade69; }
+        static string RuntimeHash(CaptureMode mode) { return mode==CaptureMode.Standard?Full:Full691; }
+        static string RuntimePath(CaptureMode mode) { return mode==CaptureMode.Standard?AppFiles.ReShade:AppFiles.ReShade691; }
+        // What a mode has, or had in an earlier SyPlay3D.
+        static bool RuntimeOf(CaptureMode mode,string hash) { return hash==RuntimeHash(mode) || (mode!=CaptureMode.Standard && hash==Full69); }
         static bool SupportsModes(string hash) {
-            return hash!=null && (hash==PluginHash || hash==Release030 || hash==LocalSmallPass || hash==LocalDepth ||
+            return hash!=null && (hash==PluginHash || hash==Release0520 || hash==Release0519 || hash==Release0518 || hash==Release0517 || hash==Release0516 || hash==Release058 || hash==Release057 || hash==Release055 || hash==Release054 || hash==Release052 || hash==Release051 || hash==Release050 ||
+                hash==Release040 || hash==Release030 || hash==LocalSmallPass || hash==LocalDepth ||
                 hash==BeforeQueueReport ||
                 hash==BeforeCrossQueue || hash==BeforeQueueAlias || hash==BeforeQueueStamp ||
                 hash==BeforeContinuity || hash==BeforeIndirect || hash==BeforeRename || hash==Release020 ||
@@ -128,6 +151,8 @@ namespace SyPlay {
         static bool Current(string hash) {
             return hash==BeforeModes || SupportsModes(hash);
         }
+        // One of ours, recognised, and not the one shipped here.
+        internal static bool Behind(string hash) { return hash!=PluginHash && Current(hash); }
 
         static string BuildHash() {
             using(var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream("SyPlay3D.plugin.sha256")) {
@@ -156,9 +181,10 @@ namespace SyPlay {
             try { return (File.GetAttributes(path)&(FileAttributes.ReparsePoint|FileAttributes.Directory))==0; }
             catch(FileNotFoundException) { return true; }
         }
-        static string Proof(string hash,bool runtime,bool ini,CaptureMode mode=CaptureMode.Standard) {
+        // `runtime`: the ReShade added with it; null when it was there before.
+        static string Proof(string hash,string runtime,bool ini,CaptureMode mode=CaptureMode.Standard) {
             string header=mode==CaptureMode.CaptureOnly?CaptureHeader:"SyPlay 3D v2";
-            return header+"\n"+hash+"\n"+(runtime?RuntimeHash(mode):"-")+"\n"+(ini?IniHash:"-");
+            return header+"\n"+hash+"\n"+(runtime??"-")+"\n"+(ini?IniHash:"-");
         }
         // ReShade can expand the initial configuration at runtime. Never claim
         // this rewritten file for removal, or modify it when switching modes.
@@ -178,7 +204,12 @@ namespace SyPlay {
         // Both prior beta launchers and the development script left ownership records.
         public sealed class Ownership {
             public bool RuntimeAdded, KeepConfig, CanPause;
-            public bool DiagnosticUpdate;
+            // Outdated: the capture is not the one shipped here, which a game's own two eyes need.
+            // DiagnosticUpdate: and it would be better for depth too.
+            public bool DiagnosticUpdate, Outdated;
+            // The ReShade added with it, and whether this SyPlay3D ships a later one for its mode.
+            public string RuntimeHash;
+            public bool RuntimeOutdated;
             public CaptureMode? Mode;
             public readonly Dictionary<string,string> Files=new Dictionary<string,string>();
         }
@@ -216,6 +247,7 @@ namespace SyPlay {
                 hash=Hash(at(addon));
                 if(!Known(hash) || !MatchesOld(proof,hash)) return null;
                 files.RuntimeAdded=ini=true;
+                files.RuntimeHash=Full;
             } else if(proof.StartsWith("SyPlay 3D v1 ",StringComparison.Ordinal)) {
                 hash=proof.Substring("SyPlay 3D v1 ".Length);
                 if(!Known(hash)) return null;
@@ -224,11 +256,12 @@ namespace SyPlay {
                 string[] fields=proof.Split('\n');
                 if(fields.Length!=4 || !Regex.IsMatch(fields[1],@"\A[A-F0-9]{64}\z")) return null;
                 hash=fields[1];
-                if(fields[2]==Full69)
+                if(fields[2]==Full69 || fields[2]==Full691)
                     mode=fields[0]==CaptureHeader?CaptureMode.CaptureOnly:CaptureMode.Compatibility;
-                files.RuntimeAdded=fields[2]==RuntimeHash(mode);
+                files.RuntimeAdded=RuntimeOf(mode,fields[2]);
+                files.RuntimeHash=files.RuntimeAdded?fields[2]:null;
                 ini=fields[3]==IniHash;
-                if((ini && !files.RuntimeAdded) || proof!=Proof(hash,files.RuntimeAdded,ini,mode)) return null;
+                if((ini && !files.RuntimeAdded) || proof!=Proof(hash,files.RuntimeHash,ini,mode)) return null;
                 if(mode!=CaptureMode.Standard && !SupportsModes(hash)) return null;
                 // Capture reads the exact ASCII header from offset zero.
                 if(mode==CaptureMode.CaptureOnly && data.Length!=proof.Length) return null;
@@ -249,8 +282,8 @@ namespace SyPlay {
                 files.RuntimeAdded=ini=false;
             }
             if(files.RuntimeAdded && File.Exists(at(runtime))) {
-                if(Hash(at(runtime))!=RuntimeHash(mode)) return null;
-                files.Files[runtime]=RuntimeHash(mode);
+                if(Hash(at(runtime))!=files.RuntimeHash) return null;
+                files.Files[runtime]=files.RuntimeHash;
             }
             if(File.Exists(at(addon))) {
                 if(Hash(at(addon))!=hash) return null;
@@ -267,14 +300,21 @@ namespace SyPlay {
             if(exclusive && usableConfig && (Known(hash) || Upgradable(hash)) &&
                files.Files.ContainsKey(runtime) && files.Files.ContainsKey(addon))
                 files.Mode=mode;
+            files.RuntimeOutdated=files.Mode.HasValue && !old && !runtimeOff && !captureOff && files.RuntimeHash!=RuntimeHash(mode);
             files.CanPause=files.Mode.HasValue && !old && Current(hash) && !runtimeOff && !captureOff;
-            // These builds already have queue diagnostics. Preserve the local depth fixes.
-            files.DiagnosticUpdate=!old && !runtimeOff && !captureOff && hash!=PluginHash &&
-                hash!=Release030 && hash!=LocalSmallPass && hash!=LocalDepth &&
-                Current(hash) && files.Files.ContainsKey(Name) &&
+            files.Outdated=!old && !runtimeOff && !captureOff && Behind(hash) && files.Files.ContainsKey(Name) &&
                 (proof.StartsWith("SyPlay 3D v2\n",StringComparison.Ordinal) ||
                  proof.StartsWith(CaptureHeader+"\n",StringComparison.Ordinal));
+            // These builds already have queue diagnostics. Preserve the local depth fixes.
+            files.DiagnosticUpdate=files.Outdated && hash!=Release030 && hash!=LocalSmallPass && hash!=LocalDepth;
             return files;
+        }
+
+        // The capture is in the game's folder, whatever its version: one look, nothing opened.
+        internal static bool Beside(string game) {
+            if(String.IsNullOrEmpty(game)) return false;
+            string dir=Path.GetDirectoryName(game);
+            return File.Exists(Path.Combine(dir,Name)) || File.Exists(Path.Combine(dir,OldName));
         }
 
         public static Check Inspect(string game) {
@@ -294,7 +334,7 @@ namespace SyPlay {
             }
             bool runtime=File.Exists(at(Runtime));
             string runtimeHash=runtime?Hash(at(Runtime)):null;
-            if(runtime && runtimeHash!=Full && runtimeHash!=Full69) { issue=Runtime; return Check.Conflict; }
+            if(runtime && runtimeHash!=Full && runtimeHash!=Full69 && runtimeHash!=Full691) { issue=Runtime; return Check.Conflict; }
             // Some existing setups keep a second copy beside the active runtime.
             if(!PlainOrAbsent(at("ReShade64.dll")) || (File.Exists(at("ReShade64.dll")) &&
                 (!runtime || Hash(at("ReShade64.dll"))!=runtimeHash))) {
@@ -413,9 +453,12 @@ namespace SyPlay {
         // Existing captures still work. Do not block play or resuming a paused
         // game just to obtain additional capture options.
         internal static void UpdateDiagnostics(Game game,Ownership confirmed) {
-            if(confirmed==null || !confirmed.DiagnosticUpdate || !Games.StillEligible(game) ||
+            if(confirmed==null || !(confirmed.Outdated || confirmed.RuntimeOutdated) || !Games.StillEligible(game) ||
                Inspect(game.Exe)!=Check.Installed) throw new InvalidOperationException();
-            Update(game.Exe,confirmed);
+            // A later ReShade goes in as a change of mode does, with the capture and the receipt.
+            if(confirmed.RuntimeOutdated)
+                Deploy(game.Exe,true,confirmed.Files.ContainsKey(Config),confirmed.Mode.Value,Check.Installed,confirmed);
+            else Update(game.Exe,confirmed);
         }
         // Upgrade only the identified capture pair. Keep the original ownership
         // of ReShade and its INI, including any edits made since installation.
@@ -425,7 +468,7 @@ namespace SyPlay {
             if(owned==null || !owned.Files.ContainsKey(Name) || !owned.Files.ContainsKey(Receipt))
                 throw new InvalidOperationException();
             if(confirmed==null ? !Upgradable(owned.Files[Name]) :
-                !owned.DiagnosticUpdate || owned.Files.Count!=confirmed.Files.Count ||
+                !owned.Outdated || owned.Files.Count!=confirmed.Files.Count ||
                 owned.Files.Except(confirmed.Files).Any()) throw new InvalidOperationException();
             string previous=owned.Files[Name];
             string proof=File.ReadAllText(receipt);
@@ -479,7 +522,7 @@ namespace SyPlay {
             byte[] host=runtime?File.ReadAllBytes(RuntimePath(mode)):null;
             if(Digest(capture)!=PluginHash || (runtime && Digest(host)!=RuntimeHash(mode)))
                 throw new InvalidDataException();
-            var receipt=Encoding.ASCII.GetBytes(Proof(PluginHash,runtime,ini,mode));
+            var receipt=Encoding.ASCII.GetBytes(Proof(PluginHash,runtime?RuntimeHash(mode):null,ini,mode));
             var installed=new Stack<KeyValuePair<string,string>>();
             var parked=new Stack<string>();
             string suffix="."+Guid.NewGuid().ToString("N")+".bak";

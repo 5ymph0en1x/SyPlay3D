@@ -238,5 +238,7 @@ namespace SyPlay.Oled {
         // A calibration of its own for the glasses a Leap Motion beats.
         public static readonly string LeapIni=Path.Combine(Captures,"sequential-leap.ini");
         public static readonly string Leap48Ini=Path.Combine(Captures,"sequential-leap-48.ini");
+        // What prepares the Leap Motion (src/leap): the launcher's own. Not there: the page says so.
+        public static readonly string LeapTool=AppFiles.LeapTool;
     }
 }

@@ -1,9 +1,14 @@
 // The glasses beaten by a Leap Motion: here, a Leap made of arithmetic. Its clock runs by
 // itself, its answers take their time as over USB, and it keeps the beat with the very
 // code the real one runs.
+#include <windows.h>
+
 #include <atomic>
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <random>
+#include <string>
 #include <vector>
 
 #include "rythme.h"
@@ -322,4 +327,41 @@ TEST(leap_emitter_search_is_cancelled_on_shutdown) {
     const double then = clock_ms();
     glasses.reset();
     CHECK(clock_ms() - then < 500);
+}
+
+// The emitter's image: the one the player put in their own folder comes before the one that came with the program.
+TEST(leap_emitter_is_the_players_own_first) {
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() / (L"sj3d_leap_emitter_" + std::to_wstring(GetCurrentProcessId()));
+    fs::remove_all(root);
+    const fs::path captures = root / L"captures", beside = root / L"program";
+    fs::create_directories(captures / L"leap");
+    fs::create_directories(beside / L"leap");
+    // Neither is there: the program's own place is named, and the engine will say that it is missing.
+    CHECK(leap_emitter(captures, beside) == beside / L"leap" / L"emitter.img");
+    std::ofstream(beside / L"leap" / L"emitter.img", std::ios::binary) << "shipped";
+    CHECK(leap_emitter(captures, beside) == beside / L"leap" / L"emitter.img");
+    std::ofstream(captures / L"leap" / L"emitter.img", std::ios::binary) << "the player's";
+    CHECK(leap_emitter(captures, beside) == captures / L"leap" / L"emitter.img");
+    // A folder of that name is no image.
+    fs::remove(captures / L"leap" / L"emitter.img");
+    fs::create_directories(captures / L"leap" / L"emitter.img");
+    CHECK(leap_emitter(captures, beside) == beside / L"leap" / L"emitter.img");
+    fs::remove_all(root);
+}
+
+// SyPlayLeap holds a named mutex for as long as it works on the Leap: the engine sees it.
+TEST(leap_tool_at_work_is_seen) {
+    CHECK(!leap_tool_at_work());
+    const HANDLE m = CreateMutexW(nullptr, TRUE, L"Local\\SyPlay3D-LeapTool");
+    CHECK(m != nullptr);
+    CHECK(leap_tool_at_work());
+    CloseHandle(m);
+    CHECK(!leap_tool_at_work());
+}
+
+TEST(leap_being_prepared_is_said_as_being_set) {
+    CHECK(std::string(said::leap_reason(LeapLack::Preparing)) == "being set");
+    CHECK(std::string(said::leap_reason(LeapLack::None)) == "being set");
+    CHECK(std::string(said::leap_reason(LeapLack::MakersOwn)) == "unprepared");
 }

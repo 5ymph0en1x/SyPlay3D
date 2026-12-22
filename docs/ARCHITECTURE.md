@@ -6,7 +6,10 @@
 flowchart TD
     G[Game · D3D11 or D3D12] --> C[ReShade capture add-on]
     C -->|Shared GPU textures| R[D3D11 renderer]
-    R --> D{Usable depth?}
+    R --> T{Two views from the game?}
+    T -->|Yes| B[Cut, measure and check both eyes]
+    B --> H
+    T -->|No| D{Usable depth?}
     D -->|No| Flat[Flat image]
     D -->|Yes| S[Separate HUD and orient depth]
     S --> F[Optional interpolation]
@@ -44,6 +47,31 @@ The [geometry check](../src/bridge/survey12.cpp) compares depth structure with v
 4. [Relief](../shaders/relief.hlsl) computes disparity about the convergence plane and projects foreground and background. A single view cannot reveal the texture hidden behind an object. Reconstruction estimates those missing pixels. Coverage in each eye distinguishes invented pixels from visible surfaces.
 5. [AutoCorrect](../src/relief/autocorrect.cpp) checks these estimates before HUD composition. [Interface composition](../shaders/interface.hlsl) can put the reticle and [supported objective markers](../shaders/markers.hlsl) at estimated scene depths. It has no access to the game's world coordinates.
 6. [Packing](../shaders/pack.hlsl) produces frame packing, Half-SBS, Full-SBS, top-and-bottom or anaglyph. Katanga publishes a shared pair. The sequential presenter times the two eyes against the display scan. The optional [LeiaSR adapter](../src/apps/leia_sdk.cpp) uses the vendor weaver on compatible displays. Its integration has software coverage. Tracking and 2D recovery still need a real panel test.
+
+### A game that draws both eyes
+
+An Unreal Engine game started with `-emulatestereo` draws two views side by side. No depth is read and nothing is reconstructed. The route has its own files, and the rest of the engine only asks it for two eyes.
+
+| Piece | What it answers |
+| --- | --- |
+| [Own views](../src/bridge/own_views.h) | Finds, in the game's program, the table of the stereo device Unreal carries for emulation: the size of each view, the distance between the cameras, the framing. The same search reads a file on disk for the launcher (`sj3d_engine --views-of <program>`) and the running game for the capture add-on. |
+| [Side by side](../src/relief/side_by_side.h) | Cuts the picture into two eyes and measures it: how alike the halves are, at what offset, how much detail each holds. |
+| [Views watch](../src/relief/views_watch.h) | Three questions asked of those measurements: has an eye lost its scenery, are there two views at all, do the views follow the size that was asked. |
+| [The route](../src/apps/own_views_route.h) | Settings of each game, the keys, what is told to the capture and to the launcher, the account written when the game leaves. |
+
+The interface is drawn once across both views, so each eye would get half of it. In HDR, Unreal draws it apart and the capture sends it so. Without HDR it is blended straight over the views: the capture makes the game's copies of its views a second time, into [a picture of its own](../src/addon/parts_watch.h) that never gets the interface, and the engine [takes the difference](../src/relief/interface_lift.h). Views of an eye's exact size are asked only in the first case. In the second, the interface covers a part of the window where smaller views would leave nothing to compare.
+
+A difference alone does not say how solid the interface is: a grey menu over a grey wall changes little. The [shader](../shaders/interface_lift.hlsl) measures how much of the scene's own variation still shows around each pixel. None, and the panel is solid, whatever its colour. This matters because each eye gets the panel over another part of the scene than the one it was taken from.
+
+Unreal can draw its depth of field wrong in the second view. In the one damaged Valor Mortis capture we have, the right eye was clean before that step and held negative values after it, up to 136 at the other end. Bloom then spread them. The [step trace](../src/addon/step_trace.h) that found it copies a few rows before and after each drawing pass and counts each half apart. It runs for one picture, on **Ctrl+Alt+C**. The launcher’s answer is `r.DepthOfFieldQuality=0` in the player’s `Engine.ini`, [written after a yes and given back](../src/launcher/GameIni.cs).
+
+Maximum and Exact need a window larger than the screen. Windows keeps the pointer on the screen, which is then only a part of that window. The add-on scales the positions the game reads so that the screen stands for all of it.
+
+Without HDR the interface stays in the picture, half in each eye, when the game draws its views straight onto the shown picture, when black bars leave a part of it uncovered, or when a menu starts with an opaque blur of the whole view.
+
+Two rules hold it together. A setting or a report is a belief: **the picture decides**. And what is shown changes only on **two independent proofs**: no view is called missing because the game stopped asking for one, unless the picture also stopped looking like a pair. A near scene brings the two views closer without changing their framing: views the capture framed and counted stay whole, up to a quarter of their width.
+
+Where the screen stands in the scene (`horizon`), how far apart the cameras are (`spacing`) and the depth of the interface are kept in `views-<program>.ini`, beside the captures.
 
 ### LeiaSR and ghost reduction
 
@@ -93,9 +121,25 @@ The [witness](../src/core/witness.h) compares a depth with the same depth moved 
 
 Temporal antialiasing moves the camera by a fraction of a pixel in each picture. Under a still colour, a pixel at the edge of a thin bar receives the depth of the bar, then of the wall. The [steady pass](../shaders/steady.hlsl) gives it to the plane found there most often. Where the picture moves, the edge drawn by the colours decides. A plane is kept only when the current depth has just found the other one of the pair. Run the engine with `--no-steady` to compare.
 
+### Following a relief for a moment
+
+Depth can go missing for a picture or two without the scene going anywhere. [Inertia](../src/relief/inertia.h) then looks for each surface of the last measured original in the current picture and moves its disparity along. It always searches from that measured original. Following a followed picture would add up its mistakes and keep a dead scene alive.
+
+- **A deadline, set once.** 150 ms, or 180 ms when depth has come back at least twice within a second. It shrinks when the GPU is short of time. A measured original is the only thing that renews it.
+- **All or nothing.** The strength is the one the player chose until the deadline, then zero. After a loss, full strength returns only once enough measured pictures have been counted.
+- **Nothing learns from it.** Capture, profiles, the interface map and convergence never receive a followed depth. Every pixel shown comes from the current picture.
+
+Run the engine with `--no-inertia` to compare.
+
+### Edges between two depths
+
+When upscaling is on, depth is smaller than the picture and its edge can sit a pixel or two beside the visible one. [Relief](../shaders/relief.hlsl) allows for that margin and lets each pixel’s colour say which surface it belongs to. In HDR a dark scene holds very small linear values, so two sides that differ plainly to the eye are nearly equal as numbers. Their ratio is compared as well as their difference.
+
 ### Recognising an interface
 
 A pixel that keeps its colour while the depth behind it changes is evidence of an interface. The [detector](../shaders/embedded_hud.hlsl) gathers that evidence per pixel and, in a map of 320 × 180 cells, where the interface usually is. In a sure cell a new digit is protected at once. The map only says where to look. What is protected always comes from the picture on screen. A [small rule](../src/relief/hud_route.h) decides whether a picture is separated, only observed or left alone, so a film or a native interface layer does not erase the map. Very transparent elements give too little evidence.
+
+Text gets a second opinion because signs in the world are text too. At most twice a second a grey copy of the picture goes to a [reader](../src/relief/hud_text.h). It asks Windows’ own text recogniser through a [small helper](../src/apps/ocr.cpp), and a built-in detector works when Windows has nothing to offer. Both return boxes. No words are kept or compared, nothing goes online, and only counts reach the log. The renderer then checks each stroke in the current picture. It has to stay on the glass while the scene behind it moves. **Ctrl+Alt+O** switches this check off and on.
 
 ## Three kinds of learning
 
@@ -103,9 +147,11 @@ A pixel that keeps its colour while the depth behind it changes is evidence of a
 
 Steam preferences and shortcuts keep the AppID and existing profiles retain their executable base name. For a folder game, the installation path identifies preferences and the selected EXE path identifies the shortcut, AutoCalibrate and AutoCorrect. Each key uses the first 128 bits of SHA-256 over the absolute, uppercased UTF-8 path. Moving the game changes its keys. The renderer accepts only `local-` followed by 32 uppercase hex digits with `--local-profile`. The real executable name still identifies the capture session.
 
-The [library picker](../src/launcher/Launcher.cs) keeps the complete catalogue for name collisions and a separate list of visible games. **×** stores one installation key in `Library.json` under `HiddenGames`. Hiding a second `Game.exe` cannot make the first one the sole owner of a learned profile. A scan of the parent folder honours the hidden list. Restoring a title, picking its own folder again or starting its SyPlay3D shortcut clears that key. **Remove folder** removes a manual scan location. Steam discovery still reads its own manifests.
+The [library page](../src/launcher/Library.cs) keeps the complete catalogue for name collisions and a separate list of visible games. **×** stores one installation key in `Library.json` under `HiddenGames`. Hiding a second `Game.exe` cannot make the first one the sole owner of a learned profile. A scan of the parent folder honours the hidden list. Restoring a title, picking its own folder again or starting its SyPlay3D shortcut clears that key. **Remove** forgets a manual scan location. Steam discovery still reads its own manifests.
 
-**[AutoCalibrate](../src/core/autocalibrate.cpp)** measures game-specific parameters from original scenes. It seeks 16 distinct usable views, with a ceiling of 60 samples. A repeat can advance the sample counter without adding a scene. A completed local profile lives in `captures/AutoCalibrate`. Retraining keeps the existing file until its replacement is ready. The [official list](../profiles/official.txt) binds each author-reviewed profile to an AppID, executable and SHA-256 digest. A successful local training run cannot grant an Official badge.
+[Covers](../src/launcher/Artwork.cs) come from the player’s own picture, then Steam’s cache on this PC, then the icon of the program. Those files are only read. The launcher goes online on two buttons. **Find them on Steam** sends the titles of the games without a cover. **Check** asks GitHub for the [list of ReShade versions](../src/launcher/ReShadeNews.cs) and downloads nothing. The [controller](../src/launcher/Gamepad.cs) is read while the launcher is in front and no game runs.
+
+**[AutoCalibrate](../src/core/autocalibrate.cpp)** measures game-specific parameters from original scenes. It seeks 16 distinct usable views, with a ceiling of 60 samples. A repeat can advance the sample counter without adding a scene. A completed local profile lives in `captures/AutoCalibrate`. Retraining keeps the existing file until its replacement is ready. The [official list](../profiles/official.txt) binds each author-reviewed profile to an AppID, executable and SHA-256 digest. A successful local training run cannot grant the **Verified profile** badge.
 
 **[AutoCorrect](../shaders/autocorrect.hlsl)** examines small reconstruction errors at most once per 125 ms on fresh originals. Its 16-entry GPU ring uses at most 384 × 216 samples per entry, 20.25 MiB in total. Its optical-flow session is independent of interpolation. A mobile track must agree in both directions and pass colour, depth, disparity, mask and consistency checks. With no compatible driver the policy uses fixed regions.
 

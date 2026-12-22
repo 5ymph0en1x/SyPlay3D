@@ -4,6 +4,7 @@
 #include <random>
 
 #include "addon/interface_watch.h"
+#include "addon/kept_watch.h"
 #include "addon/layer_watch.h"
 #include "check.h"
 #include "relief/interface.h"
@@ -533,6 +534,186 @@ TEST(interface_layer_found_among_others) {
     CHECK(w.choose().id == 3 && w.choose().empty_alpha == 0);
     w.next_frame();
     CHECK(!w.choose().id);
+}
+
+// Unreal, in HDR: the interface on a layer of its own, the finished picture kept as it
+// is, the layer laid over it, and that picture copied onto the shown one.
+TEST(interface_layer_laid_over_a_picture_that_stands_for_the_shown_one) {
+    using What = LayerWatch::What;
+    LayerWatch w;
+    w.add({0, What::Elsewhere, 640, 59});   // the scene, on the game's own picture
+    w.add({7, What::Emptied, 0}, 640);
+    w.add({7, What::Laid, 0}, 640);
+    CHECK(w.choose().id == 7);
+    w.add({0, What::Kept, 0, 59});          // nothing to this watch
+    w.add({0, What::Elsewhere, 640, 59});   // the layer is laid: as large, elsewhere
+    CHECK(!w.choose().id);
+    w.add({0, What::Stood, 0, 59});         // but that picture is the one shown
+    CHECK(w.choose().id == 7);
+    w.add({0, What::Final, 640, 3});        // and a draw on the shown one changes nothing
+    CHECK(w.choose().id == 7);
+
+    // Another picture drawn on as well: nothing says the layer was the last thing.
+    w.next_frame();
+    w.add({7, What::Emptied, 0}, 640);
+    w.add({7, What::Laid, 0}, 640);
+    w.add({0, What::Elsewhere, 640, 59});
+    w.add({0, What::Elsewhere, 640, 60});
+    w.add({0, What::Stood, 0, 59});
+    CHECK(!w.choose().id);
+    // Not named, as a capture that does not follow such pictures tells it: never.
+    w.next_frame();
+    w.add({7, What::Emptied, 0}, 640);
+    w.add({7, What::Laid, 0}, 640);
+    w.add({0, What::Elsewhere, 640});
+    w.add({0, What::Stood, 0, 59});
+    CHECK(!w.choose().id);
+    // Another picture than the one drawn on is shown.
+    w.next_frame();
+    w.add({7, What::Emptied, 0}, 640);
+    w.add({7, What::Laid, 0}, 640);
+    w.add({0, What::Elsewhere, 640, 59});
+    w.add({0, What::Stood, 0, 60});
+    CHECK(!w.choose().id);
+    // A new picture: nothing is remembered.
+    w.next_frame();
+    w.add({0, What::Stood, 0, 59});
+    CHECK(!w.choose().id);
+}
+
+// Which of the copies a game made is its picture before the interface. Layer 7, 640
+// wide; the game's own picture 59; the shown one 3.
+TEST(interface_kept_picture_is_the_one_before_the_layer_was_laid) {
+    // Unreal, in HDR: the layer, a copy of the picture, the layer laid over it, and
+    // the picture copied whole onto the shown one.
+    KeptWatch w;
+    w.drew(59, 640);                        // the scene
+    w.drawn(7);
+    w.kept(59, 0);
+    w.drew(59, 640);
+    CHECK(w.under(7, 640, 3).copy == -1);   // nothing says yet that it is shown
+    w.stood(59);
+    CHECK(w.under(7, 640, 3).copy == 0 && w.under(7, 640, 3).same);
+    CHECK(w.under(8, 640, 3).copy == -1);   // another layer was never drawn on
+
+    // Kept once more after the layer was laid: the first one is the picture under.
+    w.next_frame();
+    w.drawn(7);
+    w.kept(59, 0);
+    w.drew(59, 640);
+    w.kept(59, 1);
+    w.stood(59);
+    CHECK(w.under(7, 640, 3).copy == 0);
+    // Kept twice before: the last one.
+    w.next_frame();
+    w.kept(59, 0);
+    w.drew(59, 640);
+    w.drawn(7);
+    w.kept(59, 1);
+    w.drew(59, 640);
+    w.stood(59);
+    CHECK(w.under(7, 640, 3).copy == 1);
+    // Kept before the layer was drawn, and nothing else drawn on the picture since.
+    w.next_frame();
+    w.drew(59, 640);
+    w.kept(59, 0);
+    w.drawn(7);
+    w.drew(59, 640);
+    w.stood(59);
+    CHECK(w.under(7, 640, 3).copy == 0);
+
+    // The layer laid on the shown picture itself, kept before.
+    w.next_frame();
+    w.drew(3, 640);
+    w.drawn(7);
+    w.kept(3, 0);
+    w.drew(3, 640);
+    CHECK(w.under(7, 640, 3).copy == 0 && w.under(7, 640, 3).same);
+    // The picture copied onto the shown one first, the layer laid there.
+    w.next_frame();
+    w.drew(59, 640);
+    w.stood(59);
+    w.drawn(7);
+    w.kept(3, 0);
+    w.drew(3, 640);
+    CHECK(w.under(7, 640, 3).copy == 0);
+    // Kept from one picture, laid over another that is then shown: taken, and said.
+    w.next_frame();
+    w.drawn(7);
+    w.kept(59, 0);
+    w.drew(60, 640);
+    w.stood(60);
+    CHECK(w.under(7, 640, 3).copy == 0 && !w.under(7, 640, 3).same);
+    // One draw for each eye, half as wide.
+    w.next_frame();
+    w.drawn(7);
+    w.kept(59, 0);
+    w.drew(59, 320);
+    w.stood(59);
+    CHECK(w.under(7, 640, 3).copy == 0);
+
+    // Nothing kept: the interface stays in the picture, and why is said.
+    w.next_frame();
+    w.drawn(7);
+    w.drew(59, 640);
+    w.stood(59);
+    CHECK(w.under(7, 640, 3).copy == -1 && std::string(w.under(7, 640, 3).why).find("no copy") == 0);
+    // Kept only after the layer was laid.
+    w.next_frame();
+    w.drawn(7);
+    w.drew(59, 640);
+    w.kept(59, 0);
+    w.stood(59);
+    CHECK(w.under(7, 640, 3).copy == -1);
+    // Only small things drawn after the layer: a pointer, a mark.
+    w.next_frame();
+    w.drawn(7);
+    w.kept(59, 0);
+    w.drew(59, 64);
+    w.stood(59);
+    CHECK(w.under(7, 640, 3).copy == -1 &&
+          std::string(w.under(7, 640, 3).why).find("nothing wide") == 0);
+    // Drawn on a picture that is never shown.
+    w.next_frame();
+    w.drawn(7);
+    w.kept(59, 0);
+    w.drew(59, 640);
+    CHECK(w.under(7, 640, 3).copy == -1 &&
+          std::string(w.under(7, 640, 3).why).find("not shown") != std::string::npos);
+    // The scene finished after the layer was drawn, then kept, then the layer laid.
+    w.next_frame();
+    w.drawn(7);
+    w.drew(59, 640);
+    w.kept(59, 0);
+    w.drew(59, 640);
+    w.stood(59);
+    CHECK(w.under(7, 640, 3).copy == 0);
+    // The layer blended straight over the picture, which is kept only afterwards, for
+    // something else: that copy has the interface on it.
+    w.next_frame();
+    w.drawn(7);
+    w.drew(59, 640, true);
+    w.kept(59, 0);
+    w.drew(59, 640);
+    w.stood(59);
+    CHECK(w.under(7, 640, 3).copy == -1 &&
+          std::string(w.under(7, 640, 3).why).find("blended") != std::string::npos);
+    // Kept before the layer, but the picture went on being drawn: not the last state.
+    w.next_frame();
+    w.kept(59, 0);
+    w.drew(59, 640);
+    w.drawn(7);
+    w.drew(59, 640);
+    w.stood(59);
+    CHECK(w.under(7, 640, 3).copy == -1);
+    // The scene drawn before the layer does not count as laying it.
+    w.next_frame();
+    w.kept(59, 0);
+    w.drew(59, 640);
+    w.stood(59);
+    w.drawn(7);
+    CHECK(w.under(7, 640, 3).copy == -1);
+    CHECK(w.account() == "1 copies kept, 1 pictures drawn on, 1 copied onto the shown one");
 }
 
 TEST(interface_watch_intermediate_needs_a_complete_chain) {

@@ -1,4 +1,5 @@
 #include "relief/relief.h"
+#include "relief/inertia.h"
 
 #include <algorithm>
 #include <bit>
@@ -99,12 +100,14 @@ ReliefRenderer::ReliefRenderer(ID3D11Device* device, const ShaderLibrary& shader
       eye_cs_(shaders.compute(device, "relief.hlsl",
                               search == EyeSearch::Exhaustive ? "CS_EyeExhaustive" : "CS_Eye")),
       fixed_cs_(shaders.compute(device, "relief.hlsl", "CS_EyeFixedPoint")),
+      openings_cs_(shaders.compute(device, "relief.hlsl", "CS_Openings")),
       flat_cs_(shaders.compute(device, "relief.hlsl", "CS_Flat")),
       library_(shaders) {
     const D3D11_BUFFER_DESC desc = {sizeof(ReliefCB), D3D11_USAGE_DEFAULT,
                                     D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
     for (auto& cb : cb_)
         check(device->CreateBuffer(&desc, nullptr, &cb), "relief constants");
+    check(device->CreateBuffer(&desc, nullptr, &flat_cb_), "flat constants");
     const auto list = [&](UINT count, ComPtr<ID3D11Buffer>& buffer,
                           ComPtr<ID3D11UnorderedAccessView>& uav,
                           ComPtr<ID3D11ShaderResourceView>& srv) {
@@ -146,6 +149,7 @@ void ReliefRenderer::resize(uint32_t width, uint32_t height, bool hdr) {
     near_ = make_texture(d, width, height, format, bind);
     own_ = make_texture(d, width, height, format, bind);
     lent_ = make_texture(d, width, height, DXGI_FORMAT_R32_FLOAT, bind);
+    openings_ = make_texture(d, width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, bind);
     for (int i = 0; i < 2; ++i) eye_[i] = make_eye(d, width, height, eye_linear_[i], hdr);
     width_ = width;
     height_ = height;
@@ -178,7 +182,8 @@ void ReliefRenderer::allocate_bubbles(uint32_t w, uint32_t h) {
 void ReliefRenderer::render(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* color,
                             ID3D11ShaderResourceView* depth, const DepthLayout& layout,
                             const ReliefSettings& settings, float elapsed_ms, const Markers* markers,
-                            ReliefOriginal original, ID3D11ShaderResourceView* tracking_colour) {
+                            ReliefOriginal original, ID3D11ShaderResourceView* tracking_colour,
+                            AdaptiveRelief* inertia) {
     const auto mark=[&](size_t i) { if (markers) ctx->End((*markers)[i].Get()); };
     uint32_t width, height, depth_width, depth_height;
     size_of(color, width, height);
@@ -194,24 +199,31 @@ void ReliefRenderer::render(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* 
     if (!depth) {
         previous_ = {};
         if (steady_) steady_->reset();
-        // Only the scalar plane can survive a short gap. Nothing is copied
-        // from the previous eyes, disparity, foreground or depth texture.
+        // The sensor history and convergence never see a tracked estimate.
         missing_ms_+=bounded(elapsed_ms,0.f,1e6f,501.f);
         if (!settings.follow || missing_ms_>500.f) restart();
         ReliefCB flat{};
         flat.size[0]=int32_t(width); flat.size[1]=int32_t(height);
         ctx->ClearState();
-        ctx->UpdateSubresource(cb_[0].Get(),0,nullptr,&flat,0,0);
-        ctx->CSSetConstantBuffers(0,1,cb_[0].GetAddressOf());
+        mark(0);
+        constexpr float zeros[4]{};
+        constexpr UINT clear[4]{};
+        ctx->ClearUnorderedAccessViewFloat(held_.uav.Get(),zeros);
+        if (inertia && !mask && !settings.double_exclusion && inertia->track(ctx,disp_)) {
+            // Same eye signs, search bounds, matte and presentation as the
+            // measured pair. Use the actual new colour at every pixel.
+            mark(1); mark(2);
+            project(ctx,color,settings.fixed_point,markers);
+            inertia->protect(ctx,eye_);
+            return;
+        }
+        ctx->UpdateSubresource(flat_cb_.Get(),0,nullptr,&flat,0,0);
+        ctx->CSSetConstantBuffers(0,1,flat_cb_.GetAddressOf());
         ctx->CSSetShaderResources(0,1,&color);
         ID3D11UnorderedAccessView* eyes[]={eye_[0].uav.Get(),eye_[1].uav.Get()};
         ctx->CSSetUnorderedAccessViews(0,2,eyes,nullptr);
         ctx->CSSetShader(flat_cs_.Get(),nullptr,0);
-        mark(0);
-        constexpr float zeros[4]{};
-        constexpr UINT clear[4]{};
         ctx->ClearUnorderedAccessViewFloat(disp_.uav.Get(),zeros);
-        ctx->ClearUnorderedAccessViewFloat(held_.uav.Get(),zeros);
         ctx->ClearUnorderedAccessViewUint(info_.uav.Get(),clear);
         mark(1); mark(2); mark(3);
         ctx->Dispatch((width+7)/8,(height+7)/8,1);
@@ -265,8 +277,12 @@ void ReliefRenderer::render(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* 
     // Never trim a projected surface to meet a deadline. Only the extra
     // support beyond the physical displacement can shrink with the matte.
     cb.matte_reach = settings.economy ? 2 : kMatteReach;
+    // relief.hlsl's edge_slack(): a smaller depth's contour is that uncertain.
+    const float ratio = (std::max)(float(width) / float((std::max)(depth_width, 1u)),
+                                   float(height) / float((std::max)(depth_height, 1u)));
+    const int32_t slack = ratio > 1.01f ? int32_t(std::ceil(ratio)) : 0;
     cb.reach = int32_t(std::ceil(0.5f * (std::max)(cb.relief_px, cb.hard_px))) +
-               cb.matte_reach + 2;
+               cb.matte_reach + slack + 2;
     cb.reversed = layout.reversed;
     const float own = layout.own_to - layout.own_from;
     cb.own_from = layout.own_from;
@@ -444,7 +460,8 @@ void ReliefRenderer::render(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* 
         ctx->ClearUnorderedAccessViewUint(power_uav_.Get(),zeros);
     }
     pass(disparity_cs_.Get(), {closed_.srv.Get(), cb.regulate ? plane_srv_.Get() : nullptr,
-          cb.regulate ? samples_[current_].srv.Get() : nullptr, cb.regulate ? support_.srv.Get() : nullptr},
+          cb.regulate ? samples_[current_].srv.Get() : nullptr, cb.regulate ? support_.srv.Get() : nullptr,
+          (width!=depth_width || height!=depth_height) ? color : nullptr},
          {disp_.uav.Get(), held_.uav.Get(), measure ? power_uav_.Get() : nullptr});
     if(measure) {
         ID3D11UnorderedAccessView* null_view=nullptr;
@@ -454,16 +471,45 @@ void ReliefRenderer::render(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* 
         meter.excluded=mask;
         meter_write_=(meter_write_+1)%meters_.size();
     }
+    if (inertia && !mask && !settings.double_exclusion) inertia->save(ctx,color,disp_);
     mark(2);
-    pass(matte_cs_.Get(), {disp_.srv.Get(), color},
-         {near_.uav.Get(), own_.uav.Get(), info_.uav.Get(), lent_.uav.Get()});
+    project(ctx,color,settings.fixed_point,markers);
+}
+
+void ReliefRenderer::project(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* color,
+                             bool fixed_point, const Markers* markers) {
+    const auto mark=[&](size_t i) { if (markers) ctx->End((*markers)[i].Get()); };
+    const UINT gx=(width_+7)/8, gy=(height_+7)/8;
+    ctx->ClearState();
+    ctx->CSSetConstantBuffers(0,1,cb_[0].GetAddressOf());
+    ID3D11ShaderResourceView* inputs[]={disp_.srv.Get(),color};
+    ID3D11UnorderedAccessView* layers[]={near_.uav.Get(),own_.uav.Get(),info_.uav.Get(),lent_.uav.Get()};
+    ctx->CSSetShaderResources(0,2,inputs);
+    ctx->CSSetUnorderedAccessViews(0,4,layers,nullptr);
+    ctx->CSSetShader(matte_cs_.Get(),nullptr,0);
+    ctx->Dispatch(gx,gy,1);
     mark(3);
+    ID3D11UnorderedAccessView* const empty[4]={};
+    ctx->CSSetUnorderedAccessViews(0,4,empty,nullptr);
+    ID3D11ShaderResourceView* view[]={disp_.srv.Get(),info_.srv.Get(),near_.srv.Get(),own_.srv.Get(),
+                                     lent_.srv.Get()};
+    ctx->CSSetShaderResources(0,5,view);
     for (int i = 0; i < 2; ++i) {
+        ctx->CSSetShader(fixed_point ? fixed_cs_.Get() : eye_cs_.Get(),nullptr,0);
         ctx->CSSetConstantBuffers(0, 1, cb_[i].GetAddressOf());
-        pass(settings.fixed_point ? fixed_cs_.Get() : eye_cs_.Get(),
-             {disp_.srv.Get(), info_.srv.Get(), near_.srv.Get(), own_.srv.Get(),
-              lent_.srv.Get()},
-             {eye_[i].uav.Get()});
+        ID3D11UnorderedAccessView* outputs[]={eye_[i].uav.Get(),openings_.uav.Get()};
+        ctx->CSSetUnorderedAccessViews(0,fixed_point?1:2,outputs,nullptr);
+        ctx->Dispatch(gx,gy,1);
+        if (!fixed_point) {
+            // Reuse the same scratch plane for both eyes. No readback,
+            // cross-eye sampling or dependency on the previous picture.
+            ctx->CSSetUnorderedAccessViews(1,1,empty,nullptr);
+            ctx->CSSetShaderResources(5,1,openings_.srv.GetAddressOf());
+            ctx->CSSetShader(openings_cs_.Get(),nullptr,0);
+            ctx->Dispatch(gx,gy,1);
+            ID3D11ShaderResourceView* none=nullptr;
+            ctx->CSSetShaderResources(5,1,&none);
+        }
         mark(4+i);
     }
     ctx->ClearState();

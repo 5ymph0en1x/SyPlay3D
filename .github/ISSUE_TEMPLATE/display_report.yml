@@ -31,7 +31,7 @@ body:
       label: How did the pictures get there?
       description: |
         For Full-SBS or Katanga, include the app, version and capture method.
-        For shutter glasses, include the emitter, beat rate, lit refreshes and HDR state.
+        For shutter glasses, include the emitter, beat rate, Brighter or Less ghosting, and HDR state.
         For LeiaSR, include the vendor software version and ghost reduction settings.
   - type: textarea
     id: result

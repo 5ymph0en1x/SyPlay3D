@@ -77,7 +77,8 @@ namespace SyPlay {
             loadingLeia=true;
             try {
                 var enable=Find<CheckBox>("LeiaEnable");
-                enable.Content=T("Reduce ghosting");
+                Text("LeiaName").Text=T("Reduce ghosting");
+                System.Windows.Automation.AutomationProperties.SetName(enable,Text("LeiaName").Text);
                 enable.IsChecked=leia.Enabled;
                 enable.ToolTip=T("Reduce double edges in the image and HUD. Uncheck to restore the display defaults.");
                 B("LeiaReset").Content=T("Preset");
@@ -128,8 +129,8 @@ namespace SyPlay {
             Text("LeiaSupport").Text=!leia.Enabled?T("Display defaults"):
                 panel?T("Panel + image"):known?T("Image only"):T("Panel detected at launch");
             B("LeiaAdjust").Visibility=Show(leia.Enabled);
-            B("LeiaAdjust").Content=leiaExpanded?T("Close  ▴"):T("Adjust  ▾");
-            Find<Grid>("LeiaAdvanced").Visibility=B("LeiaReset").Visibility=Show(leia.Enabled && leiaExpanded);
+            B("LeiaAdjust").Content=leiaExpanded?T("Close"):T("Adjust…");
+            Find<StackPanel>("LeiaAdvanced").Visibility=B("LeiaReset").Visibility=Show(leia.Enabled && leiaExpanded);
             Find<StackPanel>("LeiaPanelControls").Visibility=Show(panel);
             Text("LeiaPanelHelp").Visibility=Show(!panel);
             Text("LeiaPanelHelp").Text=known?

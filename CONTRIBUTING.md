@@ -19,12 +19,27 @@ Use the [display report](.github/ISSUE_TEMPLATE/display_report.yml) for a workin
 | --- | --- |
 | Full-SBS | Which app took the picture? Did it capture one window or the whole desktop? For XR glasses, did Windows offer 3840 × 1080 at 60 Hz? |
 | Katanga | Name the reader and version. Did it see both eyes after the one-eye preview appeared? Were both programs on the same GPU? |
-| Shutter Glasses | Give the monitor refresh, glasses and emitter, 48 or 60 beats/s, lit refreshes and Windows HDR state. Did the [card](docs/SHUTTER.md#optional-calibration) give white on the left and black on the right? |
+| Shutter Glasses | Give the monitor refresh, glasses and emitter, 48 or 60 beats/s, **Brighter** or **Less ghosting**, and Windows HDR state. Did the [card](docs/SHUTTER.md#optional-calibration) give white on the left and black on the right? |
 | LeiaSR | Give the panel and software version, **Panel + image** or **Image only**, and what changed on the same bright edge with **Ctrl+Alt+G**. Did the desktop go back to 2D? |
+
+## Did your game grow a second eye?
+
+[Games that draw both eyes](README.md#some-games-can-draw-both) are where a report helps most. We have seen three. Your library is bigger than ours.
+
+1. Give the game, its build, the sharpness you chose and whether HDR was on.
+2. Say whether **DLSS**, **FSR**, **XeSS** and frame generation were off. If one eye went empty, say which.
+3. Close one eye, then the other. Is the interface whole in both? Are the colours the same?
+4. If they differ, press **Ctrl + Alt + C** while you can see it. The text report says what each eye held before and after each drawing step. Attach that text and keep the picture.
+
+A game that refuses politely is a result too.
+
+## Preparing a Leap Motion
+
+Tell us if it worked. So far our sample is one Leap, which is a small country to hold a vote in. If it failed, attach `leap\<id>\report.txt` from the [captures folder](docs/SHUTTER.md#files-and-diagnostics). Please don’t try a second Leap to be sure.
 
 ## What to share
 
-**Export diagnostics** creates a local text file. Review it before attaching relevant lines to an issue. Remove personal identifiers, account names, local paths and display fingerprints. Never attach credentials, save files, full game captures, game binaries or third-party DLLs.
+**Setup → Diagnostics** creates a local text file. Review it before attaching relevant lines to an issue. Remove personal identifiers, account names, local paths and display fingerprints. Never attach credentials, save files, full game captures, game binaries or third-party DLLs.
 
 ## Developing locally
 

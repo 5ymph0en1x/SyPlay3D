@@ -13,6 +13,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -20,7 +21,9 @@
 #include <vector>
 
 #include "apps/args.h"
+#include "bridge/own_views.h"
 #include "core/frame_file.h"
+#include "fake_stereo.h"
 
 using Microsoft::WRL::ComPtr;
 using namespace sj3d;
@@ -600,8 +603,66 @@ private:
 
 }  // namespace
 
+// The table through which an Unreal game reaches what places its views: theirs has more
+// entries, these are the ones known.
+extern const void* const kStereoTable[] = {fake_stereo::kRectangle, nullptr, nullptr,
+                                           fake_stereo::kPosition, fake_stereo::kLongFraming, nullptr};
+
+// The pointer as Windows has it, not as this program's own entries give it.
+using RealPointer = BOOL(WINAPI*)(LPPOINT);
+RealPointer real_pointer() {
+    return reinterpret_cast<RealPointer>(
+        GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetCursorPos"));
+}
+// Whether this program now sees the pointer `times` as far from its window's corner
+// as Windows has it from the screen's. Looked at until the pointer has stood still.
+bool pointer_seen(const RECT& screen, POINT corner, long times) {
+    const RealPointer real = real_pointer();
+    for (int i = 0; i < 20; ++i) {
+        POINT before{}, seen{}, after{};
+        if (!real || !real(&before) || !GetCursorPos(&seen) || !real(&after)) return false;
+        if (before.x != after.x || before.y != after.y) continue;
+        if (times == 1) return seen.x == before.x && seen.y == before.y;
+        return seen.x == corner.x + times * (before.x - screen.left) + 1 &&
+               seen.y == corner.y + times * (before.y - screen.top) + 1;
+    }
+    return false;
+}
+
+// Started with -emulatestereo, and its window made twice as large as its screen, as a
+// game drawing twice the screen's pixels has it: the capture add-on must carry the
+// pointer across the whole of it. 0 when all is as it should be.
+int pointer_was_carried(HWND window) {
+    MONITORINFO screen{sizeof screen};
+    if (!GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTOPRIMARY), &screen)) return 41;
+    const long width = screen.rcMonitor.right - screen.rcMonitor.left;
+    const long height = screen.rcMonitor.bottom - screen.rcMonitor.top;
+    const POINT corner{screen.rcMonitor.left - width / 2, screen.rcMonitor.top - height / 2};
+    // Never shown: only its place and size count.
+    SetWindowLongPtrW(window, GWL_STYLE, WS_POPUP);
+    SetWindowPos(window, nullptr, corner.x, corner.y, 2 * width, 2 * height,
+                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    RECT inside{};
+    GetClientRect(window, &inside);
+    if (inside.right != 2 * width || inside.bottom != 2 * height) return 42;
+    if (!pointer_seen(screen.rcMonitor, corner, 2)) return 43;
+    // A click a hundred pixels into the screen: two hundred into the window.
+    MSG message{};
+    while (PeekMessageW(&message, window, 0, 0, PM_REMOVE)) {}
+    PostMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(width / 2 + 100, height / 2 + 50));
+    if (!PeekMessageW(&message, window, WM_LBUTTONDOWN, WM_LBUTTONDOWN, PM_REMOVE)) return 44;
+    if (short(LOWORD(message.lParam)) != 201 || short(HIWORD(message.lParam)) != 101) return 45;
+    sj3d::ViewsLink told;
+    if (!told.open(GetCurrentProcessId())) return 46;
+    if (told.block()->mouse < 2 || told.block()->window_width != 2 * width ||
+        told.block()->screen_width != width)
+        return 47;
+    return 0;
+}
+
 int main(int argc, char** argv) {
     Args args(argc, argv);
+    const bool own_views = args.flag("-emulatestereo");
     const bool debug = args.flag("--debug");
     const int frames = int(args.number("--frames", 0));
     const auto rest = args.rest();
@@ -644,9 +705,33 @@ int main(int argc, char** argv) {
             if (i == Game::kTruth) game.save_truth(rest[1]);
             Sleep(5);
         }
+        // While the device lives, the add-on is there.
+        int wrong = own_views ? fake_stereo::taken_and_right(kStereoTable, true, 640.0 / 360.0) : 0;
+        if (own_views && !wrong) wrong = pointer_was_carried(window);
         if (const unsigned long left = game.close()) {
             std::printf("game: %lu references to the device are left\n", left);
             return 1;
+        }
+        if (wrong) {
+            std::printf("game: its own views were not reframed (%d)\n", wrong);
+            return wrong;
+        }
+        if (own_views) {
+            // The add-on leaves with the last device: the game's own function is back.
+            if (fake_stereo::entry(kStereoTable, 0) != fake_stereo::kRectangle ||
+                fake_stereo::entry(kStereoTable, 3) != fake_stereo::kPosition ||
+                fake_stereo::entry(kStereoTable, 4) != fake_stereo::kLongFraming) {
+                std::printf("game: its own functions were not given back\n");
+                return 38;
+            }
+            // And the pointer is read as Windows has it.
+            RECT nowhere{};
+            if (!pointer_seen(nowhere, POINT{}, 1)) {
+                std::printf("game: its pointer functions were not given back\n");
+                return 48;
+            }
+            std::printf("game: its own views were reframed and its pointer carried, then its "
+                        "functions given back\n");
         }
         std::printf("game: closed well\n");
         return 0;

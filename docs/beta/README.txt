@@ -1,4 +1,4 @@
-SyPlay3D  |  Windows x64  |  0.4.0
+SyPlay3D  |  Windows x64  |  0.6.0
 
 Unofficial fan project. CD PROJEKT RED has not endorsed or approved it.
 For Windows 10 or 11 x64 with .NET Framework 4.8. Steam is optional.
@@ -14,32 +14,108 @@ IN THREE STEPS
 In Test 3D, the orange ball should be nearer than the blue one. If the
 blue one wins, check which picture each eye is getting.
 
-UPGRADING FROM 0.3.0
+UPGRADING FROM 0.4.0
 
 Extract the whole ZIP into a fresh folder. Open SyPlay3D.exe and keep
-runtime beside it. The advanced glasses window is part of the launcher.
-Games prepared with 0.3.0 can keep their capture add-on. Update it only
-if the launcher offers to. Recreate shortcuts if you moved the launcher.
+runtime beside it. Your games, settings and learned profiles are kept.
+A game prepared with 0.3.0 or 0.4.0 can play from its depth at once.
+The capture add-on has changed. Close the game and choose Setup >
+Update capture add-on to get everything below. The game's two eyes
+need it. Recreate shortcuts if you moved the launcher.
 
-NEW IN 0.4.0 · SHUTTER GLASSES
+NEW IN 0.6.0
 
-Use compatible Sony infrared glasses, a prepared Leap Motion and a fast
-fixed-refresh primary monitor. Run the game in borderless mode.
-Hold Ctrl while clicking the 3D format dropdown. Choose Shutter Glasses
-at the top, then Play in 3D. The launcher remembers this choice per game.
-Start with 60 Hz and 2 lit refreshes. Calibrate glasses opens an optional
-flashing card. Use the minus and plus buttons or Swap eyes. Click Play in 3D
-to continue into a prepared game, or Done to return. Choose Advanced
-for blind comparisons or projector timing. Back to SyPlay3D returns
-to the library and keeps your settings.
+* Some Unreal Engine 5 games can draw both eyes themselves.
+* Relief is followed for a moment when depth goes missing.
+* Edges stay clean at dusk, in HDR and with upscaling.
+* Text on the glass is told apart from text in the world.
+* The launcher has covers, four pages, keyboard and controller.
+* The Leap Motion is prepared from the launcher.
+* Compatibility and Capture only use ReShade 6.9.1.
+
+THE NEW WINDOW
+
+Your games are a grid of covers. Four pages sit under the game you
+chose, and Play in 3D stays where it is.
+
+  Library   your games, and "Folders and hidden games"
+  Relief    how the relief is made, sharpness, depth blur, 3D
+            interpolation, AutoCalibrate
+  Screen    where the game is shown, and the settings of the glasses
+  Setup     executable, ReShade mode, cover, shortcut, diagnostics,
+            retraining, Remove 3D
+
+An amber dot on Setup means the capture add-on or ReShade has an update.
+Covers come from Steam's files on your PC. "Find them on Steam" sends
+the titles of the games without a cover, only when you press it.
+Right-click a cover to choose your own picture.
+Enter plays, Escape goes back, Ctrl+F searches, F5 looks for games
+again. On a controller A chooses, B goes back, LB and RB change the
+page, Start plays. Controllers have not been tried on real hardware yet.
+
+GAMES THAT DRAW BOTH EYES · UNREAL ENGINE, EXPERIMENTAL
+
+Many Unreal Engine 5 games can draw a true view for each eye. No
+depth map is needed and nothing is guessed. SyPlay3D reads the
+game's program without starting it and says whether it can.
+
+1. In the game, turn off DLSS, FSR, XeSS and frame generation.
+2. Close it. In SyPlay3D choose Relief > The game's two eyes, or
+   Automatic. Update the capture add-on if offered.
+3. Press Play in 3D and walk around.
+
+Sharpness, on the same page: Light keeps the game's resolution, and
+each eye gets half of its width. Maximum draws the largest picture.
+Exact asks for views of exactly the size of your screen's eye, half
+of what Maximum draws. It opens after a first game in Light, once
+the game was seen sending its interface on its own: with Unreal
+Engine that is with HDR on. Without HDR, choose Maximum.
+
+  Ctrl+Alt+Left, Right      the scene behind or in front
+  Ctrl+Alt+Up, Down         how far apart the eyes are
+  Ctrl+Alt+Page Up, Down    the interface closer or further away
+  Ctrl+Alt+S                two views or one, and back
+
+These are kept for each game. If one eye loses its scenery, the
+other is shown to both and SyPlay3D says what to turn off: most
+often the upscaler. Title screens and films are shown flat. If a
+game draws a single view, choose Depth.
+Never use a capture add-on in a game with anti-cheat.
+
+Two lines SyPlay3D may ask to write in the game's own settings:
+
+* Game.ini, when Maximum or Exact needs a window larger than the
+  screen. The file is read-only while the line is there.
+* Engine.ini, to turn off the game's depth blur. Unreal Engine can
+  draw it wrong in the right eye, which then fills with neon colours.
+  Tried in Valor Mortis only. A game can put its own value on top.
+
+You are asked first, once per game, and any original is kept beside
+it. To change your mind: Relief > Turn off the game's depth blur.
+Remove 3D gives the game its own files back.
+
+SHUTTER GLASSES
+
+Use compatible Sony infrared glasses, a 2013 Leap Motion Controller and
+a fast fixed-refresh primary monitor. Run the game in borderless mode.
+On the Screen page, hold Ctrl while clicking the 3D format dropdown.
+Choose Shutter Glasses at the top. The launcher remembers it per game.
+Click Prepare Leap Motion and read the warning. SHUTTER.md says what is
+written and what can go wrong. Once you accept it for a device, it is
+prepared again by itself each time it is plugged in. Unplugging it
+returns it to its maker's firmware. Only firmware 1.7.0 is accepted.
+Start with 60 Hz and Brighter. Calibrate the glasses opens an optional
+flashing card. Use the minus and plus buttons or Swap eyes. Click Play in
+3D to continue into a prepared game, or Done to return. Choose Fine
+tuning for blind comparisons or projector timing. Back to SyPlay3D
+returns to the library and keeps your settings.
 Ctrl+Alt+T toggles the card. Ctrl+Alt+X swaps eyes. Ctrl+Alt+comma/period
-adjust timing. Ctrl+Alt+End stops the engine. See SHUTTER.md for details.
-Device preparation and emitter.img are separate from this download.
-The glasses controls remember the beat, lit time and SDR boost together.
+adjust timing. Ctrl+Alt+End stops the engine.
+The settings of the glasses are the same for every game.
 AutoCalibrate learns about the game. It can do nothing about the time it
 takes a lens to open. Use the card for that.
 
-NEW IN 0.4.0 · FULL-SBS AND KATANGA
+FULL-SBS AND KATANGA
 
 Select Desktop window, then pick the format your viewer can capture.
 
@@ -63,12 +139,17 @@ headsets and XR glasses is still needed.
 
 WHAT THE GAME REMEMBERS
 
-Relief lasts through doorways, dark places and quick turns.
+Relief lasts through doorways, dark places and quick turns. When depth
+goes missing, the last measured surfaces are followed for 180 ms at
+most, at the strength you chose. Then the picture goes flat until depth
+is proved again.
 Grids, bars, wires and contours are steadied.
 The interface is recognised because it keeps its colour while the scene
 behind it comes nearer or goes away. Bars, icons, key hints and counters
 are kept in one piece. A very transparent interface can escape.
-With AutoCalibrate checked, a map of the interface and the place
+Text must also hold still while you turn, or it is a sign in the world.
+Ctrl+Alt+O compares with and without this check.
+With AutoCalibrate on, a map of the interface and the place
 where the depth was found are kept for each game and picture size. The
 next session starts from them, and every picture still has to confirm
 them. Retrain forgets them. Without AutoCalibrate they are neither read
@@ -121,7 +202,7 @@ play to compare your changes with the original. Press again to switch back.
 Adjust lets you change image contrast and black lift. If Test 3D detects
 panel controls, you can also change the correction mode, strength and
 panel contrast. Preset restores the suggested values. For darker shadows,
-try reducing black lift. Clear Reduce ghosting to use the display defaults.
+try reducing black lift. Switch off Reduce ghosting to use the display defaults.
 Full panel control appears as Panel + image. With Image only, the
 manufacturer's software handles the panel correction. We still need
 a physical panel to judge the result through the lenses.
@@ -130,20 +211,21 @@ ONE-TIME GAME SETUP
 
 4. Close the game. Search the library by title, EXE or Steam AppID.
    Steam installations appear automatically. For other games, choose
-   Add folder and select a game or the folder containing several games.
+   Add a folder and select a game or the folder containing several games.
    You can also add a missing Steam library here.
-   Non-Steam games start via their EXE. Check Manage → Game executable
-   if there is more than one choice. A store client may still be required.
-   Click × beside a game in the open list to hide it. Other games in the
+   Non-Steam games start via their EXE. Check Setup → Game
+   executable if there is more than one choice. A store client may still
+   be required.
+   Click × on a cover to hide the game. Other games in the
    same folder remain visible. SyPlay3D keeps your files and settings.
-   Choose Manage → Hidden games to show a title again. Adding its specific
+   Choose Folders and hidden games to show a title again. Adding its specific
    game folder or opening its SyPlay3D desktop shortcut also restores it.
-   Manage → Remove folder stops scanning a folder you added manually.
+   Remove, on the same page, stops scanning a folder you added manually.
    Steam may still detect its games automatically.
-   Official means the author of SyPlay3D verified the profile. Local means
-   AutoCalibrate learned a profile on this PC. If both exist, the badge
-   stays Official. Hover over the game to see if local settings are enabled.
-   An Unverified game may be incompatible. Only use Direct3D 11 or 12 x64
+   Verified profile means the author of SyPlay3D checked it. Learned on
+   this PC comes from AutoCalibrate. If both exist, the first is shown.
+   Hover over the word to see if local settings are enabled.
+   A game not tested yet may be incompatible. Only use Direct3D 11 or 12 x64
    games without anti-cheat. The launcher cannot detect every protection.
    If in doubt, stop here.
 5. If the game is ready, go to step 7. Otherwise select Prepare game for 3D.
@@ -155,7 +237,7 @@ ONE-TIME GAME SETUP
    enables automatic Direct3D 12 depth selection, Direct3D 11 HUD capture
    on intermediate textures and 2×, 4× and 8× MSAA depth capture. SyPlay3D
    keeps ReShade and your settings.
-   If the game stays in NO DEPTH, check Manage for an optional capture
+   If the game stays in NO DEPTH, check Setup for an optional capture
    update. The new sensor tests competing DirectX 12 depth buffers
    separately, including when another graphics queue rendered the scene.
    Stereo starts after three matching measurements in a game scene.
@@ -168,36 +250,38 @@ ONE-TIME GAME SETUP
    Menus may remain flat.
    A frame generation notice can come from saved game settings or from
    repeated presentations seen during play. The latter is an estimate.
-   Leave resolution upscaling on if you like. SyPlay3D never edits the
-   game's graphics settings. Its own interpolation is a separate option.
+   Upscaling can stay on when the relief comes from depth. SyPlay3D
+   writes in the game's settings only after asking, for its two eyes.
+   Its own interpolation is a separate option.
 
 CHOOSE A RESHADE MODE FOR ONE GAME
 
-Close the game and open Manage → ReShade mode. The menu is available for
+Close the game and open Setup → ReShade mode. It is available for
 a clean setup or when SyPlay3D owns all the original files exclusively.
 
 • Standard uses ReShade 6.8.0. This is the initial default.
-• Compatibility uses ReShade 6.9.0 with the effects runtime.
-• Capture only uses ReShade 6.9.0 with capture active and the effects
+• Compatibility uses ReShade 6.9.1 with the effects runtime.
+• Capture only uses ReShade 6.9.1 with capture active and the effects
   runtime disabled for this game. Try it if Compatibility fails.
 
 Confirm the change. If paused, select Resume 3D. Start the game from
-SyPlay3D and enter a 3D scene. The check mark shows the current choice.
-Remembered marks the last mode that displayed at least 60 frames with
-depth over at least 5 seconds. SyPlay3D suggests it when preparing the game
-again. A failed launch or a flat menu leaves that choice intact. Other
-games keep their own settings.
+SyPlay3D and enter a 3D scene. The highlighted mode is the current one.
+“Last mode that worked” names the last one that displayed at least
+60 frames with depth over at least 5 seconds. SyPlay3D suggests it when
+preparing the game again. A failed launch or a flat menu leaves that
+choice intact. Other games keep their own settings.
 
 IF THE GAME CLOSES AT STARTUP
 
 After repeated interruptions of the video feed at startup, the shortcut
-opens the launcher and waits for your choice. Export diagnostics saves
+opens the launcher and waits for your choice. Setup → Diagnostics saves
 a local summary of the selected game's last session when available in
 the recent log. An interruption alone cannot identify the cause.
 
 If SyPlay3D exclusively manages ReShade, its configuration and the capture
-add-on, close the game and open Manage → Startup diagnostics. Each option
-asks for confirmation and renames a single file. Start the game normally.
+add-on, close the game and open Setup → Startup diagnostics.
+Each option asks for confirmation and renames a single file. Start the
+game normally.
 
 • Pause ReShade and SyPlay3D disables both for this game.
 • Pause capture only keeps ReShade active. If the game still closes,
@@ -209,25 +293,25 @@ pausing nor resuming launches a game.
 
 PLAYING
 
-Manage includes “NVIDIA 3D interpolation · beta”, off by default for each
-game. Keep in-game frame generation off. SyPlay3D uses NVIDIA Optical Flow
-5.0 with a compatible GPU and driver. On a 24 Hz display it only intervenes
-at a steady 10 to about 13 source frames per second. It can add latency
-and distort edges. Uncheck it to return to standard 3D. The 10-second
-demo and AutoCalibrate use original frames. SyPlay3D interpolation is
-unavailable with Shutter Glasses.
+Relief includes “NVIDIA 3D interpolation · beta”, off by default
+for each game. Keep in-game frame generation off. SyPlay3D uses NVIDIA
+Optical Flow 5.0 with a compatible GPU and driver. On a 24 Hz display it
+only intervenes at a steady 10 to about 13 source frames per second. It
+can add latency and distort edges. Switch it off to return to standard 3D.
+The 10-second demo and AutoCalibrate use original frames. SyPlay3D
+interpolation is unavailable with Shutter Glasses.
 
 SyPlay3D AutoCalibrate defaults to on for games without a supplied profile.
-To try it with Prey or Cyberpunk, check the box before playing. The renderer
+To try it with Prey or Cyberpunk, switch it on in Relief before playing. The renderer
 analyses gameplay in the background and reuses the learned profile on
 subsequent launches. Frames stay in memory. Only settings and summary
-statistics are saved in the local SyPlay3D folder. Uncheck the box before
+statistics are saved in the local SyPlay3D folder. Switch it off before
 your next session to restore the supplied profile.
 
-To start over, select the game, click Local and choose Retrain. For an
-Official game with a local profile, choose Retrain under Manage. AutoCalibrate
-starts a new run the next time you play. Your previous profile stays on
-disk until a new one is saved. Use the same menu to cancel before playing.
+To start over, select the game and choose Setup → Retrain.
+AutoCalibrate starts a new run the next time you play. Your previous
+profile stays on disk until a new one is saved. The same button cancels
+it before playing.
 
 3D can start as soon as the game supplies depth. To learn a profile, the
 banner and launcher count distinct scenes out of 16, then HUD samples if
@@ -240,7 +324,7 @@ In Direct3D 12, SyPlay3D checks available depth buffers against scene edges.
 It can also save depth before the game clears it. The view may stay in 2D
 during selection. This runs automatically and requires no retraining.
 
-Create desktop shortcut saves a shortcut for the selected game and its settings.
+Setup → Desktop shortcut saves a shortcut for the selected game.
 Keep the extracted folder in place. Steam still works as usual.
 The capture plug-in copies no frames while the renderer is inactive.
 The shortcut does not bypass REDlauncher.
@@ -296,21 +380,26 @@ before geometry reporting cannot supply the evidence required for replay.
 
 LIMITATIONS AND FEEDBACK
 
-The two views are reconstructed from a single frame and its depth buffer.
+With Depth, both views are rebuilt from a single frame and its depth.
 Text echoes and imperfect edges are possible. Projector modes may be
-saved temporarily in Windows during the session. The launcher leaves the game's
-graphics settings and saves alone. Settings and logs are stored locally
+saved temporarily in Windows during the session. The launcher leaves
+saves alone and asks before it adds a line to a game's settings.
+Settings and logs are stored locally
 in %LOCALAPPDATA%\SyPlay3D. Existing installations keep their old data
-folder if the new one is absent. No telemetry. Export diagnostics writes
+folder if the new one is absent. No telemetry. The launcher goes online for
+two things, only when you press their button. Check, beside the ReShade
+mode, reads the list of ReShade versions on GitHub and downloads nothing.
+Find them on Steam sends the titles of the games without a cover and
+downloads their pictures. Setup → Diagnostics writes
 a local text file for your review. When reporting an issue, include your
 hardware, game title and version, 3D format and steps to reproduce it.
 
 REMOVAL
 
-The × beside a title only hides it. If necessary, bring it back with
-Manage → Hidden games before removing the capture add-on.
+The × on a cover only hides the game. If necessary, bring it back with
+Folders and hidden games before removing the capture add-on.
 
-Close each game, select it and choose Remove 3D. Check the file list and
+Close each game, select it and choose Setup → Remove 3D. Check the file list and
 confirm. The launcher checks its receipt and the file hashes. It keeps
 edited settings, other add-ons, logs and pre-existing or shared copies
 of ReShade. A missing receipt or modified binaries can prevent removal.
@@ -329,6 +418,10 @@ outside the current capture path.
 
 Ctrl+Alt+C on a flat picture saves it as a PNG with two seconds of capture
 measurements. It can contain private screen content. Keep it local.
+
+In a Direct3D 12 game shown from its own two eyes, the text report also
+says what each eye held before and after each drawing step. If one eye
+has wrong colours, press the keys while you see them.
 
 Direct3D 12 measurements go to engine.log by themselves. Search for
 "Depth geometry" to compare the chosen buffer and its rivals, and for

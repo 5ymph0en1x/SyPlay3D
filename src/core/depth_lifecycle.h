@@ -24,7 +24,7 @@ struct DepthSurface {
 
 enum class DepthDelivery : uint32_t {
     Depth, Flat, Private, MissingCopy, NoRoute, Hold, Uncertain, Busy, Settling, Idle, Failed,
-    Destroy, NoDraw, Reset, Tracking
+    Destroy, NoDraw, Reset, Tracking, Colour
 };
 struct DepthFrame {
     uint32_t generation=0,present=0,candidates=0,options=0,skipped=0,unknown=0,count=0;
@@ -39,6 +39,7 @@ inline const char* delivery_name(DepthDelivery d) {
     switch (d) {
     case DepthDelivery::Depth: return "depth";
     case DepthDelivery::Tracking: return "tracking";
+    case DepthDelivery::Colour: return "relay-colour";
     case DepthDelivery::Flat: return "flat";
     case DepthDelivery::Private: return "private-probe";
     case DepthDelivery::MissingCopy: return "hold-copy";
@@ -65,6 +66,8 @@ class DepthHistory {
     std::array<bool,capacity> keep_{};
     uint64_t head_=0,read_=0,previous_=0,start_=0,tail_=0,last_=0,window_=0;
     uint32_t incidents_=0,lines_=0,details_=0,suppressed_=0;
+    uint32_t short_=0,medium_=0,extended_=0,long_=0;
+    uint64_t elapsed_=0,longest_=0;
     bool stereo_=false,open_=false;
     GeometryState last_feedback_{};
 
@@ -169,8 +172,15 @@ public:
             read_=earliest;
         }
         if (recovered) {
+            const auto dt=tick>=start_ ? tick-start_ : 0;
+            if (dt<=33) ++short_;
+            else if (dt<=95) ++medium_;
+            else if (dt<1000) ++extended_;
+            else ++long_;
+            elapsed_+=dt;
+            if (dt>longest_) longest_=dt;
             emit("recovery "+to_string(incidents_)+" shown "+to_string(picture)+" tick "+to_string(tick)+
-                 " duration_ms "+to_string(tick-start_));
+                 " duration_ms "+to_string(dt));
             open_=false;
             tail_=tick+500;
         }
@@ -192,7 +202,15 @@ public:
     template<class Write>
     void finish(Write write) {
         if (open_) write("loss "+std::to_string(incidents_)+" still open at disconnect");
-        if (suppressed_) write("rate limited "+std::to_string(suppressed_)+" entries");
+        // The per-window detail budget must never hide the actual totals.
+        if (incidents_) {
+            std::ostringstream s;
+            s<<"summary losses "<<incidents_<<" open "<<unsigned(open_)
+             <<" recovered_ms 0-33 "<<short_<<" 34-95 "<<medium_<<" 96-999 "<<extended_
+             <<" 1000+ "<<long_<<" total_ms "<<elapsed_<<" longest_ms "<<longest_;
+            if (suppressed_) s<<" rate limited "<<suppressed_<<" entries";
+            write(s.str());
+        }
         *this=DepthHistory{};
     }
 };

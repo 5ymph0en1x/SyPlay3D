@@ -6,12 +6,15 @@
 namespace sj3d {
 
 enum class DepthSite : uint32_t { Present, BeforeClear, BeforeChange, AfterWrite, AcrossLists, AcrossQueues,
-                       AcrossQueuesSaved };
+                       AcrossQueuesSaved, ScenePass, AcrossQueuesScene };
 inline bool across_queues(DepthSite site) {
-    return site==DepthSite::AcrossQueues || site==DepthSite::AcrossQueuesSaved;
+    return site==DepthSite::AcrossQueues || site==DepthSite::AcrossQueuesSaved ||
+           site==DepthSite::AcrossQueuesScene;
 }
 inline const char* site_name(DepthSite site) {
     return site==DepthSite::Present ? "present" :
+           site==DepthSite::ScenePass ? "scene pass" :
+           site==DepthSite::AcrossQueuesScene ? "across queues (scene pass)" :
            site==DepthSite::AcrossQueues ? "across queues" :
            site==DepthSite::AcrossQueuesSaved ? "across queues (saved)" :
            site==DepthSite::AcrossLists ? "across lists" :

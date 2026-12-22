@@ -1,5 +1,6 @@
-// Recover small pieces of interface baked into the SDR picture. Only the
+// Recover small pieces of interface baked into the picture. Only the
 // current picture supplies output colours. History only tests stability.
+#include "guide.hlsl"
 cbuffer HudParams : register(b0) {
     int2 size;
     int2 zSize;
@@ -9,7 +10,8 @@ cbuffer HudParams : register(b0) {
     int countPixels;
     int blind;          // no depth with this picture: every surface is as far
     uint tick;              // pictures seen
-    int2 spare;
+    int hdr;
+    int textEnabled;
 };
 Texture2D<float4> Whole : register(t0);
 Texture2D<float> Z : register(t1);
@@ -17,11 +19,25 @@ Texture2D<uint4> Evidence : register(t2);
 Texture2D<uint> Region : register(t3);
 Texture2D<float4> Scene : register(t4);
 
+// All classifiers, including the packed vote counters and temporal history,
+// use the same bounded picture. Convert only once for all the neighbour taps.
+RWTexture2D<unorm float4> GuideOut : register(u0);
+[numthreads(8,8,1)]
+void Guide(uint3 tid : SV_DispatchThreadID) {
+    if (any(tid.xy>=uint2(size))) return;
+    GuideOut[tid.xy]=float4(scrgb_guide(Whole[tid.xy].rgb),1);
+}
+
 float light(float3 rgb) {
     // Keep saturated cyan, yellow and orange counters visible.
     return .55*max(rgb.r,max(rgb.g,rgb.b)) + .45*dot(rgb,float3(.25,.5,.25));
 }
 float value(int2 p) { return light(Whole[clamp(p,0,size-1)].rgb); }
+RWTexture2D<unorm float> TextOut : register(u0);
+[numthreads(8,8,1)]
+void TextSample(uint3 tid : SV_DispatchThreadID) {
+    if (all(tid.xy<uint2(size))) TextOut[tid.xy]=value(tid.xy);
+}
 float q(int2 p) {
     if (blind) return 1;
     uint2 z = uint2((2*clamp(p,0,size-1)+1)*zSize)/uint2(2*size);
@@ -155,7 +171,9 @@ void Scan(uint3 tid : SV_DispatchThreadID, uint3 group : SV_GroupID, uint i : SV
         // Retain the first colour in the run so slow fades cannot accrue
         // stability through a series of individually sub-threshold shifts.
         uint reference=age ? (oldPixel&0xffffff) : rgb.x|(rgb.y<<8)|(rgb.z<<16);
-        Positions[p]=reference|(age<<24)|(uint(fixedInk)<<31);
+        // Learn can read this tile's motion after Scan has finished.
+        bool stable=!first && delta<=.035;
+        Positions[p]=reference|(age<<24)|(moving<<29)|(uint(stable)<<30)|(uint(fixedInk)<<31);
     }
     float v = light(c);
     bool bright = v >= .68;
@@ -202,6 +220,7 @@ void Scan(uint3 tid : SV_DispatchThreadID, uint3 group : SV_GroupID, uint i : SV
         uint mean = ((now.w&16383)+32)>>6;
         uint pixels = countbits(now.y)+countbits(now.z);
         uint ink = (strokeLight[0]&8191)/max(1u,pixels);
+        bool sameStrokes=false;
         if (!first && (now.y|now.z)) {
             uint4 old = Evidence[group.xy];
             // Keep all 64 coordinates distinct. A shift by four rows must
@@ -210,12 +229,18 @@ void Scan(uint3 tid : SV_DispatchThreadID, uint3 group : SV_GroupID, uint i : SV
             if (overlap.x+overlap.y>=4 && (overlap.x+overlap.y)*5 >= (either.x+either.y)*4 &&
                 abs(int(ink)-int((old.w>>22)&127))<=2 &&
                 ((old.x & 0x7f7fu)!=0) == ((now.x & 65535u)!=0)) {
+                sameStrokes=true;
                 // A global exposure change moves the ink as well. Only a
                 // changing background behind steady ink supports a label.
                 bool changed = abs(int(mean)-int(old.w&255))>5;
                 confidence = min(3u,((old.w>>29)&3)+uint(changed));
             }
         }
+        // There is no single code for white ink in HDR. Sunlit texture can
+        // meet the spatial test alone. Require a second original with the
+        // same strokes before letting these tiles seed a peripheral label.
+        // Keep the measurements for the next comparison, including on cuts.
+        if (hdr && !sameStrokes) now.w &= 16383u;
         // Two bits retain the old temporal threshold. The two unused high
         // bits in the counters carry stationary X/Y stroke nominations.
         now.w = mean | ((now.w>>14)<<8) | (ink<<22) | (confidence<<29) |
@@ -223,6 +248,7 @@ void Scan(uint3 tid : SV_DispatchThreadID, uint3 group : SV_GroupID, uint i : SV
         // A byte count tops out at 64. The high bits can identify tiles
         // containing printed strokes or a possible key legend.
         uint2 axes=(strokeLight[0]>>uint2(13,20))&127;
+        if (hdr && !sameStrokes) axes=0;
         now.x |= (axes.x>=3 ? 128u:0u) | (axes.y>=3 ? 32768u:0u) |
                  (uint(((accents[0]>>7)&127)>=2)<<23) | (uint((accents[0]&127)>=3)<<31);
         EvidenceOut[group.xy] = now;
@@ -238,6 +264,7 @@ void Scan(uint3 tid : SV_DispatchThreadID, uint3 group : SV_GroupID, uint i : SV
 //   bit 16     a depth has been seen
 //   bits 17-26 the same as bits 0-9, but it outlives the colour: it tells
 //              that the scene moves, not that the pixel is an interface
+//   bits 27-29 nearby pans while the colour held still, for text only
 RWTexture2D<uint> Ink : register(u0);
 RWTexture2D<uint> Behind : register(u1);
 // Of each tile: recognised pixels, bits 0-6. Fully proven ones, 7-13. Those
@@ -328,12 +355,20 @@ bool another_depth() {
     return (changed*3>=Shift[int2(1,0)] && changed*100>=all) || Shift[int2(2,0)]*5>=all;
 }
 
-groupshared uint anchorCount;
+groupshared uint anchorCount, travellingTiles;
 [numthreads(8,8,1)]
 void Learn(uint3 tid : SV_DispatchThreadID, uint3 group : SV_GroupID, uint i : SV_GroupIndex) {
     int2 p=tid.xy;
-    if (!i) anchorCount=0;
+    if (!i) anchorCount=travellingTiles=0;
     GroupMemoryBarrierWithGroupSync();
+    // Opaque lettering can hide all motion inside its own 8x8 tile. Ask
+    // up to two tiles away as well. Each moving tile already required four
+    // local colour matches agreeing on displacement in Scan.
+    if (textEnabled && !blind) {
+        int2 tile=int2(group.xy)+int2(i%5u,i/5u)-2;
+        if (i<25 && ((FixedInk[tile*8]>>29)&1)) InterlockedAdd(travellingTiles,1);
+        GroupMemoryBarrierWithGroupSync();
+    }
     [branch] if (all(p<size)) {
         float3 c=Whole[p].rgb;
         uint3 rgb=uint3(round(saturate(c)*255));
@@ -356,13 +391,17 @@ void Learn(uint3 tid : SV_DispatchThreadID, uint3 group : SV_GroupID, uint i : S
                 seen=stands_out(p,c) ? min(7u,seen+1) : seen-min(seen,1u);
                 past=(seen<<13)|(changes<<10)|here;
             }
-            uint scene=before>>17;
+            uint scene=(before>>17)&1023;
             if (unknown) scene=here&1023;
             else [branch] if (went_away(p,now,int(scene))) {
                 InterlockedAdd(anchorCount,1u<<14,prior);
                 scene=here&1023;
             }
-            past=(past&0x1ffff)|(scene<<17);
+            // This evidence belongs to the individual pixel. Lose it as
+            // soon as its original colour moves, even within a known word.
+            uint pans=lost || !textEnabled ? 0 :
+                min(7u,((before>>27)&7)+uint(travellingTiles>=2));
+            past=(past&0x1ffff)|(scene<<17)|(pans<<27);
         } else past&=0xffff;     // the next depth may be of another scene
         Behind[p]=past;
         uint seen_=(past>>13)&7;
@@ -374,6 +413,101 @@ void Learn(uint3 tid : SV_DispatchThreadID, uint3 group : SV_GroupID, uint i : S
 
 // 1: enough proven pixels around this tile. 2: something to fill between.
 // 4: enough of those that changed once only, where the map says to look.
+// The OCR worker supplies *locations*, not a stencil. For each small run
+// compare the original sampled strokes with this new, unprojected frame.
+Texture2D<float> TextReference : register(t3);
+Texture2D<uint4> TextBoxes : register(t4);
+RWTexture2D<uint> TextMaskOut : register(u0);
+groupshared uint3 textVotes[128];
+groupshared int4 textShift[128];
+
+float text_axis(int2 p,int2 axis,float centre) {
+    float a=centre-TextReference[clamp(p-axis,0,size-1)];
+    float b=centre-TextReference[clamp(p+axis,0,size-1)];
+    return a*b>0 ? (a>0 ? min(a,b) : max(a,b)) : 0;
+}
+
+// 0 background, 1 old ink, 2 aligned, 3 aligned with independent evidence.
+uint text_vote(int2 p,int reach) {
+    float then=TextReference[p];
+    float x=text_axis(p,int2(reach,0),then), y=text_axis(p,int2(0,reach),then);
+    if (max(abs(x),abs(y))<.16) return 0;
+    // The background inside the word may itself be rich in edges. Count a
+    // stroke only if another sample next to it shares its ink.
+    float flat=1;
+    [unroll] for (int i=0;i<4;++i) {
+        int2 d=(i&1 ? -1:1)*(i&2 ? int2(0,1):int2(1,0));
+        flat=min(flat,abs(TextReference[clamp(p+d,0,size-1)]-then));
+    }
+    if (flat>.065) return 0;
+    uint history=FixedInk[p];
+    float now=value(p);
+    if (!(history&(1u<<30)) || abs(now-then)>.075) return 1;
+    int2 axis=abs(x)>=abs(y) ? int2(reach,0) : int2(0,reach);
+    float polarity=(abs(x)>=abs(y) ? x:y)>0 ? 1 : -1;
+    if (min((now-value(p-axis))*polarity,(now-value(p+axis))*polarity)<.105) return 1;
+    // Ink embossed on its own surface (wire, foliage, raised letters).
+    float z=q(p);
+    if (min(relative(q(p-axis),z),relative(q(p+axis),z))>=.12) return 1;
+    uint changes=(BehindIn[p]>>10)&7, pans=(BehindIn[p]>>27)&7;
+    return (changes>=1 || pans>=3) ? 3 : 2;
+}
+
+void text_mark(int2 p) {
+    // One pixel of antialiasing. Runs may overlap and straddle 32-bit words.
+    int block=p.x>>5;
+    uint bit=1u<<(p.x&31);
+    [unroll] for (int dy=-1;dy<=1;++dy) {
+        int y=p.y+dy;
+        if (y<0 || y>=size.y) continue;
+        InterlockedOr(TextMaskOut[int2(block,y)],bit|(bit<<1)|(bit>>1));
+        if (bit==1 && block>0) InterlockedOr(TextMaskOut[int2(block-1,y)],0x80000000u);
+        if (bit==0x80000000u && p.x+1<size.x) InterlockedOr(TextMaskOut[int2(block+1,y)],1u);
+    }
+}
+
+[numthreads(128,1,1)]
+void TextMatch(uint3 group : SV_GroupID,uint lane : SV_GroupIndex) {
+    uint4 box=TextBoxes[uint2(group.x,0)];
+    uint w=box.z-box.x, h=box.w-box.y, area=w*h;
+    int reach=clamp(int(h/5u),3,radius+2);
+    uint3 votes=0;
+    int4 shift=0;
+    [loop] for (uint i=lane;i<area;i+=128) {
+        int2 p=int2(box.xy+uint2(i%w,i/w));
+        uint vote=text_vote(p,reach);
+        votes+=uint3(vote>0,vote>=2,vote==3);
+        // A one-pixel pan still overlaps most of a bold letter. Veto a run
+        // if matching the sampled ink one pixel away is noticeably better.
+        [branch] if (vote) {
+            float ref=TextReference[p];
+            float4 adjacent=float4(value(p+int2(1,0)),value(p-int2(1,0)),
+                                   value(p+int2(0,1)),value(p-int2(0,1)));
+            shift+=int4(abs(adjacent-ref)<.055)-int(abs(value(p)-ref)<.055);
+        }
+    }
+    textVotes[lane]=votes;
+    textShift[lane]=shift;
+    GroupMemoryBarrierWithGroupSync();
+    [unroll] for (uint stride=64;stride;stride>>=1) {
+        if (lane<stride) {
+            textVotes[lane]+=textVotes[lane+stride];
+            textShift[lane]+=textShift[lane+stride];
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    uint3 allVotes=textVotes[0];
+    // At rest a sign and a HUD are indistinguishable. A few matching
+    // letters in a displaced word are insufficient to keep that word.
+    if (allVotes.z<6 || allVotes.z*5<allVotes.y || allVotes.z*6<allVotes.x ||
+        allVotes.y*5<allVotes.x*2 ||
+        any(textShift[0]*20>int(allVotes.x))) return;
+    [loop] for (uint j=lane;j<area;j+=128) {
+        int2 p=int2(box.xy+uint2(j%w,j/w));
+        if (text_vote(p,reach)>=2) text_mark(p);
+    }
+}
+
 RWTexture2D<uint> NearOut : register(u0);
 RWTexture2D<uint> SeenOut : register(u1);       // see ShiftOut
 [numthreads(8,8,1)]
@@ -421,6 +555,7 @@ bool familiar(int2 p) {
 }
 // Recognised pixels, what they enclose, and their antialiased border.
 RWTexture2D<uint> SolidOut : register(u0);
+Texture2D<uint> TextMask : register(t6);
 RWTexture2D<uint> MapOut : register(u1);
 Texture2D<uint> Seen : register(t5);
 groupshared uint lightest, inked;
@@ -435,7 +570,9 @@ void Shape(uint3 tid : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane 
         (Map[int2(group.xy)-int2(1,0)]&255)>=kSure || (Map[int2(group.xy)-int2(0,1)]&255)>=kSure;
     uint near=0, prior;
     [unroll] for (int n=0;n<9;++n) near|=Near[int2(group.xy)+int2(n%3,n/3)-1];
-    [branch] if (!near && !sure) SolidOut[p]=0;
+    // A null SRV reads zero. Text evidence never trains the long-term map.
+    uint textFlag=((TextMask[int2(p.x>>5,p.y)]>>(p.x&31))&1u)<<1;
+    [branch] if (!near && !sure) SolidOut[p]=textFlag;
     else {
     uint solid=uint(recognised(p));
     float3 own=Whole[p].rgb;
@@ -462,7 +599,7 @@ void Shape(uint3 tid : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane 
         }
         solid=uint((sides&3)==3 || (sides&12)==12);
     }
-    SolidOut[p]=solid;
+    SolidOut[p]=solid|textFlag;
     }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -738,6 +875,8 @@ bool ink_pixel(int2 p, float3 c, float v, bool bright, bool stable) {
 
 // Reconstruct only under the strokes. Prefer short paths and the same depth.
 // The alpha bit belongs to SyPlay. It is not the game's alpha channel.
+// In Remove, Whole is the detection guide. Original is the unmodified picture.
+Texture2D<float4> Original : register(t7);
 RWTexture2D<float4> SceneOut : register(u0);
 RWTexture2D<uint> PixelCount : register(u1);
 [numthreads(8,8,1)]
@@ -757,14 +896,15 @@ void Remove(uint3 tid : SV_DispatchThreadID) {
                 if (Solid[u]) continue;
                 float w=1.0/(n*(1+60*relative(here,q(u))));
                 total+=w;
-                scene+=w*Whole[u].rgb;
+                scene+=w*Original[u].rgb;
                 break;
             }
         }
-        SceneOut[p]=float4(total>0 ? scene/total : c,1);
+        SceneOut[p]=float4(total>0 ? scene/total : Original[p].rgb,1);
         if (countPixels) {
             InterlockedAdd(PixelCount[int2(0,0)],1);
-            InterlockedAdd(PixelCount[int2(2,0)],1);
+            if (Solid[p]&1) InterlockedAdd(PixelCount[int2(2,0)],1);
+            if (Solid[p]&2) InterlockedAdd(PixelCount[int2(3,0)],1);
         }
         return;
     }
@@ -777,7 +917,7 @@ void Remove(uint3 tid : SV_DispatchThreadID) {
             float dl=relative(q(p),q(left)),dr=relative(q(p),q(right));
             if (min(dl,dr)<.12 || amber(c)) {
                 float l=(right.x-p.x)/(1+60*dl),r=(p.x-left.x)/(1+60*dr);
-                SceneOut[p]=float4((Whole[left].rgb*l+Whole[right].rgb*r)/(l+r),1);
+                SceneOut[p]=float4((Original[left].rgb*l+Original[right].rgb*r)/(l+r),1);
                 if (countPixels) InterlockedAdd(PixelCount[int2(0,0)],1);
                 return;
             }
@@ -788,7 +928,7 @@ void Remove(uint3 tid : SV_DispatchThreadID) {
     bool shape = kind==3 || kind==4;
     float v = light(c);
     if (!kind || (kind!=9 && (shape ? distanceRGB(c,reference)>.025 : (bright ? v<(kind==7?.30:.60) : v>.30)))) {
-        SceneOut[p] = float4(c,0);
+        SceneOut[p] = float4(Original[p].rgb,0);
         return;
     }
     bool match;
@@ -824,7 +964,7 @@ void Remove(uint3 tid : SV_DispatchThreadID) {
                 if (relative(d,q(u))<.12) nearby |= 1u<<k;
                 float weight = 1.0 / (r*(1+60*relative(d,q(u))));
                 sum += weight;
-                rgb += weight*other;
+                rgb += weight*Original[u].rgb;
                 break;
             }
         }
@@ -836,7 +976,7 @@ void Remove(uint3 tid : SV_DispatchThreadID) {
             return;
         }
     }
-    SceneOut[p] = float4(c,0);
+    SceneOut[p] = float4(Original[p].rgb,0);
 }
 
 // Already composited text stays at its original screen coordinates, even

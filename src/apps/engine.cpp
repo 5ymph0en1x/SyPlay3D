@@ -26,12 +26,14 @@
 #include "apps/leia_output.h"
 #include "apps/katanga_output.h"
 #include "apps/nvidia_mode.h"
+#include "apps/own_views_route.h"
 #include "apps/sequential_journal.h"
 #include "apps/sequential_output.h"
 #include "apps/shutter_display.h"
 #include "apps/live_calibration.h"
 #include "apps/relief_share.h"
 #include "apps/screen.h"
+#include "apps/views_of.h"
 #include "apps/stable_depth.h"
 #include "apps/game_framegen.h"
 #include "bridge/consumer.h"
@@ -56,8 +58,12 @@
 #include "bridge/recipe_channel.h"
 #include "relief/framegen.h"
 #include "relief/interface.h"
+#include "relief/interface_lift.h"
+#include "relief/inertia.h"
 #include "relief/layers.h"
 #include "relief/packer.h"
+#include "core/process.h"
+#include "core/unreal_stereo.h"
 #include "relief/relief.h"
 
 #include <timeapi.h>
@@ -287,6 +293,7 @@ struct Controls {
     InterfaceSettings hud;
     HdrSettings hdr;
     bool hud_in_relief = false;   // H: left in the picture, as the game drew it
+    bool hud_ocr = true;
     Signal signal = Signal::Sbs1080;
     std::optional<SignalLayout> desktop;
     bool full_quality = false;
@@ -307,6 +314,16 @@ struct Controls {
     bool quit = false;
 } controls;
 
+// A game that draws its own two views, side by side: S, or the way it was started.
+OwnViewsRoute& own_views() {
+    static OwnViewsRoute route({[](const std::string& line) { journal("%s", line.c_str()); },
+                                [](const std::string& line) {
+                                    std::puts(line.c_str());
+                                    std::fflush(stdout);
+                                }},
+                               captures());
+    return route;
+}
 
 struct SequentialPlan {
     std::wstring oled, clock;        // `clock` empty: no screen, a simulated beat
@@ -333,12 +350,16 @@ const char* output_name() {
 
 constexpr char kSequentialKeys[] =
     "sequential: Ctrl+Alt+End to quit | Ctrl+Alt+, and Ctrl+Alt+. move the glasses' offset  "
-    "Ctrl+Alt+X the other eye first  Ctrl+Alt+T card (white left, black right)  Ctrl+Alt+0 flat";
+    "Ctrl+Alt+X the other eye first  Ctrl+Alt+T card (white left, black right)  Ctrl+Alt+0 flat  "
+    "Ctrl+Alt+S the game's own two views, side by side: then Ctrl+Alt+left/right its horizon, "
+    "Ctrl+Alt+up/down how far apart its eyes are (or, where the capture cannot frame them, "
+    "fill the screen or the whole height), Ctrl+Alt+page up/down its interface";
 
 constexpr char kKeys[] =
     "1 fp720  2 fp1080  3 tab1080  4 sbs1080  A anaglyph | up/down relief  "
     "left/right convergence  F it follows | page up/down interface depth  H interface in the "
-    "relief | M objective markers  0 flat  L two layers  C capture  Esc quit";
+    "relief | M objective markers  0 flat  L two layers  C capture  S the game's own two "
+    "views, side by side  Esc quit";
 
 // Fixed, or following: then it is a preference on top of what it finds.
 void move_plane(float by) {
@@ -361,6 +382,10 @@ void on_key(WPARAM key) {
         else controls.sequential_nudge += key == VK_OEM_COMMA ? -1 : 1;
         return;
     }
+    if (own_views().key(key)) {
+        controls.changed = true;
+        return;
+    }
     ReliefSettings& r = controls.relief;
     InterfaceSettings& hud = controls.hud;
     if (key == 'F' || key == VK_LEFT || key == VK_RIGHT) controls.plane_adjusted = true;
@@ -376,12 +401,16 @@ void on_key(WPARAM key) {
         case '0': controls.flat = !controls.flat; break;
         case 'C': controls.capture = controls.incident = true; break;
         case 'H': controls.hud_in_relief = !controls.hud_in_relief; break;
+        case 'O':
+            controls.hud_ocr = !controls.hud_ocr;
+            journal("HUD OCR %s",controls.hud_ocr ? "on" : "off");
+            break;
         case 'M':
             hud.markers = !hud.markers;
             std::printf("objectives: %s\n", hud.markers ? "in the scene" : "with the HUD");
             break;
-        case VK_PRIOR: hud.depth = (std::min)(hud.depth + 0.001f, hud.limit); break;
-        case VK_NEXT: hud.depth = (std::max)(hud.depth - 0.001f, -hud.limit); break;
+        case VK_PRIOR: hud.depth = (std::min)(hud.depth + 0.001f, hud.limit); own_views().interface_moved(); break;
+        case VK_NEXT: hud.depth = (std::max)(hud.depth - 0.001f, -hud.limit); own_views().interface_moved(); break;
         case VK_UP: r.relief = (std::min)(r.relief + 0.001f, 0.04f); break;
         case VK_DOWN: r.relief = (std::max)(r.relief - 0.001f, 0.0f); break;
         // Right: the screen plane moves away, the scene comes out.
@@ -403,7 +432,7 @@ void on_key(WPARAM key) {
 
 // The same keys, with Ctrl and Alt, work while the game has the keyboard.
 constexpr UINT kEverywhere[] = {VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_PRIOR, VK_NEXT,
-                                '0',   'H',     'L',     'C',      'F', 'M'};
+                                '0',   'H',     'L',     'C',      'F', 'M', 'O', 'S'};
 
 void listen_everywhere(HWND window) {
     if (controls.leia && controls.leia_tuning != LeiaTuning{} &&
@@ -422,11 +451,18 @@ void listen_everywhere(HWND window) {
             std::printf("a key of the sequential output is taken by another program: the offset is "
                         "then set with --seq-offset\n");
     }
+    int taken = 0;
     for (const UINT key : kEverywhere)
         if (!RegisterHotKey(window, int(key), MOD_CONTROL | MOD_ALT |
-                            (key == 'M' ? MOD_NOREPEAT : 0), key))
+                            (key == 'M' || key == 'O' || key == 'S' ? MOD_NOREPEAT : 0), key)) {
+            ++taken;
             std::printf("Ctrl+Alt+%c (key %u) is taken by another program\n",
                         key >= '0' && key <= 'Z' ? char(key) : '?', key);
+        }
+    // Said where it is read afterwards: a key that does nothing leaves no other trace.
+    if (taken)
+        journal("Keys: %d of the Ctrl+Alt keys are taken by another program, another engine "
+                "perhaps: they do nothing here", taken);
 }
 
 // Ctrl+C, or the console being closed: leave by the door, so that the screen gets
@@ -505,6 +541,7 @@ struct Stage {
     ShaderLibrary shaders;
     std::filesystem::file_time_type stamp;
     std::unique_ptr<ReliefRenderer> relief;
+    std::unique_ptr<AdaptiveRelief> inertia;
     std::unique_ptr<InterfaceLayer> hud;
     std::unique_ptr<LayerProbe> layers;
     unsigned layer_reports = 0;
@@ -541,6 +578,11 @@ struct Stage {
     int history_kind = -1;
     int64_t last_draw = 0, last_interface = 0;
     std::unique_ptr<Packer> packer;
+    std::unique_ptr<OwnViewsPictures> two_views;  // of a game that draws them itself
+    std::unique_ptr<InterfaceLift> lift;          // its interface, blended over them
+    bool lift_failed = false;                     // said once, and done without
+    bool views_log_wanted = false;                // the capture is to say what the game draws
+    bool halves_shown = false;
     CalibrationDisplay calibration_display;
     GpuTimer timer;
     ComPtr<IDXGISwapChain2> chain;
@@ -591,7 +633,7 @@ struct Stage {
                 plan.shutter, plan.ahead, plan.shared_light, hdr);
             if (plan.leap)
                 leap = std::make_unique<LeapGlasses>(
-                    leap_over_usb(captures() / L"leap" / L"emitter.img"),
+                    leap_over_usb(leap_emitter(captures(), program_folder())),
                     [screen, count = plan.ratio] { return divided(screen->now(), count); });
             if (leap) {
                 leap_beat->follow(leap->followed());
@@ -723,7 +765,18 @@ struct Stage {
         }
     }
 
+    void start_inertia() {
+        try {
+            inertia=std::make_unique<AdaptiveRelief>(gpu.device.Get(),shaders);
+            journal("Relief inertia: binary lock, measured acquisition, 150 ms tracking, 180 ms maximum in bursts");
+        } catch (const std::exception& e) {
+            inertia.reset();
+            journal("Relief inertia unavailable: %s",e.what());
+        }
+    }
+
     void reset_history() {
+        if (inertia) inertia->reset();
         if (autocorrect) autocorrect->reset();
         cadence.reset();
         if (generator) generator->reset();
@@ -769,6 +822,7 @@ struct Stage {
             if (lessons) lessons->detach();
             embedded_failed = false;
             relief = std::move(r);
+            if (inertia) start_inertia();
             packer = std::move(p);
             hud = std::move(h);
             layers = std::move(probe);
@@ -784,6 +838,17 @@ struct Stage {
             std::printf("shaders kept as they were: %s\n", e.what());
             return false;
         }
+    }
+
+    // How many pixels an eye of the output really has: what a game may draw exactly.
+    // The fast screen's; the main screen's for what is read from a texture or woven; a
+    // 720 or 1080 picture for the projectors, squeezed or not.
+    ViewSize eye_of_output() const {
+        if (sequential) return {uint32_t(sequential->width()), uint32_t(sequential->height())};
+        if (katanga || leia)
+            return {uint32_t(GetSystemMetrics(SM_CXSCREEN)), uint32_t(GetSystemMetrics(SM_CYSCREEN))};
+        if (controls.desktop || signal == Signal::FullSbs) return {};
+        return signal == Signal::Fp720 ? ViewSize{1280, 720} : ViewSize{1920, 1080};
     }
 
     void draw(const BridgeFrame& frame, const ReliefSettings& settings,
@@ -805,7 +870,38 @@ struct Stage {
             return hdr_scene ? colour->to_scrgb(gpu.ctx.Get(), view, space, display.white, slot)
                              : colour->to_sdr(gpu.ctx.Get(), view, space, controls.hdr, slot);
         };
-        ID3D11ShaderResourceView* const whole = convert(frame.color.Get(), 0);
+        // The game's interface alone, beside a picture that came without it: laid whole
+        // over each eye of a game's own two views; laid back as it was otherwise.
+        OwnViewsRoute& own = own_views();
+        InterfaceOver over{frame.over.Get(), own.halves.interface_nits, controls.hud.depth};
+        // Or blended straight over them, as on an ordinary screen: the picture came with it
+        // and without it, and the difference is the interface.
+        bool lifted = false;
+        if (own.on && !over.layer && frame.clean && space == ColorSpace::Sdr) {
+            // Without it there is still a picture: half an interface in each eye.
+            try {
+                if (!lift && !lift_failed)
+                    lift = std::make_unique<InterfaceLift>(gpu.device.Get(), shaders);
+                if (lift)
+                    over.layer = lift->layer(gpu.ctx.Get(), frame.color.Get(), frame.clean.Get());
+            } catch (const std::exception& e) {
+                // A card that is gone is not the interface's affair: begun again above.
+                if (FAILED(gpu.device->GetDeviceRemovedReason())) throw;
+                lift.reset(), lift_failed = true, over.layer = nullptr;
+                gpu.ctx->ClearState();
+                journal("Interface: it cannot be taken back from the picture, and stays in it: %s", e.what());
+            }
+            lifted = over.layer != nullptr;
+        }
+        if (!two_views) two_views = std::make_unique<OwnViewsPictures>(gpu.device.Get(), shaders);
+        if (two_views->interface_seen(own, over.layer != nullptr, !frame.info.flat, over, lifted))
+            views_log_wanted = true;
+        ID3D11ShaderResourceView* const whole = [&] {
+            ID3D11ShaderResourceView* const picture =
+                convert(lifted ? frame.clean.Get() : frame.color.Get(), 0);
+            if (!over.layer || own.on) return picture;
+            return two_views->laid(gpu.ctx.Get(), picture, over);
+        }();
         ID3D11ShaderResourceView* const clean =
             !apart ? nullptr
             : frame.clean
@@ -814,6 +910,34 @@ struct Stage {
         const int64_t now = qpc();
         const double since = double(now - last_draw) / qpc_per_ms();
         last_draw = now;
+        if (own.on) {
+            // Two views the game drew: no depth is read, nothing of the one-picture
+            // path may carry over to the picture that follows it.
+            if (!halves_shown) {
+                relief->restart();
+                reset_history();
+                hud->restart();
+                if (embedded) embedded->reset();
+                halves_shown = true;
+            }
+            OwnViewsPictures::Frame two;
+            two.whole = whole;
+            two.over = over;
+            two.lifted = lifted;
+            two.scene = !frame.info.flat;
+            two.flat = controls.flat;
+            two.output = eye_of_output();
+            // The fast screen shows an eye as it is; and views asked at the eye's own size
+            // are not enlarged on the way.
+            if (sequential || own.exact)
+                two.eye_width = two.output.width, two.eye_height = two.output.height;
+            two.now_ms = double(now) / qpc_per_ms();
+            two_views->draw(gpu.ctx.Get(), own, two);
+            show(frame, target, hdr_scene, two_views->eye(0), two_views->eye(1),
+                 two_views->eye_linear(0), two_views->eye_linear(1), now);
+            return;
+        }
+        halves_shown = false;
         // A missing map pauses convergence. Flat slots may have stale bytes.
         ReliefSettings s = settings;
         if (since > 500.0) relief->restart();
@@ -864,6 +988,7 @@ struct Stage {
                     journal("Embedded HUD: analysing composited images");
                 }
                 if (since > 2000) embedded->reset();
+                embedded->set_text_assist(controls.hud_ocr,shaders);
                 remember(embedded.get());
                 // A flat picture still tells what stays still on the screen.
                 if (infer) scene = embedded->separate(gpu.ctx.Get(),whole,z,layout.reversed,frame.info.frame_id);
@@ -919,9 +1044,30 @@ struct Stage {
             (apart ? (frame.clean ? 1u : 2u) : protected_hud && !s.regional ? 3u : 0u);
         // A generated picture sits between two trembles: it has none of its own.
         s.steady = steady && !generator;
+        AdaptiveRelief* pursuit=nullptr;
+        if (inertia) {
+            // A user-requested 2D view, uncertified mask, or generated
+            // midpoint must never be treated as a loss of scene depth.
+            if (original && since>180) inertia->reset();
+            if (generator || controls.flat || !(controls.relief.relief>0) ||
+                s.excluded_region || s.double_exclusion || s.fixed_point ||
+                (!frame.info.flat && (!z || !(s.relief>0)))) {
+                inertia->reset();
+            } else try {
+                using Hud=AdaptiveRelief::Hud;
+                inertia->begin(frame.info.frame_id,double(frame.info.qpc)/qpc_per_ms(),
+                    !frame.info.flat,unsigned(space),timer.recent_ms(),frame_budget,
+                    frame.width,frame.height,whole,
+                    apart ? Hud::Native : protected_hud ? Hud::Embedded : Hud::None,frame.info.relayed,original);
+                pursuit=inertia.get();
+            } catch (const std::exception& e) {
+                journal("Relief inertia disabled: %s",e.what());
+                inertia.reset();
+            }
+        }
         relief->render(gpu.ctx.Get(), scene, z, layout, s, float(since),timer.markers(),
                        {frame.info.frame_id, double(frame.info.qpc)/qpc_per_ms(),source_kind,original},
-                       s.regional && !apart ? whole : nullptr);
+                       s.regional && !apart ? whole : nullptr,pursuit);
 #ifdef SJ3D_CUDA_GAPS
         // Only refine a protected stereo pair. Keep the same path for both
         // halves of a frame-generation sequence. AutoCorrect observes the
@@ -972,13 +1118,20 @@ struct Stage {
             hud->render(gpu.ctx.Get(), whole, clean, *relief, mode, float(without));
             last_interface = now;
         }
-        calibration_display.draw(gpu, apart ? hud->eye(0) : relief->eye(0),
-                                  apart ? hud->eye(1) : relief->eye(1), double(now)/qpc_per_ms());
-        auto* left = apart ? hud->eye_linear(0) : relief->eye_linear(0);
-        auto* right = apart ? hud->eye_linear(1) : relief->eye_linear(1);
+        show(frame, target, hdr_scene, apart ? hud->eye(0) : relief->eye(0),
+             apart ? hud->eye(1) : relief->eye(1),
+             apart ? hud->eye_linear(0) : relief->eye_linear(0),
+             apart ? hud->eye_linear(1) : relief->eye_linear(1), now);
+    }
+
+    // Two finished eyes, to whichever output the player chose.
+    void show(const BridgeFrame& frame, ID3D11RenderTargetView* target, bool hdr_scene,
+              const Texture& left_eye, const Texture& right_eye,
+              ID3D11ShaderResourceView* left, ID3D11ShaderResourceView* right, int64_t now) {
+        calibration_display.draw(gpu, left_eye, right_eye, double(now)/qpc_per_ms());
         if (leia) {
             tune_leia(false);
-            leia->update(apart ? hud->eye(0) : relief->eye(0), apart ? hud->eye(1) : relief->eye(1));
+            leia->update(left_eye, right_eye);
         }
         else if (sequential) {
             float gain = 1;
@@ -995,7 +1148,7 @@ struct Stage {
         }
         else if (katanga) {
             const auto* previous = katanga->pair();
-            katanga->update(apart ? hud->eye(0) : relief->eye(0), apart ? hud->eye(1) : relief->eye(1));
+            katanga->update(left_eye, right_eye);
             if (previous != katanga->pair()) {
                 D3D11_TEXTURE2D_DESC desc{};
                 katanga->pair()->GetDesc(&desc);
@@ -1137,6 +1290,8 @@ int main(int argc, char** argv) try {
     // Before anything is asked about the screens: their true sizes.
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     Args args(argc, argv);
+    // What a game's program can do, read from its file: nothing else is touched.
+    if (args.value("--views-of")) return answer_views_of();
     // Read-only inventory for the launcher, including the driver's hidden modes.
     // Listing screens must never restore or change a mode.
     const bool leia_info = args.flag("--leiasr-info");
@@ -1207,10 +1362,12 @@ int main(int argc, char** argv) try {
     const char* expected_edid = args.value("--display-edid");
     if (expected_edid && (!monitor || std::strlen(expected_edid) != 64)) return 2;
     const bool no_markers = args.flag("--no-markers");
+    controls.hud_ocr = !args.flag("--no-hud-ocr");
     const bool auto_requested = args.flag("--autocalibrate");
     const bool auto_disabled = args.flag("--no-autocalibrate");
     const bool correct = !args.flag("--no-autocorrect");
     const bool steady = !args.flag("--no-steady");
+    const bool inertia_enabled = !args.flag("--no-inertia");
     const bool retrain = args.flag("--retrain");
     const bool framegen = args.flag("--framegen");
     const bool french = args.flag("--fr");
@@ -1304,6 +1461,11 @@ int main(int argc, char** argv) try {
         controls.changed = true;
     };
     controls.full_quality=args.flag("--full-quality");
+    // A game started with its engine's own stereo: Unreal's -emulatestereo, for one.
+    own_views().load();
+    own_views().interface_depth=&controls.hud.depth;
+    own_views().forced=own_views().on=args.flag("--side-by-side");
+    own_views().exact=args.flag("--exact-eyes");
     // The launcher can opt into a local comparison without changing a game profile.
     char cuda_env[2]{};
     controls.cuda_gaps=args.flag("--cuda-gaps") ||
@@ -1452,8 +1614,8 @@ int main(int argc, char** argv) try {
         std::fprintf(stderr,
                      "sj3d_engine [--signal fp720|fp1080|tab1080|sbs1080|fsbs|katanga|anaglyph|leiasr|sequential] [--fit-desktop] "
                      "[--relief 0.015] [--regional-depth [--relief-scanner] [--surface-memory]] [--convergence 0.025]\n            [--screen N [--hz 24|50|60] [--create-mode]] [--screens] [--record seconds] [--frames N] "
-                     "[--full-quality] [--cuda-gaps] [--wait seconds] [--dump file.png] [--capture file.sj3d] "
-                     "[--stats] [--warp] [--framegen] [--leiasr-info] [--no-autocorrect] [--no-steady] [--autocalibrate [--retrain] | --no-autocalibrate]\n"
+                     "[--full-quality] [--cuda-gaps] [--side-by-side] [--wait seconds] [--dump file.png] [--capture file.sj3d] "
+                     "[--stats] [--warp] [--framegen] [--leiasr-info] [--no-autocorrect] [--no-steady] [--no-inertia] [--autocalibrate [--retrain] | --no-autocalibrate]\n"
                      "[--leia-mode panel|off|static|dynamic] [--leia-strength n] [--leia-contrast n] [--leia-squeeze n] [--leia-lift n]\n"
                      "            sequential: --clock-screen N [--create-mode] | --clock-leap [--seq-hz 48|60] [--no-seq-boost] | --clock-simulated HZ  "
                      "[--seq-offset ms] [--seq-lit 0..3] [--seq-scan 0..1] [--seq-swap 0|1] [--seq-cycles 1..3] [--seq-file path] [--seq-card]\n%s\n%s\n",
@@ -1612,6 +1774,7 @@ int main(int argc, char** argv) try {
     cover_clock();
 
     auto stage = std::make_unique<Stage>(window, warp, nullptr, controls.signal, panel, std::move(device));
+    if (inertia_enabled) stage->start_inertia();
     std::string priority = warp || in_turn ? "" : go_first(stage->gpu.device.Get());
     // Among our own work on the card, the pictures shown go before the relief.
     const auto behind_the_output = [&] {
@@ -1821,7 +1984,8 @@ int main(int argc, char** argv) try {
         const auto note = "Embedded HUD: " + std::to_string(*n) + " protected pixels in sampled frame " +
             std::to_string(stage->embedded->sample_id()) + ", stationary " +
             std::to_string(stage->embedded->stationary_sample()) + ", solid " +
-            std::to_string(stage->embedded->solid_sample());
+            std::to_string(stage->embedded->solid_sample()) + ", HUD OCR " +
+            stage->embedded->text_status() + ", text pixels " + std::to_string(stage->embedded->text_sample());
         journal("%s", note.c_str());
         if (show_stats) std::printf("%s\n",note.c_str());
         return note;
@@ -1879,6 +2043,8 @@ int main(int argc, char** argv) try {
         if (stage->gap_pairs) journal("CUDA stereo: %u pairs processed on this adapter",stage->gap_pairs);
 #endif
         journal("%s",timing.c_str());
+        if (stage->inertia)
+            journal("%s",stage->inertia->report(stage->gpu.ctx.Get()).c_str());
         if (show_stats) std::puts(timing.c_str());
         if (stage->autocorrect) {
             const auto summary = stage->autocorrect->report();
@@ -2125,6 +2291,7 @@ int main(int argc, char** argv) try {
                 hide_panel();
                 frame.reset();
                 scores.close();
+                own_views().left();
                 bridge.disconnect();
                 if (session) break;
                 black_shown = false;
@@ -2164,6 +2331,7 @@ int main(int argc, char** argv) try {
                     }
                     stage = std::make_unique<Stage>(window, warp, &card, controls.signal,
                                                     panel, std::move(device));
+                    if (inertia_enabled) stage->start_inertia();
                     if (!in_turn) priority = go_first(stage->gpu.device.Get());
                     behind_the_output();
                     sequential_told = {};
@@ -2171,6 +2339,7 @@ int main(int argc, char** argv) try {
                 }
                 if (bridge.connect(stage->gpu.device.Get(), kDefaultBridge, err)) {
                     stage->relief->restart();
+                    if (stage->inertia) stage->inertia->reset();
                     stage->steady = steady;
                     const std::string name = bridge.game_name();
                     if (session && _stricmp(name.c_str(), session)) {
@@ -2270,6 +2439,15 @@ int main(int argc, char** argv) try {
                             known ? " with its profile" : "", output_name(),
                             own_screen ? " on a screen of its own" : "");
                     if (!priority.empty()) journal("    %s", priority.c_str());
+                    {
+                        const wchar_t* const local = _wgetenv(L"LOCALAPPDATA");
+                        const bool before = own_views().on;
+                        own_views().connected(bridge.producer_pid(),
+                                              process_image_path(bridge.producer_pid()),
+                                              process_command_line(bridge.producer_pid()),
+                                              local ? local : L"");
+                        if (own_views().on != before) controls.changed = true;
+                    }
                     next_journal = now + journal_period;
                     account.clear();
                     survey_pending=survey_reported=false;
@@ -2363,6 +2541,11 @@ int main(int argc, char** argv) try {
             }
         }
         BridgeFrame fresh;
+        // Only this engine generation may replace a sensor hold with
+        // moving colour. Legacy engines keep the original capture policy.
+        if (bridge.connected())
+            bridge.inertia(stage->inertia && !stage->generator && !controls.flat &&
+                           controls.relief.relief>0 && !controls.relief.fixed_point);
         const bool got = bridge.connected() &&
                          bridge.acquire(stage->gpu.ctx.Get(), fresh, panel ? 0 : 4);
         const int64_t taken = got ? qpc() : 0;
@@ -2372,7 +2555,7 @@ int main(int argc, char** argv) try {
             if (fresh.info.excluded_region && (controls.relief.fixed_point ||
                 (stage->layers && stage->layers->choice().flip_y))) fresh.info.flat=true;
             frame = std::move(fresh);
-            relief_share.add(!frame->info.flat);
+            if (!frame->info.relayed) relief_share.add(!frame->info.flat);
             if (const bool now_so=profile_saved() && relief_share.intermittent(); now_so!=intermittent) {
                 intermittent=now_so;
                 if (!frame->info.flat) notify_depth("READY");
@@ -2381,7 +2564,7 @@ int main(int argc, char** argv) try {
             say_once(bridge.last_error());
         }
         // The first pictures of a game are often black.
-        const bool due = capture && got && !captured &&
+        const bool due = capture && got && !frame->info.relayed && !captured &&
                          (total.shown >= 10 || (frames > 0 && total.shown + 1 >= frames));
         // Never hold a bridge slot past a successful acquire. If a new original
         // already arrived, discard the pending repeat and prefer the fresh one.
@@ -2496,7 +2679,7 @@ int main(int argc, char** argv) try {
                 history.shown(frame->info.frame_id,GetTickCount64(),
                               !frame->info.flat && frame->depth,write_lifecycle);
             }
-            if (session && (got || delayed) && !stage->real_due &&
+            if (session && (got || delayed) && !stage->real_due && !frame->info.relayed &&
                 stable_depth.observe(last_id, double(last_pickup) / qpc_per_ms(),
                     presented == S_OK && !frame->info.flat && frame->depth && settings.relief > 0)) {
                 std::printf("SYPLAY DEPTH STABLE %lu\n", bridge.producer_pid());
@@ -2575,6 +2758,9 @@ int main(int argc, char** argv) try {
         std::string correction_note;
         if (controls.incident) {
             controls.incident = false;
+            // The passes of a picture are asked for below: in two views, with what each eye
+            // holds before each of them.
+            if (ViewsBlock* views = own_views().views()) InterlockedExchange(&views->steps, 1);
             if (stage->autocorrect && frame) {
                 correction_note = "\nAutoCorrect: " + stage->autocorrect->mark(double(now)/qpc_per_ms());
                 std::istringstream lines(correction_note.substr(1));
@@ -2628,7 +2814,10 @@ int main(int argc, char** argv) try {
                 const std::filesystem::path path = capture ? capture : capture_name(game_name);
                 if (capture_frame(stage->gpu.device.Get(), stage->gpu.ctx.Get(),
                                   frame->color.Get(), frame->depth.Get(),
-                                  frame->clean.Get(), frame->layer.Get(),
+                                  frame->clean.Get(),
+                                  // The interface alone, whichever way it came: a
+                                  // capture can then be played again as it was sent.
+                                  frame->layer ? frame->layer.Get() : frame->over.Get(),
                                   {frame->info.reversed_depth, frame->info.own_from,
                                    frame->info.own_to},
                                   frame->info.color_space, data, err)) {
@@ -2637,7 +2826,7 @@ int main(int argc, char** argv) try {
                     layer_note=analyse_layers(data).report()+
                         ". Applied: depth "+(applied.flip_y?"flip Y":"upright")+
                         ", HUD "+(controls.hud_in_relief?"in scene":applied.linear?"linear":
-                                   frame->clean?"encoded":frame->layer?"separate":"visual");
+                                   frame->clean?"encoded":frame->layer?"separate":frame->over?"over each eye":"visual");
                     journal("%s (%s)",layer_note.c_str(),path.filename().string().c_str());
                     layer_note += correction_note;
                     const auto save = [path, data = std::move(data)] {
@@ -2680,7 +2869,7 @@ int main(int argc, char** argv) try {
                 }
             }
         }
-        if (got && !hidden_test && !capture && !record_every) {
+        if (got && !frame->info.relayed && !hidden_test && !capture && !record_every) {
             if (!survey_since || survey_flat!=frame->info.flat) {
                 survey_since=now;
                 survey_flat=frame->info.flat;
@@ -2695,9 +2884,21 @@ int main(int argc, char** argv) try {
                 survey_next=now+int64_t((survey_flat?15000:8000)*qpc_per_ms());
             }
         }
+        // Two views whose interface stays in: the passes of one picture, kept in a file.
+        if (stage->views_log_wanted && account.empty() && !survey_pending && bridge.connected()) {
+            stage->views_log_wanted = false;
+            bridge.ask_diary();
+            asked_at = now;
+            account = capture_name(game_name);
+            layer_note.clear();
+            account.replace_filename(account.stem().string() + "_views.txt");
+            journal("Interface: what the game draws goes to %s", account.filename().string().c_str());
+        }
         // How the game makes its pictures comes a little after the capture.
         if (std::string text; (!account.empty() || survey_pending) && bridge.read_diary(text)) {
-            for (const char* label : {"depth status: ","depth survey: ","depth skipped: ","stereo continuity: ","submission wait: "}) {
+            for (const char* label : {"depth status: ","depth survey: ","depth skipped: ","stereo continuity: ",
+                                      "submission wait: ","colour relay: ","stamped scene pass: ",
+                                      "interface: ","two views: "}) {
                 const auto start=text.find(label);
                 if (start==std::string::npos) continue;
                 const auto end=text.find_first_of("\r\n",start);
@@ -2745,6 +2946,7 @@ int main(int argc, char** argv) try {
                     total.shown, total.missed, total.age_sum / total.shown,
                     total.age_worst, stage->timer.mean_ms());
     frame.reset();
+    own_views().left();
     bridge.disconnect();
     hide_panel();
     if (stage->sequential) {

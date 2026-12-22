@@ -5,8 +5,21 @@
 
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 
 namespace sj3d {
+namespace hud_programs {
+struct HudProgram { const char* entry; const unsigned char* bytes; size_t length; };
+#include "hud_programs.inc"
+
+template<size_t N>
+bool same(const std::filesystem::path& file,const unsigned char (&bytes)[N]) {
+    std::ifstream in(file,std::ios::binary|std::ios::ate);
+    if (!in || in.tellg()!=std::streamoff(N)) return false;
+    std::string data(N,'\0');
+    return in.seekg(0).read(data.data(),N) && !std::memcmp(data.data(),bytes,N);
+}
+} // namespace hud_programs
 
 void check(HRESULT hr, const char* what) {
     if (SUCCEEDED(hr)) return;
@@ -65,8 +78,16 @@ ComPtr<ID3DBlob> ShaderLibrary::compile(const char* file, const char* entry,
 ComPtr<ID3D11ComputeShader> ShaderLibrary::compute(ID3D11Device* device,
                                                    const char* file,
                                                    const char* entry) const {
-    const auto code = compile(file, entry, "cs_5_0");
     ComPtr<ID3D11ComputeShader> shader;
+    if (!std::strcmp(file,"embedded_hud.hlsl") &&
+        hud_programs::same(dir_/file,hud_programs::embedded_hud) &&
+        hud_programs::same(dir_/"guide.hlsl",hud_programs::guide)) {
+        for (const auto& p:hud_programs::programs) if (!std::strcmp(p.entry,entry)) {
+            check(device->CreateComputeShader(p.bytes,p.length,nullptr,&shader),entry);
+            return shader;
+        }
+    }
+    const auto code = compile(file, entry, "cs_5_0");
     check(device->CreateComputeShader(code->GetBufferPointer(),
                                       code->GetBufferSize(), nullptr, &shader),
           entry);

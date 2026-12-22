@@ -25,7 +25,7 @@ private:
     unsigned current_ = 0;
     uint64_t last_ = 0;
     double last_ms_ = 0;
-    bool reversed_ = false;
+    bool reversed_ = false, hdr_ = false;
     uint32_t width_ = 0, height_ = 0, colour_width_ = 0, colour_height_ = 0;
 };
 

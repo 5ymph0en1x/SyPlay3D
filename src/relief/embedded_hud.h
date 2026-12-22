@@ -1,8 +1,10 @@
 #pragma once
 
 #include "core/hud_map.h"
+#include "relief/hud_text.h"
 #include "relief/relief.h"
 #include <initializer_list>
+#include <memory>
 #include <optional>
 
 namespace sj3d {
@@ -17,7 +19,11 @@ public:
     void restore(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* whole, const ReliefRenderer& eyes);
     // A picture shown flat. Only follow what stays still: nothing is removed.
     void observe(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* whole, uint64_t id);
-    void reset() { ready_ = pending_ = known_ = false; }
+    void reset() { ready_ = pending_ = known_ = false; if (text_) text_->reset(); }
+    void set_text_assist(bool enable,const ShaderLibrary& shaders,bool windows=true);
+    std::string text_status() const;
+    unsigned text_readings() const { return text_ ? text_->readings() : 0; }
+    UINT text_sample() const { return text_count_; }
     // Applied to the next picture. Kept until the size of the picture changes.
     void load_map(const HudMap& map);
     // Asks for a copy, then returns it when it is there. Never waits.
@@ -31,17 +37,23 @@ public:
     const Texture& scene() const { return scene_; }
 
 private:
+    friend class HudText;
+    std::unique_ptr<HudText> text_;
+    bool text_enabled_=false;
+    std::string text_error_;
+    UINT text_count_=0;
     size_t cell(UINT tile_x, UINT tile_y) const;
     void fit(ID3D11ShaderResourceView* whole, uint64_t id);
-    void scan(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* whole, ID3D11ShaderResourceView* depth);
+    ID3D11ShaderResourceView* scan(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* whole,
+                                   ID3D11ShaderResourceView* depth);
     static void pass(ID3D11DeviceContext* ctx, ID3D11ComputeShader* cs, UINT x, UINT y,
                      std::initializer_list<ID3D11ShaderResourceView*> inputs,
                      std::initializer_list<ID3D11UnorderedAccessView*> outputs);
     ComPtr<ID3D11Device> device_;
-    ComPtr<ID3D11ComputeShader> scan_, regions_, join_, remove_, restore_,
+    ComPtr<ID3D11ComputeShader> guide_cs_, scan_, regions_, join_, remove_, restore_,
         compare_, learn_, gather_, shape_;
     ComPtr<ID3D11Buffer> params_;
-    Texture evidence_[2], region_, labels_, scene_, count_, positions_,
+    Texture guide_, evidence_[2], region_, labels_, scene_, count_, positions_,
         ink_, behind_, anchors_, near_, solid_, shift_, map_[2];
     ComPtr<ID3D11Texture2D> map_copy_;
     std::optional<HudMap> loaded_;      // to send to the card

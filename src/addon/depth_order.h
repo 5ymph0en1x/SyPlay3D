@@ -94,8 +94,13 @@ public:
         // unusable copy invalidates the previously submitted one.
         saved_={};
         if (origin_ && origin_<serial && writer_==serial) saved_={origin_,serial};
+        pass_=saved_;
     }
     Chain saved(Queue queue) const { return queue && queue_==queue ? saved_ : Chain{}; }
+    // The full-depth proof above expires on the very next write. A copy
+    // of an earlier scene pass keeps its own identity within this frame.
+    // A clear, a new copy, or a queue change invalidates both proofs.
+    Chain scene_pass(Queue queue) const { return queue && queue_==queue ? pass_ : Chain{}; }
 private:
     void follow(Queue queue) {
         if (queue_!=queue) {
@@ -105,7 +110,7 @@ private:
     }
     Queue queue_=0;
     uint64_t origin_=0,writer_=0;
-    Chain saved_;
+    Chain saved_,pass_;
 };
 
 } // namespace sj3d

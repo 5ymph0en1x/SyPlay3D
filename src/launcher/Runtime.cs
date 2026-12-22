@@ -22,12 +22,14 @@ namespace SyPlay {
         }
         public static readonly string Engine = Path.Combine(Bin, "sj3d_engine.exe");
         public static readonly string Source = Path.Combine(Bin, "sj3d_source.exe");
+        // Prepares a Leap Motion for the shutter glasses (src/leap). Absent: the Leap is prepared by other means.
+        public static readonly string LeapTool = Path.Combine(Bin, "SyPlayLeap.exe");
         public static readonly string Plugin = Path.Combine(Bin, Packaged ? Addon.Name : "sylc_jeux3d.addon64");
         public static readonly string Library = Path.Combine(Data,"Library.json");
         public static readonly string Settings = Path.Combine(Data, "Cyberpunk2077.json");
         public static readonly string Root = Packaged ? Bin : Path.GetFullPath(Path.Combine(Bin, @"..\.."));
         public static readonly string ReShade = Path.Combine(Root, Packaged ? "ReShade64.dll" : @"third_party\reshade\ReShade64.dll");
-        public static readonly string ReShade69 = Path.Combine(Root, Packaged ? "ReShade64-6.9.0.dll" : @"third_party\reshade\ReShade64-6.9.0.dll");
+        public static readonly string ReShade691 = Path.Combine(Root, Packaged ? "ReShade64-6.9.1.dll" : @"third_party\reshade\ReShade64-6.9.1.dll");
         public static readonly string Captures = Path.Combine(Packaged ? Data : Root,"captures");
         public static readonly string Log = Path.Combine(Captures,"engine.log");
         public static readonly string Learned = Path.Combine(Captures,"AutoCalibrate");
@@ -37,7 +39,7 @@ namespace SyPlay {
         }
         public static bool RendererReady() {
             return File.Exists(Engine) && File.Exists(Source)
-                && new[]{"autocorrect","colour","embedded_hud","framegen","interface","layers","markers","pack","relief","scene","steady"}.All(
+                && new[]{"autocorrect","colour","embedded_hud","framegen","interface","interface_lift","layers","markers","pack","relief","scene","side_by_side","steady"}.All(
                     s=>File.Exists(Path.Combine(Root,"shaders",s+".hlsl")));
         }
         public static ProcessStartInfo Hidden(string exe, string args) {
@@ -59,6 +61,16 @@ namespace SyPlay {
         public bool AutoCalibrate { get; set; }
         public string RetrainExe { get; set; }
         public bool FrameGeneration { get; set; }
+        // The game is started told to draw its own two views (Unreal: -emulatestereo).
+        // The engine reads that from the game itself: nothing more is passed to it.
+        public bool OwnViews { get; set; }
+        // And told to draw them twice the screen's size each way, in a window that
+        // stays behind the 3D picture: twice the pixels across and down for each eye.
+        public bool OwnViewsDouble { get; set; }
+        // Since 0.5.20 those two are written for an earlier SyPlay3D only. The choices are in here (OwnViews.cs),
+        // with what the game's program says and what was seen of its two views.
+        ViewsRecord views;
+        public ViewsRecord Views { get { return views??(views=new ViewsRecord()); } set { views=value; } }
         public LeiaPreferences Leia { get; set; }
         // The receipt identifies the installed mode. Only a stable, matching
         // session can change this separate record of what actually worked.
@@ -251,18 +263,20 @@ namespace SyPlay {
             }
             throw new InvalidOperationException();
         }
-        public string Arguments(Preferences p,bool demo,int owner,bool retrain=false,ShutterOptions glasses=null) {
+        public string Arguments(Preferences p,bool demo,int owner,bool retrain=false,ShutterOptions glasses=null,bool exactEyes=false) {
             if (p.Target!=Id || !Formats.Contains(p.Format) || p.Strength<1 || p.Strength>40)
                 throw new InvalidOperationException();
             var parts=p.Format.Split(':');
             if(!demo && !Games.Candidate(p.Game)) throw new InvalidOperationException();
             string exe=demo?"sj3d_source.exe":Path.GetFileName(p.Game);
             if(exe.IndexOfAny(Path.GetInvalidFileNameChars())>=0) throw new InvalidOperationException();
+            // The glasses show no interpolated picture: the choice waits for another screen.
+            bool interpolated=!demo && p.FrameGeneration && p.Format!="sequential";
             // Experimental depth is opt-in for one exact executable name.
-            bool regional=!demo && !p.FrameGeneration &&
+            bool regional=!demo && !interpolated &&
                 string.Equals(exe,Environment.GetEnvironmentVariable("SYPLAY_REGIONAL_SESSION"),
                               StringComparison.OrdinalIgnoreCase);
-            bool bubbles=!regional && !demo && !p.FrameGeneration &&
+            bool bubbles=!regional && !demo && !interpolated &&
                 string.Equals(exe,Environment.GetEnvironmentVariable("SYPLAY_BUBBLE_SESSION"),
                               StringComparison.OrdinalIgnoreCase);
             if(exe.Contains(" ")) exe="\""+exe+"\"";
@@ -277,8 +291,9 @@ namespace SyPlay {
                 (p.Markers?"":" --no-markers")+
                 (demo?"":p.AutoCalibrate?" --autocalibrate":" --no-autocalibrate")+
                 (!demo && p.AutoCalibrate && retrain && Games.Same(p.Game,p.RetrainExe)?" --retrain":"")+
-                (!demo && p.FrameGeneration && p.Format!="sequential"?" --framegen":"")+
+                (interpolated?" --framegen":"")+
                 (regional?" --regional-depth":bubbles?" --relief-bubbles":"")+
+                (!demo && exactEyes?" --exact-eyes":"")+
                 (p.Language=="fr"?" --fr":"")+" --stats";
         }
     }

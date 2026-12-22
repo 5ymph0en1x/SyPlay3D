@@ -6,7 +6,7 @@ namespace sj3d {
 namespace {
 
 struct Params {
-    UINT width, height, zw, zh, radius, reversed, first, count, blind, tick, spare[2];
+    UINT width, height, zw, zh, radius, reversed, first, count, blind, tick, hdr, text_enabled;
 };
 static_assert(sizeof(Params)==48);
 
@@ -23,7 +23,8 @@ D3D11_TEXTURE2D_DESC shape(ID3D11ShaderResourceView* view) {
 }  // namespace
 
 EmbeddedHud::EmbeddedHud(ID3D11Device* device, const ShaderLibrary& shaders)
-    : device_(device), scan_(shaders.compute(device,"embedded_hud.hlsl","Scan")),
+    : device_(device), guide_cs_(shaders.compute(device,"embedded_hud.hlsl","Guide")),
+      scan_(shaders.compute(device,"embedded_hud.hlsl","Scan")),
       regions_(shaders.compute(device,"embedded_hud.hlsl","Regions")),
       join_(shaders.compute(device,"embedded_hud.hlsl","Join")),
       remove_(shaders.compute(device,"embedded_hud.hlsl","Remove")),
@@ -43,6 +44,26 @@ EmbeddedHud::EmbeddedHud(ID3D11Device* device, const ShaderLibrary& shaders)
     check(device->CreateTexture2D(&desc,nullptr,&staging_),"embedded HUD diagnostic");
 }
 
+void EmbeddedHud::set_text_assist(bool enable,const ShaderLibrary& shaders,bool windows) {
+    if (text_enabled_==enable) return;
+    text_enabled_=enable;
+    pending_=false;
+    text_count_=0;
+    text_error_.clear();
+    if (text_) text_->reset();
+    if (enable && !text_) {
+        try { text_=std::make_unique<HudText>(device_.Get(),shaders,windows); }
+        catch (const std::exception& e) { text_error_=e.what(); }
+    }
+}
+
+std::string EmbeddedHud::text_status() const {
+    if (!text_enabled_) return "off";
+    if (!text_error_.empty()) return "unavailable ("+text_error_+")";
+    if (width_>4096 || height_>4096) return "resolution above limit";
+    return text_->status();
+}
+
 void EmbeddedHud::fit(ID3D11ShaderResourceView* whole, uint64_t id) {
     const auto c=shape(whole);
     if (id<id_) reset();
@@ -54,6 +75,7 @@ void EmbeddedHud::fit(ID3D11ShaderResourceView* whole, uint64_t id) {
     reset();
     const UINT gx=(c.Width+7)/8, gy=(c.Height+7)/8;
     constexpr UINT bind=D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+    guide_=hdr ? make_texture(device_.Get(),c.Width,c.Height,DXGI_FORMAT_R8G8B8A8_UNORM,bind) : Texture{};
     for (auto& t : evidence_)
         t=make_texture(device_.Get(),gx,gy,DXGI_FORMAT_R32G32B32A32_UINT,bind);
     region_=make_texture(device_.Get(),gx,gy,DXGI_FORMAT_R8_UINT,bind);
@@ -93,8 +115,8 @@ void EmbeddedHud::pass(ID3D11DeviceContext* ctx, ID3D11ComputeShader* cs, UINT x
     ctx->CSSetShaderResources(0,8,nothing);
 }
 
-void EmbeddedHud::scan(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* whole,
-                       ID3D11ShaderResourceView* depth) {
+ID3D11ShaderResourceView* EmbeddedHud::scan(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* whole,
+                                            ID3D11ShaderResourceView* depth) {
     if (loaded_) {
         const UINT gx=(width_+7)/8, gy=(height_+7)/8;
         std::vector<UINT> tiles(size_t(gx)*gy);
@@ -106,10 +128,15 @@ void EmbeddedHud::scan(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* whole
         loaded_.reset();
     }
     const Params params{width_,height_,zw_,zh_,std::clamp((height_+120)/240,2u,9u),
-                        reversed_,!known_,!pending_,depth==nullptr,tick_++};
+                        reversed_,!known_,!pending_,depth==nullptr,tick_++,hdr_,
+                        text_enabled_ && text_ && text_error_.empty() && width_<=4096 && height_<=4096};
     ctx->UpdateSubresource(params_.Get(),0,nullptr,&params,0,0);
     ctx->ClearState();
     ctx->CSSetConstantBuffers(0,1,params_.GetAddressOf());
+    if (hdr_) {
+        pass(ctx,guide_cs_.Get(),(width_+7)/8,(height_+7)/8,{whole},{guide_.uav.Get()});
+        whole=guide_.srv.Get();
+    }
     pass(ctx,scan_.Get(),(width_+7)/8,(height_+7)/8,{whole,depth,evidence_[previous_].srv.Get()},
          {evidence_[1-previous_].uav.Get(),nullptr,positions_.uav.Get()});
     previous_=1-previous_;
@@ -119,15 +146,17 @@ void EmbeddedHud::scan(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* whole
         pass(ctx,compare_.Get(),(width_+63)/64,(height_+63)/64,
              {whole,depth,behind_.srv.Get(),ink_.srv.Get()},{shift_.uav.Get()});
     pass(ctx,learn_.Get(),(width_+7)/8,(height_+7)/8,
-         {whole,depth,nullptr,nullptr,shift_.srv.Get(),nullptr,nullptr,map_[mapped_].srv.Get()},
+         {whole,depth,nullptr,nullptr,shift_.srv.Get(),positions_.srv.Get(),nullptr,map_[mapped_].srv.Get()},
          {ink_.uav.Get(),behind_.uav.Get(),anchors_.uav.Get()});
     known_=true;
+    return whole;
 }
 
 void EmbeddedHud::observe(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* whole, uint64_t id) {
     if (!whole) return;
     fit(whole,id);
     if (known_ && id==id_) return;
+    if (text_) text_->reset();
     scan(ctx,whole,nullptr);
     ctx->ClearState();
     id_=id;
@@ -139,26 +168,35 @@ ID3D11ShaderResourceView* EmbeddedHud::separate(ID3D11DeviceContext* ctx,
     if (!whole || !depth) { reset(); return whole; }
     const auto z=shape(depth);
     fit(whole,id);
-    if (zw_ && reversed_!=reversed) reset();   // no depth seen yet: nothing to contradict
+    if (zw_ && (reversed_!=reversed || zw_!=z.Width || zh_!=z.Height)) reset();
     if (ready_ && id==id_) return scene_.srv.Get();   // delayed original or repaint
     zw_=z.Width;
     zh_=z.Height;
     reversed_=reversed;
     const UINT gx=(width_+7)/8, gy=(height_+7)/8;
-    scan(ctx,whole,depth);
+    auto* guide=scan(ctx,whole,depth);
+    ID3D11ShaderResourceView* textMask=nullptr;
+    if (text_enabled_ && text_ && text_error_.empty()) {
+        try {
+            textMask=text_->update(ctx,width_,height_,guide,depth,behind_.srv.Get(),positions_.srv.Get());
+        } catch (const std::exception& e) {
+            text_error_=e.what();
+            text_->reset();
+        }
+    }
     auto* evidence=evidence_[previous_].srv.Get();
-    pass(ctx,regions_.Get(),(gx+7)/8,(gy+7)/8,{whole,depth,evidence},{region_.uav.Get()});
-    pass(ctx,join_.Get(),(gx+7)/8,(gy+7)/8,{whole,depth,evidence,region_.srv.Get()},{labels_.uav.Get()});
+    pass(ctx,regions_.Get(),(gx+7)/8,(gy+7)/8,{guide,depth,evidence},{region_.uav.Get()});
+    pass(ctx,join_.Get(),(gx+7)/8,(gy+7)/8,{guide,depth,evidence,region_.srv.Get()},{labels_.uav.Get()});
     ID3D11ShaderResourceView* const none=nullptr;
     pass(ctx,gather_.Get(),(gx+7)/8,(gy+7)/8,{none,none,none,anchors_.srv.Get()},{near_.uav.Get(),shift_.uav.Get()});
-    pass(ctx,shape_.Get(),gx,gy,{whole,depth,behind_.srv.Get(),anchors_.srv.Get(),near_.srv.Get(),
-         shift_.srv.Get(),none,map_[mapped_].srv.Get()},{solid_.uav.Get(),map_[1-mapped_].uav.Get()});
+    pass(ctx,shape_.Get(),gx,gy,{guide,depth,behind_.srv.Get(),anchors_.srv.Get(),near_.srv.Get(),
+         shift_.srv.Get(),textMask,map_[mapped_].srv.Get()},{solid_.uav.Get(),map_[1-mapped_].uav.Get()});
     mapped_=1-mapped_;
     if (!pending_) {
         const UINT zero[4]{};
         ctx->ClearUnorderedAccessViewUint(count_.uav.Get(),zero);
     }
-    pass(ctx,remove_.Get(),gx,gy,{whole,depth,evidence,labels_.srv.Get(),none,positions_.srv.Get(),solid_.srv.Get()},
+    pass(ctx,remove_.Get(),gx,gy,{guide,depth,evidence,labels_.srv.Get(),none,positions_.srv.Get(),solid_.srv.Get(),whole},
          {scene_.uav.Get(),count_.uav.Get()});
     ctx->ClearState();
     if (!pending_) {
@@ -193,6 +231,7 @@ std::optional<UINT> EmbeddedHud::sample(ID3D11DeviceContext* ctx) {
     const UINT pixels=*static_cast<const UINT*>(mapped.pData);
     stationary_count_=static_cast<const UINT*>(mapped.pData)[1];
     solid_count_=static_cast<const UINT*>(mapped.pData)[2];
+    text_count_=static_cast<const UINT*>(mapped.pData)[3];
     ctx->Unmap(staging_.Get(),0);
     pending_=false;
     return pixels;
