@@ -1,6 +1,7 @@
 #pragma once
 
 #include "apps/live_calibration.h"
+#include "apps/screen_card.h"
 
 namespace sj3d {
 
@@ -20,10 +21,7 @@ private:
     std::optional<CalibrationProgress> state_;
     bool french_ = false;
     DepthHint hint_ = DepthHint::None;
-    double first_ms_ = -1;
-    ComPtr<ID3D11Texture2D> card_;
-    bool linear_ = false;
-    UINT width_ = 0, height_ = 0;
+    ScreenCard card_;
 };
 
 }  // namespace sj3d

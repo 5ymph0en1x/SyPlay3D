@@ -20,7 +20,6 @@ struct InterfaceCB {   // mirrors shaders/interface.hlsl
 static_assert(sizeof(InterfaceCB) == 80);
 
 constexpr int kCounts = 2 * 64 + 1;
-constexpr UINT kMarkers = 4;
 constexpr float kSettleMs = 250.0f;
 // The scene changes at once under the sight: so must the sight, or it is seen twice
 // for as long as it takes. Just slow enough not to flicker along an edge.
@@ -39,10 +38,8 @@ InterfaceLayer::InterfaceLayer(ID3D11Device* device, const ShaderLibrary& shader
       measure_(shaders.compute(device, "interface.hlsl", "CS_Measure")),
       settle_(shaders.compute(device, "interface.hlsl", "CS_Settle")),
       lay_(shaders.compute(device, "interface.hlsl", "CS_Lay")),
-      find_(shaders.compute(device, "markers.hlsl", "CS_Find")),
-      track_(shaders.compute(device, "markers.hlsl", "CS_Track")),
-      mask_(shaders.compute(device, "markers.hlsl", "CS_Mask")),
-      lay_marked_(shaders.compute(device, "markers.hlsl", "CS_LayMarked")) {
+      lay_markers_(shaders.compute(device, "markers.hlsl", "CS_LayMarkers")),
+      markers_(device, shaders) {
     const D3D11_BUFFER_DESC desc = {sizeof(InterfaceCB), D3D11_USAGE_DEFAULT,
                                     D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
     for (auto& cb : cb_)
@@ -66,8 +63,6 @@ InterfaceLayer::InterfaceLayer(ID3D11Device* device, const ShaderLibrary& shader
     list(4, kCounts, counts_, counts_uav_, counts_srv_);
     list(8, 1, chosen_, chosen_uav_, chosen_srv_);
     list(4, 1, solid_, solid_uav_, solid_srv_);
-    list(4, 16 * 8, candidates_, candidates_uav_, candidates_srv_);
-    list(16, kMarkers, markers_, markers_uav_, markers_srv_);
 }
 
 void InterfaceLayer::resize(uint32_t width, uint32_t height, bool hdr) {
@@ -182,8 +177,8 @@ void InterfaceLayer::render(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* 
     cb.first_markers = first_ || !tracking_;
     cb.hdr = hdr_;
     cb.linear_hud = !hdr_ && settings.linear_hud && !solid_known_;
-    tracking_ = settings.follow && settings.markers && alone_ && height_ >= 540 &&
-                width_ <= 8192 && height_ <= 8192;
+    tracking_ = settings.follow && settings.markers && alone_ &&
+                InterfaceMarkers::fits(width_, height_);
     cb.sight[0] = int32_t(std::lround(2.0f * settings.sight_x * w)) - 1;
     cb.sight[1] = int32_t(std::lround(2.0f * settings.sight_y * float(height_))) - 1;
     cb.first = first_;
@@ -198,26 +193,29 @@ void InterfaceLayer::render(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* 
     ctx->CSSetConstantBuffers(0, 1, cb_[0].GetAddressOf());
     pass(ctx, lift_.Get(), {whole, clean}, layer_.uav.Get(), gx, gy);
     pass(ctx, sort_.Get(), {layer_.srv.Get()}, sight_.uav.Get(), gx, gy);
+    ID3D11ShaderResourceView* kinds = sight_.srv.Get();
     if (tracking_) {
-        // All decisions stay on the card. Only the neighbourhoods of the
-        // selected icons need a new mask.
-        const UINT none[4] = {};
-        ctx->ClearUnorderedAccessViewUint(candidates_uav_.Get(), none);
-        ctx->CSSetSamplers(0, 1, smooth_.GetAddressOf());
-        pass(ctx, find_.Get(), {solid_srv_.Get(), alone_.Get()}, candidates_uav_.Get(),
-             gx, gy);
-        pass(ctx, track_.Get(), {candidates_srv_.Get(), relief.disparity().srv.Get(),
-                                nullptr, relief.held().srv.Get()}, markers_uav_.Get(), 1, 1);
-        const UINT groups = (height_ / 14 + 16 + 7) / 8;
-        pass(ctx, mask_.Get(), {layer_.srv.Get(), alone_.Get(), markers_srv_.Get()},
-             sight_.uav.Get(), groups, groups, kMarkers);
+        // What the game pins on its world: found, followed and measured on the card, which
+        // then tells every pixel its kind.
+        ID3D11UnorderedAccessView* const no_uav = nullptr;
+        ctx->CSSetUnorderedAccessViews(0, 1, &no_uav, nullptr);
+        InterfaceMarkers::Inputs in;
+        in.constants = cb_[0].Get();
+        in.alone = alone_.Get();
+        in.layer = layer_.srv.Get();
+        in.sight = sight_.srv.Get();
+        in.solid = solid_srv_.Get();
+        in.relief = &relief;
+        in.at_once = settings.at_once;
+        in.elapsed_ms = elapsed_ms;
+        markers_.follow(ctx, width_, height_, in);
+        kinds = markers_.kinds().srv.Get();
     }
     alone_.Reset();
     if (settings.follow) {
         pass(ctx, clear_.Get(), {}, counts_uav_.Get(), 1, (kCounts + 63) / 64);
         pass(ctx, measure_.Get(),
-             {layer_.srv.Get(), relief.disparity().srv.Get(), sight_.srv.Get(),
-              relief.held().srv.Get()},
+             {layer_.srv.Get(), relief.disparity().srv.Get(), kinds, relief.held().srv.Get()},
              counts_uav_.Get(), (width_ + 15) / 16, (height_ + 15) / 16);
         const UINT none[4] = {};
         if (!solid_known_) ctx->ClearUnorderedAccessViewUint(solid_uav_.Get(), none);
@@ -226,11 +224,14 @@ void InterfaceLayer::render(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* 
         const float fixed[2] = {cb.base_px, cb.base_px};
         ctx->UpdateSubresource(chosen_.Get(), 0, nullptr, fixed, 0, 0);
     }
+    if (tracking_) {
+        ID3D11ShaderResourceView* const records[2] = {markers_.tracks(), markers_.state()};
+        ctx->CSSetShaderResources(10, 2, records);
+    }
     for (int i = 0; i < 2; ++i) {
         ctx->CSSetConstantBuffers(0, 1, cb_[i].GetAddressOf());
-        pass(ctx, tracking_ ? lay_marked_.Get() : lay_.Get(),
-             {layer_.srv.Get(), relief.eye(i).srv.Get(), sight_.srv.Get(), chosen_srv_.Get(),
-              tracking_ ? markers_srv_.Get() : nullptr},
+        pass(ctx, tracking_ ? lay_markers_.Get() : lay_.Get(),
+             {layer_.srv.Get(), relief.eye(i).srv.Get(), kinds, chosen_srv_.Get()},
              eye_[i].uav.Get(), gx, gy);
     }
     solid_known_ = false;

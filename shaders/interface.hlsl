@@ -1,6 +1,6 @@
 // The game's interface, laid over the relief like the subtitles of a film: lifted
-// off the picture and put back flat. The sight and, optionally, navigation
-// markers (markers.hlsl) each get their own depth.
+// off the picture and put back flat. The sight and what the game pins on its world
+// (markers.hlsl) each get their own depth.
 //
 // CS_Lift takes it off, CS_Sort tells the sight from the rest, CS_Measure and
 // CS_Settle choose how deep each goes, CS_Lay puts them over one eye. Disparities as in
@@ -197,9 +197,10 @@ void CS_Measure(uint3 id : SV_DispatchThreadID) {
     if (far_from_sight(p) <= max(int(uint(size.y) / 57u), 2) && Held[p] < 0.5)
         InterlockedAdd(Count[kBins + bin_of(Disp[p])], 1);
     if (Layer[p].a <= 0.12) return;
-    // The intermediate codes belong to independent objective markers.
+    // The codes in between belong to what is pinned on the world (markers.hlsl): each has
+    // its own depth, and the sheet does not count it.
     if (Sight[p] > 0.9) InterlockedAdd(Count[kSightSize], 1);
-    else if (Sight[p] < 0.1) InterlockedAdd(Count[bin_of(Disp[p])], 1);
+    else if (Sight[p] < 1.0 / 64.0) InterlockedAdd(Count[bin_of(Disp[p])], 1);
 }
 
 // Disparities: x the interface's, y the sight's.

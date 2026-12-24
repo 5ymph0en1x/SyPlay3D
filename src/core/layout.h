@@ -31,4 +31,8 @@ Rect fit_content(const Rect& eye, double source_aspect);
 // For streamers that split the entire desktop at its midpoint.
 SignalLayout desktop_sbs(int width, int height);
 
+// An eye's picture as it is seen, from (0, 0): whole again for the formats that squeeze
+// it on the way. `desktop`: Full-SBS laid on the main screen, see desktop_sbs.
+Rect whole_eye(Signal signal, const SignalLayout* desktop = nullptr);
+
 }  // namespace sj3d

@@ -5,6 +5,7 @@
 #include <initializer_list>
 
 #include "core/gpu.h"
+#include "relief/markers.h"
 #include "relief/relief.h"
 
 namespace sj3d {
@@ -19,7 +20,11 @@ struct InterfaceSettings {
     float sight_x = 0.5f, sight_y = 0.5f;
     // How a game bends an interface it draws apart: across, then up and down.
     float curve_x = 0.0f, curve_y = 0.0f;
-    bool markers = false;           // Cyberpunk's yellow navigation markers
+    // The small things a game pins on its world each go on what they cover (markers.h).
+    // Only for a game that gives its interface alone.
+    bool markers = true;
+    // One picture alone has no motion to judge by: every small island is in the scene.
+    bool at_once = false;
     bool linear_hud = false;       // paired clean + final images blended in linear light
 };
 
@@ -43,9 +48,15 @@ public:
     const Texture& eye(int index) const { return eye_[index]; }
     ID3D11ShaderResourceView* eye_linear(int index) const { return eye_linear_[index].Get(); }
     const Texture& layer() const { return layer_; }
-    const Texture& sight() const { return sight_; }   // 0 HUD, 1 sight, in between: marker IDs
-    // Four (screen x, y, disparity in pixels, weight) records, for tests.
-    ID3D11Buffer* markers() const { return tracking_ ? markers_.Get() : nullptr; }
+    // The kind of every pixel as it was laid: 0 the sheet, 1 the sight, in between what is
+    // pinned on the world.
+    const Texture& sight() const { return tracking_ ? markers_.kinds() : sight_; }
+    // The followed islands (InterfaceMarkers::kMarkers of Marker) and what the card keeps
+    // between pictures, for tests; null when nothing is followed.
+    ID3D11Buffer* markers() const { return tracking_ ? markers_.records() : nullptr; }
+    ID3D11Buffer* marker_numbers() const { return tracking_ ? markers_.numbers() : nullptr; }
+    // Never waits: the newest counts the card has finished, false when none is new.
+    bool read_markers(ID3D11DeviceContext* ctx, MarkerCounts& out) { return markers_.read(ctx, out); }
     // Two numbers, in pixels: the interface's disparity and the sight's.
     ID3D11Buffer* chosen() const { return chosen_.Get(); }
     // The next picture follows nothing: another game, another scene.
@@ -63,11 +74,9 @@ private:
     ComPtr<ID3D11SamplerState> smooth_;
     Texture known_, under_;         // only made for a game that needs them
     ComPtr<ID3D11ComputeShader> lift_, sort_, clear_, measure_, settle_, lay_;
-    ComPtr<ID3D11ComputeShader> find_, track_, mask_, lay_marked_;
+    ComPtr<ID3D11ComputeShader> lay_markers_;
     ComPtr<ID3D11ShaderResourceView> alone_;   // from under() until render() only
-    ComPtr<ID3D11Buffer> candidates_, markers_;
-    ComPtr<ID3D11UnorderedAccessView> candidates_uav_, markers_uav_;
-    ComPtr<ID3D11ShaderResourceView> candidates_srv_, markers_srv_;
+    InterfaceMarkers markers_;
     bool tracking_ = false;
     ComPtr<ID3D11Buffer> cb_[2], counts_, chosen_, solid_;
     ComPtr<ID3D11UnorderedAccessView> counts_uav_, chosen_uav_, solid_uav_;

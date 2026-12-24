@@ -1,9 +1,12 @@
 # Only the explicitly listed runtime and documentation enter the Windows release.
 [CmdletBinding()]
-param([switch]$SkipBuild, [string]$Destination, [switch]$RequireSignature)
+param([switch]$SkipBuild, [string]$Destination, [switch]$RequireSignature, [string]$Build = 'build')
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
-$bin = Join-Path $root 'build\Release'
+# -Build: another folder CMake has built in, with -SkipBuild.
+if ($Build -ne 'build' -and -not $SkipBuild) { throw 'Use -Build with -SkipBuild.' }
+$made = Join-Path $root $Build
+$bin = Join-Path $made 'Release'
 if (-not $SkipBuild) {
     & (Join-Path $root 'build.ps1') -Config Release
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -20,7 +23,7 @@ $files = [ordered]@{
     'NOTICES.txt' = "$root\docs\beta\NOTICES.txt"
     'ReShade-LICENSE.txt' = "$root\docs\beta\ReShade-LICENSE.txt"
     'ReShade-6.9.1-LICENSE.txt' = "$root\docs\beta\ReShade-6.9.1-LICENSE.txt"
-    'LeiaSR-License.txt' = "$root\build\LeiaSR-License.txt"
+    'LeiaSR-License.txt' = "$made\LeiaSR-License.txt"
     'runtime/SyPlayLeiaSR.dll' = "$bin\SyPlayLeiaSR.dll"
     'runtime/ReShade64.dll' = "$root\third_party\reshade\ReShade64.dll"
     'runtime/ReShade64-6.9.1.dll' = "$root\third_party\reshade\ReShade64-6.9.1.dll"
@@ -48,7 +51,7 @@ if ((Get-FileHash -LiteralPath $files['runtime/ReShade64.dll']).Hash -ne
 $reviewed = @{
     'src\leap\firmware\leap_slot0-libre.img' = 'DD49F30AA34A68F1C3915FBD9148F62FD5D6581BA412984438561FD62E8C1CF8'
     'src\leap\firmware\emitter.img' = '1E1C7224746FBB6B52AC81DF7FCF4736B5B199D6333952DC2264C9EF0939C906'
-    'build\LeiaSR-License.txt' = '5731FEC81DE781EA8668CC4FAE8CF01D355CF6F24CDF0D3967F9FDFCC54F7968'
+    "$Build\LeiaSR-License.txt" = '5731FEC81DE781EA8668CC4FAE8CF01D355CF6F24CDF0D3967F9FDFCC54F7968'
     'third_party\nvof\nvOpticalFlowCommon.h' = 'F133879F7ADD54D42D71F5D7839A05962AF7AAA3620909E3CBFBECE77119D30F'
     'third_party\nvof\nvOpticalFlowD3D11.h' = '4721A36321591E6882E68AD342F5113A64E6C55F066B563E205FD9CC1A91CAE3'
 }
@@ -86,7 +89,7 @@ foreach ($line in Get-Content -LiteralPath "$root\profiles\official.txt") {
 foreach ($shader in 'autocorrect','colour','embedded_hud','framegen','guide','inertia','interface','interface_lift','layers','markers','pack','relief','scene','sequential','side_by_side','steady') {
     $files["runtime/shaders/$shader.hlsl"] = "$root\shaders\$shader.hlsl"
 }
-$cache = "$root\build\CMakeCache.txt"
+$cache = "$made\CMakeCache.txt"
 if ((Test-Path -LiteralPath $cache) -and
     (Select-String -LiteralPath $cache -Pattern '^SYPLAY_CUDA:BOOL=(ON|TRUE|1|YES|Y)$' -Quiet)) {
     $files['runtime/shaders/cuda_gap.hlsl'] = "$root\shaders\cuda_gap.hlsl"
@@ -100,7 +103,7 @@ foreach ($file in $files.Values) {
     }
 }
 $release = (Get-Item -LiteralPath $files['SyPlay3D.exe']).VersionInfo.ProductVersion
-if ($release -ne '0.6.0') { throw "Expected SyPlay3D 0.6.0. Rebuild the launcher before packaging." }
+if ($release -ne '0.7.0') { throw "Expected SyPlay3D 0.7.0. Rebuild the launcher before packaging." }
 if ($files.Keys | Where-Object { $_ -match '\.exe$' -and $_ -notmatch '^(SyPlay3D\.exe|runtime/[^/]+\.exe)$' }) {
     throw "Only SyPlay3D.exe may be distributed outside runtime."
 }

@@ -103,6 +103,17 @@ Calibration LiveCalibration::analyse() {
     return r;
 }
 
+CalibrationPhase LiveCalibration::collecting(double now_ms) const {
+    if (flat_since_ >= 0 && now_ms - flat_since_ >= 5000) return CalibrationPhase::NoDepth;
+    if (!progress_.pictures) return CalibrationPhase::Waiting;
+    return progress_.scenes >= CalibrationProgress::goal ? CalibrationPhase::Hud : CalibrationPhase::Scenes;
+}
+
+void LiveCalibration::rest() {
+    flat_since_ = -1;
+    if (!progress_.done()) progress_.phase = collecting(0);
+}
+
 std::optional<Calibration> LiveCalibration::tick(const BridgeFrame* frame, double now_ms) {
     if (progress_.done()) return {};
     if (frame) {
@@ -112,12 +123,7 @@ std::optional<Calibration> LiveCalibration::tick(const BridgeFrame* frame, doubl
             flat_since_ = -1;
         }
     }
-    const auto collecting = [&] {
-        if (flat_since_ >= 0 && now_ms - flat_since_ >= 5000) return CalibrationPhase::NoDepth;
-        if (!progress_.pictures) return CalibrationPhase::Waiting;
-        return progress_.scenes >= CalibrationProgress::goal ? CalibrationPhase::Hud : CalibrationPhase::Scenes;
-    };
-    progress_.phase = collecting();
+    progress_.phase = collecting(now_ms);
     if (job_.valid()) {
         if (job_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return {};
         release_maps();
@@ -129,7 +135,7 @@ std::optional<Calibration> LiveCalibration::tick(const BridgeFrame* frame, doubl
             progress_.phase = result.usable() ? CalibrationPhase::Applied : CalibrationPhase::Inconclusive;
             return result;
         }
-        progress_.phase = collecting();
+        progress_.phase = collecting(now_ms);
     }
     if (pending_) {
         for (auto& copy : copies_) {

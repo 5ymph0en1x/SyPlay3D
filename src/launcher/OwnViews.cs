@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Windows;
@@ -122,10 +123,31 @@ namespace SyPlay {
         public string IniOriginal { get { return Window.Original; } set { Window.Original=value; } }
         public string IniKept { get { return Window.Kept; } set { Window.Kept=value; } }
         // Engine.ini, for the game's depth blur. Its "yes" outlives the line, which is there for two eyes only.
+        // The words on Lumen's reflections and on what is seen through water are beside it: one file, written once for all.
         IniRecord blur;
         public IniRecord Blur { get { return blur??(blur=new IniRecord()); } set { blur=value; } }
+        public string Reflections { get; set; }
+        public string Refractions { get; set; }
+        internal string Word(GameIni line) {
+            return line==SyPlay.GameIni.Blur ? Blur.Word : line==SyPlay.GameIni.Reflections ? Reflections : Refractions;
+        }
+        internal void Say(GameIni line,string word) {
+            if(line==SyPlay.GameIni.Blur) Blur.Word=word;
+            else if(line==SyPlay.GameIni.Reflections) Reflections=word;
+            else Refractions=word;
+        }
+        // What this game's Engine.ini is to say in two eyes, whether the player has been asked or not.
+        internal List<GameIni> EngineLines(string exe) {
+            var lines=new List<GameIni>();
+            if(Blur.Word!="no") lines.Add(SyPlay.GameIni.Blur);
+            if(Reflections=="yes" || (Reflections==null && SyPlay.GameIni.Sparkles(exe))) lines.Add(SyPlay.GameIni.Reflections);
+            if(Refractions=="yes" || (Refractions==null && SyPlay.GameIni.Smears(exe))) lines.Add(SyPlay.GameIni.Refractions);
+            return lines;
+        }
         internal bool Wrote { get { return Window.Written!=null || Blur.Written!=null; } }
 
+        // Both eyes were seen, by this very program.
+        internal bool Seen(string exe) { return Two && Program!=null && Program==ViewsAnswer.Stamp(exe); }
         internal bool Held { get { return Alone || Failed>=(Two?2:1); } }
         // True when the program is another than the one these notes are about.
         internal bool Meet(string exe) {
@@ -181,6 +203,11 @@ namespace SyPlay {
         public static bool TwoEyes(Preferences p) {
             string route=Of(p);
             return route==Game || (route==Auto && Case(p)==ViewsCase.Possible && !p.Views.Held);
+        }
+        // The same for a game that is not the one chosen: its program is read again at each new SyPlay3D, once it is chosen.
+        // Until then, what was seen of it answers.
+        public static bool Eyes(Preferences p,string exe) {
+            return TwoEyes(p) || (Of(p)==Auto && p.Views.Seen(exe) && !p.Views.Held && Case(p)==ViewsCase.Unknown);
         }
     }
 
@@ -243,8 +270,9 @@ namespace SyPlay {
             string level=Of(p);
             return Window(level,p.Format,screen).Known ? level : Light;
         }
+        // For a program that is recognised, at once. For another, once its interface was seen apart.
         public static bool Offered(Preferences p,Pixels screen) {
-            return p.Views.Apart && Window(Exact,p.Format,screen).Known;
+            return (p.Views.Apart || ReliefRoute.Case(p)==ViewsCase.Possible) && Window(Exact,p.Format,screen).Known;
         }
     }
 
@@ -295,7 +323,8 @@ namespace SyPlay {
         const string EyesHeldClosed="The game closed while starting with its two eyes: it starts in depth.";
         const string EyesReading="Reading the game's program…";
         const string EyesIniUnsafe="Game.ini cannot be prepared for a larger window: this start is in Light.";
-        const string EyesBlurUnsafe="Engine.ini cannot be prepared: the game keeps its depth blur.";
+        const string EyesBlurUnsafe="Engine.ini cannot be prepared: colours may go wrong in the right eye.";
+        const string EyesAsync="Turn off Async compute in the game's graphics options: with it, the right eye loses the sunlight.";
 
         // Reads a program, then gives its answer on the window's thread. The checks put their own.
         internal Action<string,Action<ViewsAnswer>> viewsAsk=null;
@@ -313,7 +342,9 @@ namespace SyPlay {
         bool eyesOutdated;              // two eyes are chosen, and the capture beside the game is not this one
 
         // The most useful of them: one line, never a list.
-        string EyesNotice { get { return eyesNotice??eyesSplit??eyesHeld; } }
+        string EyesNotice { get { return (eyesNotice==EyesAsync && !AsyncOn ? null : eyesNotice)??eyesSplit??eyesHeld; } }
+        // As the game's own file says it now: gone as soon as the player has turned it off.
+        bool AsyncOn { get { return game!=null && GameIni.AsyncCompute(game.Exe); } }
 
         void BindEyes() {
             On("RetryEyes",()=>{
@@ -413,9 +444,10 @@ namespace SyPlay {
             if(level==EyeSharpness.Light) return T("The game keeps its own resolution, shared between the two eyes. Lightest on the graphics card.");
             if(level==EyeSharpness.Maximum) return T("Each eye gets twice the pixels of the screen's height. Heavy on the graphics card.")+" "+T(behind);
             if(!EyeSharpness.Window(EyeSharpness.Exact,prefs.Format,screen).Known) return T("On this output, Exact would give no more than Light.");
-            if(!prefs.Views.Apart && EyeSharpness.Of(prefs)!=EyeSharpness.Exact)
-                return T("For Exact, play once in Light with HDR on: SyPlay3D must first see the interface apart from the picture.");
-            return T("Each eye is drawn at the very size it is shown.")+" "+T(behind);
+            if(!EyeSharpness.Offered(prefs,screen) && EyeSharpness.Of(prefs)!=EyeSharpness.Exact)
+                return T("For Exact, play once in Light first: SyPlay3D must see that it can take the interface off the picture. If Exact stays locked, try HDR.");
+            return T("Each eye is drawn at the very size it is shown.")+" "+
+                (prefs.Views.Apart ? "" : T("Until SyPlay3D has taken the interface off the picture, it costs as much as Maximum.")+" ")+T(behind);
         }
 
         // What a start in two eyes will be, with the player's word where a file of the game must change.
@@ -424,7 +456,7 @@ namespace SyPlay {
             if(game==null) return start;
             bool open=Session.Running(game.Exe);
             if(!ReliefRoute.TwoEyes(prefs)) {
-                if(!open) SettleBlur(start);
+                if(!open) SettleEngine(start);
                 return start;
             }
             start.TwoEyes=true;
@@ -433,44 +465,72 @@ namespace SyPlay {
             start.Take(EyeSharpness.InForce(prefs,screen),prefs.Format,screen);
             // Open already: nothing is started, and its files are left alone.
             if(start.Window.Known && !start.Open && !AllowWindow(start)) start.Take(EyeSharpness.Light,prefs.Format,screen);
-            if(!open) SettleBlur(start);
+            if(!open) SettleEngine(start);
+            if(start.Notice==null && AsyncOn) start.Notice=EyesAsync;
             return start;
         }
-        // The game's depth blur is turned off for its two eyes, with the player's word, and given back with depth.
-        void SettleBlur(EyesStart start) {
-            var record=prefs.Views.Blur;
+        // What goes wrong in the second view is turned off for the game's two eyes, with the player's word, and given
+        // back with depth. One question at most, whatever it is about.
+        void SettleEngine(EyesStart start) {
+            var views=prefs.Views;
+            var record=views.Blur;
             string path=GameIni.Blur.Locate(game.Exe);
             if(path==null) return;
             try {
-                if(start.TwoEyes && record.Word!="no") {
-                    var state=GameIni.Blur.State(path);
-                    if(state==IniState.Conforming) return;
-                    if(state==IniState.Unsafe) throw new IOException(path);
+                var wanted=start.TwoEyes ? views.EngineLines(game.Exe) : new List<GameIni>();
+                bool ours=GameIni.Blur.Ours(record), changed=record.Written!=null && !ours;
+                if(wanted.Count>0) {
+                    if(GameIni.Together(wanted.ToArray()).State(path)==IniState.Unsafe) throw new IOException(path);
                     // Changed since by someone else, it is asked again.
-                    if(record.Word!="yes" || record.Written!=null) {
-                        if(start.Asked) return;
+                    var ask=wanted.Where(line=>(changed || views.Word(line)!="yes") && line.State(path)!=IniState.Conforming).ToArray();
+                    if(ask.Length>0) {
+                        if(start.Asked && changed) return;
+                        bool yes=!start.Asked && AskEngine(path,ask);
                         start.Asked=true;
-                        if(!AskBlur(path)) return;
+                        if(!yes) wanted=wanted.Except(ask).ToList();
                     }
-                    GameIni.Blur.Write(record,path,()=>{ if(!preview) Save(); });
-                } else if(record.Written!=null) {
-                    string word=record.Word;
-                    // Changed since: what stands there is the player's, and a new line would be asked about.
-                    if(GameIni.Blur.GiveBack(record)==IniReturn.Returned) record.Word=word;
-                    else if(word=="no") record.Word=word;
-                    if(!preview) Save();
                 }
+                if(wanted.Count==0) { GiveEngineBack(); return; }
+                var lines=GameIni.Together(wanted.ToArray());
+                // Another choice since it was written: from the original again.
+                if(ours) {
+                    if((record.Lines??GameIni.Blur.Name)==lines.Name) return;
+                    GiveEngineBack();
+                }
+                if(lines.State(path)==IniState.Conforming) return;
+                string word=record.Word;
+                lines.Write(record,path,()=>{
+                    record.Word=word;       // "yes" to another line is not one to the blur's
+                    if(!preview) Save();
+                });
                 return;
             } catch(IOException) {} catch(UnauthorizedAccessException) {} catch(InvalidOperationException) {}
-            if(start.TwoEyes && record.Word!="no" && start.Notice==null) start.Notice=EyesBlurUnsafe;
+            if(start.TwoEyes && start.Notice==null && views.EngineLines(game.Exe).Count>0) start.Notice=EyesBlurUnsafe;
         }
-        bool AskBlur(string path) {
-            bool yes=Confirm(game.Title+"\n"+path+"\n\n"+
-                T("In two eyes, Unreal can draw a game's depth blur wrong in the right eye: neon colours that come and go. One line in this file of the game turns the blur off:")+"\n\n"+
-                GameIni.Blur.Section+"\n"+GameIni.Blur.Line+"\n\n"+
-                T(File.Exists(path)?"Add it? The original is kept beside it, and comes back with Depth or Remove 3D. If you choose No, the game keeps its blur.":
-                    "Create the file? Depth and Remove 3D take it away. If you choose No, the game keeps its blur."));
-            prefs.Views.Blur.Word=yes ? "yes" : "no";
+        void GiveEngineBack() {
+            var views=prefs.Views;
+            string word=views.Blur.Word;
+            var end=GameIni.Blur.GiveBack(views.Blur);
+            if(end==IniReturn.Nothing) return;
+            // Changed since: what stands there is the player's, and a new line would be asked about.
+            if(end==IniReturn.Returned || word=="no") views.Blur.Word=word;
+            if(end==IniReturn.Changed && views.Reflections!="no") views.Reflections=null;
+            if(end==IniReturn.Changed && views.Refractions!="no") views.Refractions=null;
+            if(!preview) Save();
+        }
+        bool AskEngine(string path,params GameIni[] lines) {
+            string msg=game.Title+"\n"+path;
+            foreach(var line in lines)
+                msg+="\n\n"+T(line==GameIni.Blur ?
+                    "In two eyes, Unreal can draw a game's depth blur wrong in the right eye: neon colours that come and go. One line in this file of the game turns the blur off:" :
+                    line==GameIni.Reflections ?
+                    "In two eyes, Unreal can draw a game's Lumen reflections wrong in the right eye: sparks of colour on metal and wet ground. One line in this file of the game turns these reflections off:" :
+                    "In two eyes, Unreal can keep old pictures where the right eye looks through water or glass: trails that pile up. One line in this file of the game turns off the smoothing that does it:")+
+                    "\n\n"+line.Section+"\n"+line.Line;
+            bool yes=Confirm(msg+"\n\n"+
+                T(File.Exists(path)?"Change the file? The original is kept beside it, and comes back with Depth or Remove 3D. If you choose No, the game stays as it is.":
+                    "Create the file? Depth and Remove 3D take it away. If you choose No, the game stays as it is."));
+            foreach(var line in lines) prefs.Views.Say(line,yes ? "yes" : "no");
             return yes;
         }
         // Unreal keeps a window within the screen unless its borderless mode is asked for, in the player's Game.ini.
@@ -541,7 +601,7 @@ namespace SyPlay {
                 case "views:yes": if(EyesCall) eyesNotice=null; break;
                 case "views:two":
                     eyesTwo=true;
-                    if(eyesNotice!=EyesIniUnsafe && eyesNotice!=EyesBlurUnsafe) eyesNotice=null;
+                    if(eyesNotice!=EyesIniUnsafe && eyesNotice!=EyesBlurUnsafe && eyesNotice!=EyesAsync) eyesNotice=null;
                     break;
                 case "views:apart": eyesSplit=null; break;
                 case "views:blind": eyesNotice=EyesBlind; break;
@@ -582,7 +642,9 @@ namespace SyPlay {
             yield return "Views of the program "+(views.Answer!=null && views.Answer.For(prefs.Game) ? views.Answer.Line : "-");
             yield return "Views seen: two "+views.Two+", apart "+views.Apart+", alone "+views.Alone+", failed starts "+views.Failed+
                 ", Game.ini "+(views.GameIni??"-")+(views.IniWritten!=null?" (line added)":"")+
-                ", Engine.ini "+(views.Blur.Word??"-")+(views.Blur.Written!=null?" (line added)":"");
+                ", Engine.ini blur "+(views.Blur.Word??"-")+", reflections "+(views.Reflections??"-")+", refractions "+(views.Refractions??"-")+
+                (views.Blur.Written!=null?" (added: "+(views.Blur.Lines??GameIni.Blur.Name)+")":"")+
+                (GameIni.AsyncCompute(prefs.Game)?", the game's Async compute on":"");
         }
         // Once a game, after a first good start in Light: the next level that its interface and the screen allow.
         string SharperWords() {
@@ -591,7 +653,7 @@ namespace SyPlay {
             if(!screen.Known) return "";
             prefs.Views.Proposed=true;
             return "\n"+String.Format(T("Both eyes are there. For a sharper picture, choose {0} in Relief."),
-                T(EyeSharpness.Offered(prefs,screen)?"Exact":"Maximum"));
+                T(prefs.Views.Apart && EyeSharpness.Offered(prefs,screen)?"Exact":"Maximum"));
         }
     }
 }

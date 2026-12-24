@@ -1,5 +1,6 @@
 # Local builds and generated release assets
 /build/
+/build-*/
 /out/
 /dist/
 /x64/

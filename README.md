@@ -6,7 +6,7 @@
 
 [Releases](https://github.com/5ymph0en1x/SyPlay3D/releases) · [Quick start](#quick-start) · [How it works, in pictures](#how-it-works-in-pictures) · [Game support](#what-can-i-play) · [War stories](#war-stories) · [Under the hood](docs/ARCHITECTURE.md) · [Build](docs/BUILDING.md) · [Release notes](CHANGELOG.md)
 
-> **New in 0.6.0.** Many Unreal Engine 5 games can [draw both eyes themselves](#some-games-can-draw-both). Nobody had asked them. The launcher has [covers](#quick-start), the Leap Motion [prepares itself](#shutter-glasses) and the relief lets go less often. [Release notes](CHANGELOG.md)
+> **New in 0.7.0.** In Night City, a marker that says 80 M no longer hangs at arm’s length: each one [sits on what it covers](#night-city-bends-the-paperwork). Games that [draw both eyes themselves](#some-games-can-draw-both) got most of the attention: S.T.A.L.K.E.R. 2 joins them, the gun in your hand is one gun again, and Exact no longer insists on HDR. A hungry game no longer makes the glasses open on the wrong eye. [Release notes](CHANGELOG.md)
 
 ## Why this exists
 
@@ -43,12 +43,12 @@ That is all. There is no shader to pick, no depth buffer to hunt for and no slid
 - **The display.** For a projector or TV, extend the desktop and leave your monitor primary.
 - **The download.** The build is unsigned. Compare its SHA-256 with the checksum next to it. GitHub’s source archives need a [local build](docs/BUILDING.md).
 - **The setup.** It works offline, includes both tested ReShade builds and can reuse a compatible installation. The launcher goes online for two things, and only when you press their button. **Check**, beside the ReShade mode, reads the list of ReShade versions on GitHub and downloads nothing. **Find them on Steam** sends the titles of the games without a cover, and downloads their pictures. The launcher can detect some protected games. It cannot certify every one. Stop if a conflict is reported.
-- **Updating.** A game prepared with 0.3.0 or 0.4.0 can go straight to **Play in 3D** and use its depth. An amber dot on **Setup** means the capture add-on has an update. Close the game and choose **Setup → Update capture add-on** to get the rest of 0.6.0. The game’s two eyes need it. ReShade, its mode and your learned profile stay in place.
+- **Updating.** From 0.6.0, your games need nothing. A game prepared with 0.3.0 or 0.4.0 can go straight to **Play in 3D** and use its depth. An amber dot on **Setup** means the capture add-on has an update. Close the game and choose **Setup → Update capture add-on** to get the rest. The game’s two eyes need it. ReShade, its mode and your learned profile stay in place.
 - **Outside Steam.** SyPlay3D launches the selected EXE directly. If a game has several, check **Setup → Game executable**. Some games still need their store client.
 - **[Tidying the library](docs/images/library.png).** Click **×** on a cover to hide the game. Its files and its settings stay put. **Folders and hidden games** brings it back. To stop scanning a whole folder you added, use **Remove** on the same page.
-- **Covers.** They come from Steam’s files on your PC. Right-click a cover to choose your own picture. **3D** on a cover means the capture add-on is installed.
+- **Covers.** They come from Steam’s files on your PC. Right-click a cover to choose your own picture. The sign on a cover says which 3D the game is ready for. **Native 3D**: its own two eyes, seen on this PC. **3D**: built from its depth. **3D to try**: prepared, not seen yet. **Update**: the capture add-on comes first. An amber dot: a newer one is waiting, and the game plays without it.
 - **Keyboard and controller.** **Enter** plays, **Escape** goes back to the library, **Ctrl + F** searches and **F5** looks for games again. On a controller, **A** chooses, **B** goes back, **LB** and **RB** change the page and **Start** plays. We have yet to try a real one.
-- **Badges.** **Verified profile** means the SyPlay3D author checked it. **Learned on this PC** comes from AutoCalibrate. A listing alone says nothing about compatibility.
+- **Badges.** **Verified profile** means the SyPlay3D author checked it. **Learned on this PC** comes from AutoCalibrate. **Tested on this PC** means both of the game’s eyes were seen here. A listing alone says nothing about compatibility.
 - **Frame generation warning.** A saved option can be dormant and a repeated frame can have another cause. If depth drops, switch frame generation off in the game and retry the same scene. Upscaling can stay on when the relief comes from depth. SyPlay3D leaves the game’s configuration alone, with [two exceptions](#some-games-can-draw-both) that it shows you and asks about first.
 
 </details>
@@ -73,11 +73,11 @@ Many Unreal Engine 5 games can draw a real view for each eye when they are start
 
 1. In the game, turn off frame generation, **DLSS**, **FSR** and **XeSS**. An upscaler that only knows one eye can empty the other.
 2. In SyPlay3D open [**Relief**](docs/images/relief.png). The launcher reads the game’s program without starting it and says whether it can draw both eyes. Choose **The game’s two eyes**, or **Automatic** to use them wherever they are known to exist.
-3. Play a first game in **Light**. **Exact** then asks for views of exactly the size of your screen’s eye. It needs an interface the game sends on its own, which in Unreal means HDR on. **Maximum** works without that condition and lets your graphics card know about it.
+3. Start in **Light**. **Exact** asks for views of exactly the size of your screen’s eye, once SyPlay3D has taken the interface off the picture. In Direct3D 12 that works with or without HDR. Until then it costs as much as **Maximum**, which draws the largest picture and lets your graphics card know about it. If the launcher does not recognise the game’s program, Exact opens after a first game.
 
 The interface is the awkward part. The game draws it once, across both views, so one eye would get the health bar and the other the mission. In Direct3D 12, SyPlay3D takes it off and lays all of it over each eye. If it cannot, the engine log says why.
 
-SyPlay3D may ask to add a line to the game’s own files. One is in `Game.ini`, for a window larger than the screen. The other is in `Engine.ini`, to turn off a [depth blur that goes neon](#the-right-eye-that-went-neon). It shows you the file and the line, and asks once. **Remove 3D** puts everything back, and **Depth** is one click away if you preferred the old way.
+SyPlay3D may ask to add a line to the game’s own files. One is `Game.ini`, for a window larger than the screen. The other is `Engine.ini`, to turn off what Unreal can get wrong in the right eye: a [depth blur that goes neon](#the-right-eye-that-went-neon), reflections that do, or water that remembers everything it has seen. It shows you the file and what goes in, and asks once. **Remove 3D** puts everything back, and **Depth** is one click away if you preferred the old way.
 
 ### Strength and convergence are two different things
 
@@ -120,6 +120,7 @@ A game holds many depth buffers: shadows, mirrors, yesterday’s camera. SyPlay3
 | The Planet Crafter | Tested locally. The capture add-on can find a clean scene on an intermediate texture. |
 | Valor Mortis | **Two real eyes.** Played at every sharpness, up to 2560 × 2880 per eye. Turn off its depth blur when the launcher offers. |
 | Clive Barker’s Hellraiser: Revival | **Two real eyes** with its upscaler off, interface included. From depth, it remains our toughest teacher for doorways and dark corridors. |
+| S.T.A.L.K.E.R. 2 | **Two real eyes**, interface included. Say yes when the launcher offers its lines for `Engine.ini`, or the right eye sees green sparks on metal and old pictures piling up on water. Turn off **Async compute** in the game’s graphics options, or the right eye loses the sunlight. |
 | StarRupture | **Two real eyes**, but the interface stays in the picture, half on each side. From depth it is whole. |
 | Dying Light: The Beast | Played in stereo with HDR on. It made us look twice at every rock, leaf and quest marker. |
 | Hogwarts Legacy | Outdoor stereo observed. Some interiors lost depth. A command-list replay explains one case. A full in-game retest is still needed. |
@@ -251,7 +252,7 @@ We started at the centre of the screen. Prey started at **57.5% of the height**.
 
 ### Night City bends the paperwork
 
-Cyberpunk curves its interface like the glass of an old television. Near a corner, the difference reached about **45 pixels**. A yellow objective and its distance could part company on the way into stereo. We measured the bend, mapped the icon back to the original HUD coordinates and kept the number with it. [The shader](shaders/markers.hlsl) estimates depth from nearby surfaces. The game never tells us where the mission is.
+Cyberpunk curves its interface like the glass of an old television. Near a corner, the difference reached about **45 pixels**. A yellow objective and its distance could part company on the way into stereo. We measured the bend, and read every marker where the game shows it. [The shader](shaders/markers.hlsl) puts each one, number and all, on what it covers. The game never tells us where the mission is.
 
 ### The Planet Crafter taught us to look up
 
@@ -286,10 +287,11 @@ The [HUD detector](shaders/embedded_hud.hlsl) looks for colours that stay while 
 | **Ctrl + Alt + O** | Toggle the additional OCR, motion and depth checks on embedded text |
 | **Ctrl + Alt + C** | Mark an incident and save a local diagnostic capture |
 | **Ctrl + Alt + ↑ / ↓** | Adjust stereo strength, or the distance between the game’s two eyes |
+| **Ctrl + Alt + W** | With the game’s two eyes, adjust that distance for the weapon in your hand only, once you have walked a few steps |
 | **Ctrl + Alt + ← / →** or **Ctrl + Alt + F** | Adjust convergence or toggle automatic convergence |
 | **Ctrl + Alt + S** | Switch the game’s two eyes on or off when they are drawn side by side |
 | **Ctrl + Alt + Page Up / Page Down** | Bring the interface closer or send it further away |
-| **Ctrl + Alt + M** | Switch supported Cyberpunk objectives between scene and HUD |
+| **Ctrl + Alt + M** | Put the game’s markers on what they cover, or back on the interface |
 | **Ctrl + Alt + G** | Compare LeiaSR ghost reduction with the original while correction is enabled |
 | **Ctrl + Alt + T** / **Ctrl + Alt + X** | Show or hide the shutter test card / swap eyes |
 | **Ctrl + Alt + comma** / **Ctrl + Alt + period** | Move shutter timing by −0.1 / +0.1 ms |
@@ -297,7 +299,7 @@ The [HUD detector](shaders/embedded_hud.hlsl) looks for colours that stay while 
 
 When depth goes missing for a moment, the surfaces measured last are followed for up to 180 ms at the strength you chose. After that the picture goes flat until something can be proved again.
 
-**Did the game just go flat?** Every depth measurement goes to `engine.log` by itself. Search for `Depth geometry` to see [how the candidates scored](docs/ARCHITECTURE.md#competing-depth-surfaces). **Ctrl + Alt + C** on a flat picture also saves what the capture saw, with the picture as a PNG. Look at it before you share it.
+**Did the game just go flat?** Every depth measurement goes to `engine.log` by itself. With `engine.previous.log`, the half before it, it never takes more than 64 MB. That is about an hour of play, so save both soon after. Search for `Depth geometry` to see [how the candidates scored](docs/ARCHITECTURE.md#competing-depth-surfaces). **Ctrl + Alt + C** on a flat picture also saves what the capture saw, with the picture as a PNG. Look at it before you share it.
 
 A single camera cannot see behind a foreground object. Fine edges can still ghost, text can escape detection and menus can remain flat. If you find a good failure, [tell us how to reproduce it](CONTRIBUTING.md). Share a redacted text excerpt. Keep game captures, binaries and personal paths private.
 

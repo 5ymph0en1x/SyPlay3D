@@ -55,6 +55,21 @@ Gpu make_gpu(bool warp, const LUID* adapter) {
     return gpu;
 }
 
+int go_before_the_game(ID3D11Device* device) {
+    constexpr INT kAbsolute = 0x40000000;   // the number is the priority itself, not -7 to 7 around the program's
+    constexpr UINT kIntel = 0x8086;         // not tried there; OBS Studio leaves these cards alone too
+    ComPtr<IDXGIDevice> dxgi;
+    if (FAILED(device->QueryInterface(IID_PPV_ARGS(&dxgi)))) return 0;
+    ComPtr<IDXGIAdapter> adapter;
+    DXGI_ADAPTER_DESC card = {};
+    const bool known = SUCCEEDED(dxgi->GetAdapter(&adapter)) && SUCCEEDED(adapter->GetDesc(&card));
+    if (known && card.VendorId != kIntel && SUCCEEDED(dxgi->SetGPUThreadPriority(kAbsolute | kBeforeTheGame)))
+        return kBeforeTheGame;
+    for (int priority = 7; priority > 0; --priority)
+        if (SUCCEEDED(dxgi->SetGPUThreadPriority(priority))) return priority;
+    return 0;
+}
+
 ShaderLibrary::ShaderLibrary(std::filesystem::path dir) : dir_(std::move(dir)) {}
 
 ComPtr<ID3DBlob> ShaderLibrary::compile(const char* file, const char* entry,

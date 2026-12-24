@@ -165,9 +165,25 @@ TEST(leaptool_a_failure_suspends_until_asked_again) {
     CHECK(store.failed(id));
     CHECK(read_all(scratch.leap() / id / L"failed.txt").find("the write did not complete") != std::string::npos);
     CHECK(!store.failed(Store::id(registers_of(2))));
+    // Agreeing again is not succeeding: only a preparation that ends well lifts it.
     CHECK(store.accept(id, "0.4.1"));
-    CHECK(!store.failed(id));
-    CHECK(store.accepted(id));
+    CHECK(store.accepted(id) && store.failed(id));
+    CHECK(store.done(id));
+    CHECK(!store.failed(id) && store.accepted(id));
+    CHECK(store.done(id));                               // nothing to lift: as good
+}
+
+TEST(leaptool_a_preparation_is_a_failure_until_it_ends_well) {
+    Scratch scratch;
+    Store store(scratch.leap());
+    const std::string id = Store::id(registers_of(1));
+    CHECK(store.accept(id, "0.4.1") && !store.failed(id));
+    CHECK(store.begin(id));
+    CHECK(store.failed(id));
+    CHECK(read_all(scratch.leap() / id / L"failed.txt").find("did not end") != std::string::npos);
+    CHECK(store.fail(id, "the write did not complete"));
+    CHECK(read_all(scratch.leap() / id / L"failed.txt").find("the write did not complete") != std::string::npos);
+    CHECK(store.done(id) && !store.failed(id));
 }
 
 TEST(leaptool_reports_go_with_the_device) {
@@ -190,7 +206,8 @@ TEST(leaptool_unwritable_folder_is_told) {
     CHECK(store.keep(a) == Store::Kept::CannotWrite);
     CHECK(!store.accept(id, "0.4.1"));
     CHECK(!store.accepted(id));
-    store.fail(id, "nowhere to say it");
+    CHECK(!store.begin(id));
+    CHECK(!store.fail(id, "nowhere to say it"));
     store.report(id, "nowhere to say it");
     store.report("", "nowhere to say it");
     CHECK(!store.failed(id));
@@ -202,6 +219,7 @@ namespace {
 
 // What the USB shows is told by the clock: `before` until the switch is asked for good, then `after` (seconds since
 // the switch; nothing there at first). Nothing here takes real time.
+struct Killed {};                                        // power gone, program ended: nothing runs after it
 class FakeLeap : public Device {
 public:
     Seen before = Seen::Stock;
@@ -209,6 +227,7 @@ public:
     bool opens = true;
     std::vector<Registers> readings{registers_of(1)};   // one for each reading, the last one again after that
     bool flashes = true, flips = true;
+    enum class Cut { Never, Write, Switch, Wait } cut = Cut::Never;   // the program ends there, without a word
     Mark the_mark{1, 1, 1, 0, 0x41};
     double mark_answers_from = 0;                        // seconds since the switch
     uint32_t control = 0xDE240101u;                      // the first register the loader found
@@ -245,6 +264,7 @@ public:
         right_registers = right_registers && kept == readings.back();
         clock += for_good ? 4.5 : 1.0;
         log.say(clock, "the fake Leap was asked to flash");
+        if (cut == Cut::Write) throw Killed{};
         return flashes;
     }
     bool flip(const Registers& kept, bool for_good, Log& log) override {
@@ -253,6 +273,7 @@ public:
         right_registers = right_registers && kept == readings.back();
         clock += 1.0;
         log.say(clock, "the fake Leap was asked to flip");
+        if (cut == Cut::Switch) throw Killed{};
         if (for_good && flips) flipped_at = clock;
         return flips;
     }
@@ -288,7 +309,10 @@ public:
         return false;
     }
     double now() override { return clock; }
-    void wait(double seconds) override { clock += seconds; }
+    void wait(double seconds) override {
+        if (cut == Cut::Wait) throw Killed{};
+        clock += seconds;
+    }
 
     int writes() const { return flashed + flipped; }
     int asked() const { return flashed + flipped + flash_checked + flip_checked; }
@@ -586,6 +610,70 @@ TEST(leaptool_a_write_that_stops_leaves_a_failure_and_can_be_asked_again) {
     CHECK(ran.result == Result::Ready && starts(ran.last, "ready"));
     CHECK(next.flashed == 1 && next.flipped == 1);
     CHECK(!b.store.failed(b.id) && b.store.accepted(b.id));
+}
+
+TEST(leaptool_a_preparation_cut_short_is_not_started_again_alone) {
+    for (const auto cut : {FakeLeap::Cut::Write, FakeLeap::Cut::Switch, FakeLeap::Cut::Wait}) {
+        Bench b;
+        FakeLeap leap;
+        leap.cut = cut;
+        bool killed = false;
+        try { run(leap, b.store, true); } catch (const Killed&) { killed = true; }
+        CHECK_MSG(killed && b.store.accepted(b.id) && b.store.failed(b.id), "cut %d", int(cut));
+
+        // The Leap is plugged in again: the player is asked, nothing is written alone.
+        FakeLeap next;
+        next.after = {{8, Seen::Loader}};
+        CHECK_MSG(state(next, b.store) == "stock failed", "cut %d: %s", int(cut), state(next, b.store).c_str());
+        const Ran alone = run(next, b.store);
+        CHECK_MSG(alone.result == Result::NoConsent && next.asked() == 0, "cut %d", int(cut));
+        const Ran asked = run(next, b.store, true);
+        CHECK_MSG(asked.result == Result::Ready && !b.store.failed(b.id), "cut %d", int(cut));
+
+        // And one that had always gone well, cut short on a day it starts by itself.
+        FakeLeap later;
+        later.cut = cut;
+        killed = false;
+        try { run(later, b.store); } catch (const Killed&) { killed = true; }
+        CHECK_MSG(killed && b.store.failed(b.id), "cut %d, alone", int(cut));
+    }
+}
+
+TEST(leaptool_nothing_is_written_when_a_failure_could_not_be_kept) {
+    Bench b;
+    CHECK(b.store.accept(b.id, "0.4.1"));
+    fs::create_directories(b.kept(L"failed.txt"));       // no file can be written under that name
+    FakeLeap leap;
+    leap.after = {{8, Seen::Loader}};
+    const Ran ran = run(leap, b.store, true);
+    CHECK(ran.result == Result::Refused && int(ran.result) == 2);
+    CHECK_MSG(starts(ran.last, "refused: "), "%s", ran.last.c_str());
+    CHECK(leap.asked() == 0);
+}
+
+TEST(leaptool_checks_only_leaves_the_suspension_as_it_is) {
+    Bench b;
+    FakeLeap leap;
+    CHECK(run(leap, b.store, true, true).result == Result::Ready && !b.store.failed(b.id));
+    b.store.fail(b.id, "an earlier try");
+    CHECK(run(leap, b.store, true, true).result == Result::Ready && b.store.failed(b.id));
+    CHECK(leap.writes() == 0);
+}
+
+// The write and the switch both ask this of the device they have just opened.
+TEST(leaptool_only_the_leap_whose_registers_were_kept_is_the_one) {
+    const Registers kept = registers_of(1);
+    CHECK(!not_the_one(kept, kept));
+    const char* const why = not_the_one(registers_of(2), kept);     // another Leap, of the very same firmware
+    CHECK(supported(registers_of(2)) && why && has(why, "not this Leap's"));
+    for (size_t i = 0; i < kept.bytes.size(); ++i) {
+        Registers here = kept;
+        here.bytes[i] ^= 0x10;
+        CHECK_MSG(not_the_one(here, kept), "register %d", int(0x60 + i));
+    }
+    Registers other = kept;
+    other.bytes[3] = 0x01;
+    CHECK(has(not_the_one(other, other), "1.7.0"));                 // nor one this was not proven on
 }
 
 TEST(leaptool_a_refused_switch_is_a_failure) {

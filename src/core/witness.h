@@ -3,10 +3,14 @@
 // contours. The answer is relative, so it holds in the dark and in fog.
 #pragma once
 #include "core/probe_grid.h"
+#include <algorithm>
 #include <array>
 
 namespace sj3d {
-enum class WitnessVerdict { Neutral, Agree, Against };
+// Along: the contours all run one way, a street of horizontal lines for one.
+// The depth leads its copies moved across them and every upside-down one.
+// Moved along them it fits as well, and no picture of that scene can say more.
+enum class WitnessVerdict { Neutral, Agree, Against, Along };
 
 struct WitnessReading {
     WitnessVerdict verdict=WitnessVerdict::Neutral;
@@ -24,18 +28,25 @@ inline WitnessReading read_witnesses(const GridComparison& c) {
     const auto consider=[&](float value,const char* name) {
         if(value>r.rival) { r.rival=value; r.winner=name; }
     };
+    float flipped=0;
     for(int k=GridComparison::Centre;k<GridComparison::UpLeft;++k) {
         if(k!=GridComparison::Centre) consider(c.at[k].relative[0],names[k]);
         consider(c.at[k].relative[1],"flipped");
+        flipped=std::max(flipped,c.at[k].relative[1]);
     }
     if(r.edges<100) return r;
+    const auto moved=[&](int a,int b) { return std::max(c.at[a].relative[0],c.at[b].relative[0]); };
+    const float across=std::min(moved(GridComparison::Left,GridComparison::Right),
+                                moved(GridComparison::Up,GridComparison::Down));
     if(r.centre>=least && r.centre>=lead*r.rival) r.verdict=WitnessVerdict::Agree;
     else if(r.rival>=least && r.rival>=lead*r.centre) r.verdict=WitnessVerdict::Against;
+    else if(r.centre>=least && r.centre>=lead*flipped && r.centre>=lead*across) r.verdict=WitnessVerdict::Along;
     return r;
 }
 
 // Five agreements among the last eight readings open the way, one renews it,
-// three contradictions among the last four close it. Times are in ms.
+// three contradictions among the last four close it. Contours that all run
+// one way renew it too, and never open it. Times are in ms.
 class WitnessVotes {
 public:
     static constexpr double hold_ms=1800.,window_ms=3000.;
@@ -47,6 +58,7 @@ public:
         used_=std::min(used_+1,unsigned(votes_.size()));
         if(against()>=3) until_=now;
         else if(verdict==WitnessVerdict::Agree && (open(now) || agreements(now)>=needed)) until_=now+hold_ms;
+        else if(verdict==WitnessVerdict::Along && open(now)) until_=now+hold_ms;
     }
     bool open(double now) const { return used_ && now>=votes_[0].at && now<until_; }
     double until() const { return until_; }

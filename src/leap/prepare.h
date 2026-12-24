@@ -3,7 +3,8 @@
 // A stock Leap Motion is opened as a camera and its registers read twice and kept; with the player's agreement for
 // this device and this image, the image is written to its free slot and the device asked to start from it; then the
 // loader must appear and tell that it took its own mark off. Anything else is told, and a failure suspends the
-// preparations of that device until the player asks again.
+// preparations of that device until the player asks again. So does a preparation that never ended: the suspension is
+// put down before the first write and lifted once the loader has answered.
 #pragma once
 
 #include <string>

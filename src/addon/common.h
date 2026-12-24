@@ -9,6 +9,7 @@
 #include <reshade.hpp>
 
 #include "addon/capture_policy.h"
+#include "bridge/own_views.h"
 #include "bridge/producer_base.h"
 #include "core/color_space.h"
 
@@ -30,6 +31,15 @@ std::string program_name();
 bool own_views_mode();
 // The engine wants the steps of a picture looked at (StepTrace). Said once.
 bool own_views_steps();
+// How far apart the eyes are for what the player holds, for 1 as the scene's; and how
+// many meshes are drawn so, told to the engine.
+float own_views_weapon(int meshes);
+// The room the game gave its last view, and the size that view was given in it.
+struct ViewRoom { ViewSize room, given; };
+ViewRoom own_views_room();
+// For the engine: ViewsBlock::filled.
+void own_views_filled(int width, int height);
+void own_views_copied(int width, int height);       // ViewsBlock::copied
 
 ColorSpace color_space_of(reshade::api::swapchain* chain,uint32_t* raw=nullptr);
 

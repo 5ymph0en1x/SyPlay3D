@@ -47,7 +47,7 @@ int main(int argc, char** argv) try {
         hud.sight_y = profile.sight_y.value_or(hud.sight_y);
         hud.curve_x = profile.curve_x.value_or(hud.curve_x);
         hud.curve_y = profile.curve_y.value_or(hud.curve_y);
-        hud.markers = profile.objective_markers.value_or(0.0f) > 0.5f;
+        hud.markers = markers_wanted(profile);
         layers={profile.depth_flip_y.value_or(0)>.5f,profile.hud_linear.value_or(0)>.5f};
         s.follow = profile.follow.value_or(0.0f) > 0.5f;
         hdr.white = profile.hdr_white.value_or(hdr.white);
@@ -70,6 +70,9 @@ int main(int argc, char** argv) try {
     const bool raw_layers = args.flag("--raw-layers");
     const char* mask = args.value("--hud-mask");
     if (args.flag("--no-markers")) hud.markers = false;
+    // One picture has no motion to tell a marker from the interface by: with this, every
+    // small island goes on what it covers, as it would once it had been seen to move.
+    hud.at_once = args.flag("--bubbles");
     const double own_from = args.number("--own-from", -1), own_to = args.number("--own-to", 1);
     const auto files = args.rest();
     if (files.size() != 2) {
@@ -77,7 +80,7 @@ int main(int argc, char** argv) try {
                      "sj3d_still <capture.sj3d> <picture.png> [--signal fp720|fp1080|"
                      "tab1080|sbs1080|fsbs|anaglyph]\n           [--relief 0.015] "
                      "[--convergence 0.025] [--follow] [--fixed-plane] [--hard-cut] [--fixed-point] [--warp]\n"
-                     "           [--game Prey | --autocalibrate Prey] [--hud-depth 0] [--hud-in-relief] [--hud-mask file.png] [--raw-layers] [--no-markers] [--own-from 0.88 "
+                     "           [--game Prey | --autocalibrate Prey] [--hud-depth 0] [--hud-in-relief] [--hud-mask file.png] [--raw-layers] [--bubbles] [--no-markers] [--own-from 0.88 "
                      "--own-to 1]\n");
         return 2;
     }
@@ -127,6 +130,32 @@ int main(int argc, char** argv) try {
     if (apart)
         interface_layer.render(gpu.ctx.Get(), whole, clean, relief,
                                hud, 0.0f);
+    if (auto* records = apart ? interface_layer.markers() : nullptr) {
+        // Where each small island is, and how far it was moved: the disparity between the
+        // eyes, in pixels of this picture.
+        D3D11_BUFFER_DESC d = {};
+        records->GetDesc(&d);
+        d.Usage = D3D11_USAGE_STAGING;
+        d.BindFlags = d.MiscFlags = 0;
+        d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        ComPtr<ID3D11Buffer> copy;
+        check(gpu.device->CreateBuffer(&d, nullptr, &copy), "bubbles");
+        gpu.ctx->CopyResource(copy.Get(), records);
+        D3D11_MAPPED_SUBRESOURCE map = {};
+        check(gpu.ctx->Map(copy.Get(), 0, D3D11_MAP_READ, 0, &map), "bubbles");
+        const auto* m = static_cast<const Marker*>(map.pData);
+        int carried = 0, left = 0;
+        for (UINT i = 0; i < InterfaceMarkers::kMarkers; ++i)
+            if (m[i].group) ++(m[i].moving && m[i].edge >= 0.05f ? carried : left);    // as the engine counts
+        std::printf("bubbles: %d in the scene, %d on the sheet%s\n", carried, left,
+                    carried || hud.at_once ? "" : " (one picture shows no motion: --bubbles)");
+        for (UINT i = 0; i < InterfaceMarkers::kMarkers; ++i)
+            if (m[i].group && m[i].moving)
+                std::printf("  at %.0f,%.0f (%.0f x %.0f): %+.1f px, weight %.3f\n", m[i].x, m[i].y,
+                            m[i].box[2] - m[i].box[0], m[i].box[3] - m[i].box[1], m[i].disparity,
+                            m[i].shown * m[i].edge);
+        gpu.ctx->Unmap(copy.Get(), 0);
+    }
     if (mask) {
         if (!embedded && !apart) {
             std::fprintf(stderr,"HUD disabled. No mask available.\n");

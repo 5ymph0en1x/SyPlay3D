@@ -18,12 +18,13 @@ namespace fake_stereo {
 struct Device {
     char before[0x10] = {};
     float field = 90.0f, above = 0.47f, lean = 0.2f;   // +10h, +14h, +18h
-    char between[8] = {};
+    int32_t views_clang = 2;                           // +1Ch: the same, by Clang
+    char between[4] = {};
     int32_t views = 2;                                 // +24h: read by the rectangle's
     char after[0x100 - 0x28] = {};
     float offset = 0.032f;                             // +100h: read by the position's
 };
-static_assert(offsetof(Device, views) == 0x24 && offsetof(Device, offset) == 0x100);
+static_assert(offsetof(Device, views_clang) == 0x1C && offsetof(Device, views) == 0x24 && offsetof(Device, offset) == 0x100);
 
 #pragma section(".sjfake", execute, read)
 
@@ -95,7 +96,8 @@ __declspec(allocate(".sjfake")) extern const uint8_t kShortFraming[0x100] = {
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0x35, 0xFA, 0x0E, 0x3C, 0xC3};
 
-// Where a view stands: the world's scale times the project's offset, left or right.
+// Where a view stands: the place it is given, moved left or right (along y: this camera
+// looks along x until it turns) by the world's scale times the project's offset.
 __declspec(allocate(".sjfake")) extern const uint8_t kPosition[0x180] = {
     0x48, 0x8B, 0xC4,                                  // mov rax,rsp
     0x57,                                              // push rdi
@@ -106,18 +108,77 @@ __declspec(allocate(".sjfake")) extern const uint8_t kPosition[0x180] = {
     0x48, 0x8B, 0xC1,                                  // mov rax,rcx
     0xF3, 0x0F, 0x59, 0xB0, 0x00, 0x01, 0x00, 0x00,    // mulss xmm6,[rax+100h]
     0x83, 0xFF, 0xFF,                                  // cmp edi,-1
-    0x74, 0x1C,                                        // je out
+    0x74, 0x26,                                        // je out
     0x40, 0xF6, 0xC7, 0x01,                            // test dil,1
     0x75, 0x0A,                                        // jne store
     0x0F, 0x57, 0xC0, 0xF3, 0x0F, 0x5C, 0xC6,          // xorps xmm0,xmm0 / subss xmm0,xmm6
     0x0F, 0x28, 0xF0,                                  // movaps xmm6,xmm0
     0x48, 0x8B, 0x94, 0x24, 0x80, 0, 0, 0,             // store: mov rdx,[rsp+80h]
-    0xF3, 0x0F, 0x11, 0x32,                            // movss [rdx],xmm6
+    0xF3, 0x0F, 0x5A, 0xC6,                            // cvtss2sd xmm0,xmm6
+    0xF2, 0x0F, 0x58, 0x42, 0x08,                      // addsd xmm0,[rdx+8]
+    0xF2, 0x0F, 0x11, 0x42, 0x08,                      // movsd [rdx+8],xmm0
     0x0F, 0x28, 0x74, 0x24, 0x20,                      // out: movaps xmm6,[rsp+20h]
     0x48, 0x83, 0xC4, 0x50, 0x5F, 0xC3};               // add rsp,50h / pop rdi / ret
 
+// The same three as Clang builds them (S.T.A.L.K.E.R. 2). A program holds those of one
+// compiler: these are data here, for the tests to lay out a program with.
+constexpr uint8_t kRectangleClang[] = {
+    0x56, 0x57, 0x41, 0x89, 0xD2, 0x4C, 0x8B, 0x5C, 0x24, 0x38, 0x41, 0xD1, 0x2B, 0x48, 0x8B, 0x74,
+    0x24, 0x40, 0x8B, 0x06, 0x8B, 0x49, 0x1C, 0x89, 0xCF, 0xC1, 0xEF, 0x1F, 0x01, 0xCF, 0xD1, 0xFF,
+    0x31, 0xD2, 0xF7, 0xF7, 0x89, 0x06, 0x44, 0x89, 0xD0, 0xC1, 0xE8, 0x1F, 0x44, 0x01, 0xD0, 0x89,
+    0xC1, 0x83, 0xE1, 0xFE, 0x41, 0x29, 0xCA, 0x45, 0x0F, 0xAF, 0x13, 0x45, 0x01, 0x10, 0xD1, 0xF8,
+    0x0F, 0xAF, 0x06, 0x41, 0x01, 0x01, 0x5F, 0x5E, 0xC3};
+constexpr uint8_t kShortFramingClang[0x100] = {
+    0x56, 0x57,                                  // push rsi / push rdi
+    0x48, 0x83, 0xEC, 0x68,                      // sub rsp,68h
+    0x44, 0x0F, 0x29, 0x4C, 0x24, 0x50,          // four registers kept
+    0x44, 0x0F, 0x29, 0x44, 0x24, 0x40,
+    0x0F, 0x29, 0x7C, 0x24, 0x30, 0x0F, 0x29, 0x74, 0x24, 0x20,
+    0xF3, 0x0F, 0x10, 0x71, 0x10,                // movss xmm6,[rcx+10h]
+    0xF3, 0x0F, 0x59, 0x35, 0xB7, 0, 0, 0,       // mulss xmm6,[+E0h]
+    0x48, 0x89, 0xD6, 0x48, 0x89, 0xD7,          // mov rsi,rdx / mov rdi,rdx
+    0x31, 0xC0, 0xB9, 0x10, 0, 0, 0,             // xor eax,eax / mov ecx,16
+    0xF3, 0x48, 0xAB,                            // rep stosq
+    0x48, 0xB9, 0, 0, 0, 0, 0, 0, 0xF0, 0x3F,    // mov rcx,1.0
+    0x48, 0x89, 0x0E,                            // across
+    0x48, 0x89, 0x4E, 0x28,                      // up and down
+    0x48, 0x89, 0x4E, 0x58,                      // the 1 of a projection
+    0x48, 0xB9, 0, 0, 0, 0, 0, 0, 0x24, 0x40,    // mov rcx,10.0
+    0x48, 0x89, 0x4E, 0x70,                      // the near plane
+    0x48, 0x89, 0xF0,                            // mov rax,rsi
+    0x0F, 0x28, 0x74, 0x24, 0x20, 0x0F, 0x28, 0x7C, 0x24, 0x30,
+    0x44, 0x0F, 0x28, 0x44, 0x24, 0x40, 0x44, 0x0F, 0x28, 0x4C, 0x24, 0x50,
+    0x48, 0x83, 0xC4, 0x68, 0x5F, 0x5E, 0xC3};   // add rsp,68h / pop rdi / pop rsi / ret
+constexpr uint8_t kPositionClang[0x180] = {
+    0x41, 0x56, 0x56, 0x57, 0x53,                      // push r14 / rsi / rdi / rbx
+    0x48, 0x81, 0xEC, 0xA8, 0, 0, 0,                   // sub rsp,0A8h
+    0x44, 0x0F, 0x29, 0x94, 0x24, 0x90, 0, 0, 0,       // five registers kept
+    0x66, 0x44, 0x0F, 0x29, 0x8C, 0x24, 0x80, 0, 0, 0,
+    0x44, 0x0F, 0x29, 0x44, 0x24, 0x70,
+    0x0F, 0x29, 0x7C, 0x24, 0x60, 0x0F, 0x29, 0x74, 0x24, 0x50,
+    0x0F, 0x28, 0xF3,                                  // movaps xmm6,xmm3
+    0x4C, 0x89, 0xC6, 0x89, 0xD7, 0x48, 0x89, 0xCB,    // mov rsi,r8 / mov edi,edx / mov rbx,rcx
+    0x48, 0x89, 0xC8,                                  // mov rax,rcx
+    0xF3, 0x0F, 0x59, 0xB0, 0x00, 0x01, 0x00, 0x00,    // mulss xmm6,[rax+100h]
+    0x83, 0xFF, 0xFF,                                  // cmp edi,-1
+    0x74, 0x26,                                        // je out
+    0x40, 0xF6, 0xC7, 0x01,                            // test dil,1
+    0x75, 0x0A,                                        // jne store
+    0x0F, 0x57, 0xC0, 0xF3, 0x0F, 0x5C, 0xC6,          // xorps xmm0,xmm0 / subss xmm0,xmm6
+    0x0F, 0x28, 0xF0,                                  // movaps xmm6,xmm0
+    0x48, 0x8B, 0x94, 0x24, 0xF0, 0, 0, 0,             // store: mov rdx,[rsp+0F0h]
+    0xF3, 0x0F, 0x5A, 0xC6,                            // cvtss2sd xmm0,xmm6
+    0xF2, 0x0F, 0x58, 0x42, 0x08,                      // addsd xmm0,[rdx+8]
+    0xF2, 0x0F, 0x11, 0x42, 0x08,                      // movsd [rdx+8],xmm0
+    0x0F, 0x28, 0x74, 0x24, 0x50, 0x0F, 0x28, 0x7C, 0x24, 0x60,   // out: and given back
+    0x44, 0x0F, 0x28, 0x44, 0x24, 0x70,
+    0x44, 0x0F, 0x28, 0x8C, 0x24, 0x80, 0, 0, 0,
+    0x44, 0x0F, 0x28, 0x94, 0x24, 0x90, 0, 0, 0,
+    0x48, 0x81, 0xC4, 0xA8, 0, 0, 0,                   // add rsp,0A8h
+    0x5B, 0x5F, 0x5E, 0x41, 0x5E, 0xC3};               // pop rbx / rdi / rsi / r14 / ret
+
 using Rectangle = void (*)(void*, int32_t, int32_t*, int32_t*, uint32_t*, uint32_t*);
-using Position = void (*)(void*, int32_t, void*, float, float*);
+using Position = void (*)(void*, int32_t, void*, float, double*);
 using Framing = double* (*)(void*, double*, int32_t);
 
 // Read again each time: another module may have changed it.
@@ -149,7 +210,7 @@ inline int taken_and_right(const void* const* table, bool long_form, double shap
         return 35;
     if (std::fabs(m[5] - shape / reach) > 1e-6) return 36;
     if (framing(&device, m, 1) != m || std::fabs(m[8] - 0.02) > 1e-6) return 37;
-    if (b.known != (sj3d::kKnownRectangle | sj3d::kKnownFraming | sj3d::kKnownSpacing |
+    if ((b.known & ~sj3d::kKnownFill) != (sj3d::kKnownRectangle | sj3d::kKnownFraming | sj3d::kKnownSpacing |
                     (long_form ? 0 : sj3d::kKnownShort)))
         return 50;
     // A view's room, then the size the engine asks for, then all its room again.
@@ -172,15 +233,17 @@ inline int taken_and_right(const void* const* table, bool long_form, double shap
     if (!place(0, x, w, h) || w != 320 || h != 360 || b.given_width != 320) return 55;
     // Where it stands: the game's own number to the last bit, then half as far apart.
     const float own = 100.0f * device.offset;
-    float at = 0;
-    position(&device, 0, nullptr, 100.0f, &at);
-    if (at != -own || sj3d::views_float(b.spacing) != 1.0f) return 56;
+    double at[3] = {};
+    position(&device, 0, nullptr, 100.0f, at);
+    if (at[1] != -own || at[0] != 0 || at[2] != 0 || sj3d::views_float(b.spacing) != 1.0f) return 56;
     sj3d::views_float(b.spacing_wanted, 0.5f);
-    position(&device, 1, nullptr, 100.0f, &at);
-    if (std::fabs(at - own * 0.5f) > 1e-6f || sj3d::views_float(b.spacing) != 0.5f) return 57;
+    at[1] = 0;
+    position(&device, 1, nullptr, 100.0f, at);
+    if (std::fabs(at[1] - own * 0.5f) > 1e-6f || sj3d::views_float(b.spacing) != 0.5f) return 57;
     sj3d::views_float(b.spacing_wanted, 1.0f);
-    position(&device, 1, nullptr, 100.0f, &at);
-    if (at != own) return 58;
+    at[1] = 0;
+    position(&device, 1, nullptr, 100.0f, at);
+    if (at[1] != own) return 58;
     return 0;
 }
 

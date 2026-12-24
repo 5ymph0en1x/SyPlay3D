@@ -1,4 +1,4 @@
-# Building SyPlay3D 0.6.0 on Windows
+# Building SyPlay3D 0.7.0 on Windows
 
 [Player setup](../README.md#quick-start) · [Architecture](ARCHITECTURE.md) · [Contributing](../CONTRIBUTING.md)
 
@@ -143,18 +143,18 @@ pwsh -NoProfile -File .\tools\same_pictures.ps1 -Reference <folder of the earlie
 
 ```powershell
 pwsh -NoProfile -File .\tools\package.ps1
-Get-FileHash ..\SyPlay3D-Releases\0.6.0\SyPlay3D-0.6.0-win64.zip -Algorithm SHA256
+Get-FileHash ..\SyPlay3D-Releases\0.7.0\SyPlay3D-0.7.0-win64.zip -Algorithm SHA256
 ```
 
 The script builds Release, validates the launcher version, checks both official profiles against [their manifest](../profiles/official.txt), extracts the ZIP into a fresh path with spaces and non-ASCII characters, compares hashes and tests the extracted program. The only application at the top level is `SyPlay3D.exe`. Keep `README.txt`, `SHUTTER.md` and the notices alongside it. The renderer, test scene, calibration program, decision replay, adapters, profiles and shaders live under `runtime`. SDK installations, games, test programs, personal settings and recorded frames stay out.
 
-By default the script writes to `..\SyPlay3D-Releases\0.6.0\`, beside the checkout. Use `-Destination` to select another directory. Launcher previews remain in the temporary validation tree under `build`.
+By default the script writes to `..\SyPlay3D-Releases\0.7.0\`, beside the checkout. Use `-Destination` to select another directory. Launcher previews remain in the temporary validation tree under `build`.
 
 | Output | Use on GitHub Releases |
 | --- | --- |
-| `SyPlay3D-0.6.0-win64.zip` | Attach the tested Windows package. |
-| `SyPlay3D-0.6.0-win64.zip.sha256` | Attach the matching checksum. |
-| `SyPlay3D-0.6.0.md` | Paste the contents into the release description. |
+| `SyPlay3D-0.7.0-win64.zip` | Attach the tested Windows package. |
+| `SyPlay3D-0.7.0-win64.zip.sha256` | Attach the matching checksum. |
+| `SyPlay3D-0.7.0.md` | Paste the contents into the release description. |
 
 Keep the version section in [CHANGELOG.md](../CHANGELOG.md) self-contained. Packaging copies that section into the description and appends the archive’s SHA-256. Regenerate all three files together if the package changes. The script does not create a tag or publish a release.
 
@@ -214,19 +214,12 @@ The ZIP includes `runtime\sj3d_decisions.exe`. Supply one or more local engine l
 
 Exit codes are 0 for a clean comparison, 1 for no probes and 2 for invalid input, lost measurements or I/O errors. An old log without scores cannot measure the effect of this change. See [the decision contract](ARCHITECTURE.md#replaying-a-decision) before interpreting results.
 
-### Replay your own marker captures
+### Look at the markers of your own captures
 
-For a local regression set, put a text manifest next to 2560 × 1440 Cyberpunk captures with a separate HUD layer. Each line contains a file name without spaces followed by the expected centre of the icon in the original UI layer. Use `0 0` for an image with no in-scene marker. The following entries are illustrative.
-
-```text
-street.sj3d 1250 620
-menu.sj3d 0 0
-```
+A capture with a separate HUD layer can be rendered as the engine would, with what the game pins on its world laid on what it covers. One picture shows no motion, so `--bubbles` takes every small island for a marker at once.
 
 ```powershell
-$env:SJ3D_MARKER_REPLAY = (Resolve-Path .\captures\markers.txt).Path
-try { .\build\Release\sj3d_tests.exe --warp markers_replay }
-finally { Remove-Item Env:\SJ3D_MARKER_REPLAY }
+.\build\Release\sj3d_still.exe .\captures\street.sj3d .\street.png --game Cyberpunk2077 --signal fsbs --bubbles
 ```
 
-Use examples with a single isolated yellow objective or no objective. The replay check looks for stray HUD pixels in the marker region. Unrelated overlay text in this region can affect the result.
+It prints one line for each island: where it is, its size, the disparity it was given in pixels of the capture (positive in front of the screen) and its weight, which is 0 at the border of the picture and on a shade of the interface. `--no-markers` renders the same capture with everything on one sheet.

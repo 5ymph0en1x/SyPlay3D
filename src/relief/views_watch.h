@@ -67,7 +67,8 @@ private:
 // sharp, for half the work. Whether a game follows is not known beforehand: it is asked,
 // the picture is looked at, and it is kept or given back. Only while the interface comes
 // apart: painted in the picture, it covers the whole window, and smaller views would
-// show a corner of it.
+// show a corner of it. Taken back from the picture (no HDR), it does only if the capture
+// copied the views again into the rest of the window: it says so, and that is the proof.
 class ExactEyes {
 public:
     enum class Step { waiting, asked, proving, kept, back, refused };
@@ -75,9 +76,13 @@ public:
         double now_ms = 0;
         bool can = false;        // wanted, and the capture is able to
         bool apart = false;      // the interface came apart from this picture
+        bool lifted = false;     // by being taken back from it
         bool drawn = false;      // the game draws views at the moment, see NoViews
         ViewSize eye;            // of the output
         ViewSize room, given;    // as the capture tells them
+        ViewSize filled;         // the views it copied again beside themselves; 0: none
+        ViewSize copied;         // the views as the game copies them into its picture: the
+                                 // surest word on their size, day or night; 0: it does not
     };
     // True when the step has changed.
     bool picture(const Picture& p);
@@ -101,21 +106,32 @@ public:
     static constexpr int kArriving = 8;        // pictures between a size and its picture
     static constexpr double kPatienceMs = 1200;
     static constexpr int kTries = 3;
+    static constexpr int kUntold = 600;        // pictures without a copy, a loading one's for
+                                               // instance, before the picture is asked instead
     static constexpr double kStayMs = 10000;   // kept for less is a short stay
     static constexpr int kShortStays = 5;      // so many in a row: not asked again
+    static constexpr int kFalls = 3;           // the views seen larger than asked, so many times
+    static constexpr double kLongStayMs = 60000;   // each less than this after being kept
 
 private:
     void leave_for_now(double now_ms);
     bool go(Step step, double now_ms);
     void leave(const char* why, bool for_good, double now_ms);
+    void leave_fallen();
 
     Step step_ = Step::waiting;
-    ViewSize ask_{};
+    ViewSize ask_{}, room_{};                  // and the room it was asked in
     float used_[2] = {1, 1};
     double since_ms_ = 0, now_ms_ = 0;         // when the step began; the last picture
     double apart_ms_ = -1, lost_ms_ = -1;      // since when
-    int arrived_ = 0, good_ = 0, bad_ = 0, tries_ = 0, short_ = 0;
+    int arrived_ = 0, good_ = 0, bad_ = 0, tries_ = 0, short_ = 0, falls_ = 0;
+    int full_ = 0;                             // pictures in a row whose views were copied whole
     bool proven_ = false, for_good_ = false;
+    bool lifted_ = false, filled_ = false;     // the last interface; the last picture
+    int untold_ = kUntold;                     // pictures since the game's own copies told
+    bool follows_ = false;                     // they are as asked
+    bool unread_ = false;                      // a try ended in the dark: not another before
+                                               // the picture can tell
     const char* why_ = "";
 };
 

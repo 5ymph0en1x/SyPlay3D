@@ -66,7 +66,8 @@ namespace SyPlay {
                     // Whatever is said above it, the large button stays where it is, and nothing is cut.
                     var hero=Place(Named<FrameworkElement>(launcher,"HeroPane"),root);
                     var button=Place(Named<FrameworkElement>(launcher,Shown(launcher,"Play")?"Play":"Fix"),root);
-                    var state=Place(Named<FrameworkElement>(launcher,"State"),root);
+                    var state=Place(Named<FrameworkElement>(launcher,"StateLine"),root);
+                    Expect(Said(Named<TextBlock>(launcher,"StateLine"))==Named<TextBlock>(launcher,"State").Text,"the state line, whole and as it is read aloud, "+name);
                     double bottom=Math.Max(300,Math.Min(440,Math.Min(width*.283,height*.42)))-14;
                     Expect(root.ActualWidth==width && root.ActualHeight==height,"the window keeps its size, "+name);
                     Expect(Math.Abs(hero.Height-bottom-14)<1 && Math.Abs(button.Bottom-bottom)<=1 && Math.Abs(button.Left-28)<=1,"the large button never moves: "+button+", "+name);
@@ -74,14 +75,62 @@ namespace SyPlay {
                     var daily=Place(Named<FrameworkElement>(launcher,"DailyPane"),root);
                     Expect(state.Right<=daily.Left && Math.Abs(daily.Bottom-bottom)<=1,"and beside the daily settings, "+name);
                 }
-                foreach(var words in Inside<TextBlock>(root).Where(b=>b.Text!="" && b.ActualWidth>0 && Upward(b).OfType<UIElement>().All(u=>u.Visibility==Visibility.Visible) && !Upward(b).Any(u=>u is Button)))
-                    Expect(!Dark(words.Foreground,100),"light words on a dark window: "+words.Text+", "+name);
+                Readable(host,name);
                 var bitmap=new RenderTargetBitmap((int)Math.Ceiling(host.ActualWidth),(int)Math.Ceiling(host.ActualHeight),96,96,PixelFormats.Pbgra32);
                 bitmap.Render(host);
                 var encoder=new PngBitmapEncoder();
                 encoder.Frames.Add(BitmapFrame.Create(bitmap));
                 using(var file=File.Create(path)) encoder.Save(file);
             },width,height);
+        }
+        // The words of a text in one piece or in several.
+        static string Said(TextBlock text) {
+            return text.Text!="" ? text.Text : String.Join("",text.Inlines.OfType<System.Windows.Documents.Run>().Select(r=>r.Text));
+        }
+        static readonly double[] Linear=Enumerable.Range(0,256).Select(i=>i/255.0).Select(c=>c<=.04045 ? c/12.92 : Math.Pow((c+.055)/1.055,2.4)).ToArray();
+        static double Light(byte r,byte g,byte b) { return .2126*Linear[r]+.7152*Linear[g]+.0722*Linear[b]; }
+        // Every word against the worst of what is really behind it: the page drawn without its words (WCAG 2, level AAA for
+        // small text). What cannot be used at the moment is faint on purpose.
+        static void Readable(FrameworkElement host,string name) {
+            var all=new Rect(0,0,host.ActualWidth,host.ActualHeight);
+            var seen=new List<KeyValuePair<TextBlock,Rect>>();
+            foreach(var words in Inside<TextBlock>(host).Where(b=>Said(b).Trim()!="" && b.ActualWidth>0 && b.IsEnabled &&
+                    Upward(b).OfType<UIElement>().All(u=>u.Visibility==Visibility.Visible && u.Opacity>.95))) {
+                // The title of a drawn cover, under the picture that took its place.
+                var cover=words.DataContext as Game;
+                if(cover!=null && cover.Cover!=null && words.Text==cover.Title && Upward(words).OfType<ListBoxItem>().Any()) continue;
+                var place=Place(words,host);
+                place.Intersect(all);
+                foreach(var view in Upward(words).OfType<ScrollContentPresenter>()) place.Intersect(Place(view,host));
+                if(!place.IsEmpty && place.Width>=2 && place.Height>=2) seen.Add(new KeyValuePair<TextBlock,Rect>(words,place));
+            }
+            var hidden=seen.Select(s=>s.Key).ToDictionary(b=>b,b=>b.ReadLocalValue(UIElement.OpacityProperty));
+            foreach(var words in hidden.Keys) words.Opacity=0;
+            int wide=(int)Math.Ceiling(host.ActualWidth),high=(int)Math.Ceiling(host.ActualHeight);
+            var bitmap=new RenderTargetBitmap(wide,high,96,96,PixelFormats.Pbgra32);
+            host.UpdateLayout();
+            bitmap.Render(host);
+            foreach(var words in hidden) {
+                if(words.Value==DependencyProperty.UnsetValue) words.Key.ClearValue(UIElement.OpacityProperty);
+                else words.Key.SetValue(UIElement.OpacityProperty,words.Value);
+            }
+            var pixels=new byte[wide*high*4];
+            bitmap.CopyPixels(pixels,wide*4,0);
+            foreach(var words in seen) {
+                var inks=words.Key.Inlines.Select(i=>i.Foreground).Concat(new[]{words.Key.Foreground}).OfType<SolidColorBrush>().Select(b=>b.Color).Distinct().ToList();
+                if(inks.Count==0) continue;
+                double lightest=0,darkest=1;
+                for(int y=(int)words.Value.Top;y<Math.Min(high,(int)words.Value.Bottom);y+=2)
+                    for(int x=(int)words.Value.Left;x<Math.Min(wide,(int)words.Value.Right);x+=2) {
+                        int at=(y*wide+x)*4;
+                        double paper=Light(pixels[at+2],pixels[at+1],pixels[at]);
+                        lightest=Math.Max(lightest,paper);
+                        darkest=Math.Min(darkest,paper);
+                    }
+                double worst=inks.Select(c=>Light(c.R,c.G,c.B)).Min(ink=>ink>=lightest ? (ink+.05)/(lightest+.05) : ink<=darkest ? (darkest+.05)/(ink+.05) : 1);
+                string said=worst.ToString("00.0",System.Globalization.CultureInfo.InvariantCulture)+" "+inks[0]+" "+name+": "+Said(words.Key).Split('\n')[0];
+                Expect(worst>=7,"seven to one at least between a word and what is behind it: "+said);
+            }
         }
         static void TestSession(bool withSource,bool cancel=false) {
             if(Process.GetProcessesByName("sj3d_engine").Length>0 ||
@@ -140,7 +189,8 @@ namespace SyPlay {
             int exit=-1;
             Process source=null;
             var session=new Session(Dispatcher.CurrentDispatcher,arguments,()=>{
-                source=Process.Start(AppFiles.Hidden(AppFiles.Source,"--warp --size 480x270 --fps 15 --hud --seconds 5"));
+                // The software card may take four seconds to join: another program at work must not end the test.
+                source=Process.Start(AppFiles.Hidden(AppFiles.Source,"--warp --size 480x270 --fps 15 --hud --seconds 8"));
             },phase=>{
                 if(phase=="connected") connected=true;
                 if(phase=="katanga") katanga=true;
@@ -446,6 +496,17 @@ namespace SyPlay {
                    "recognise profiled connection");
             Expect(read(connected+"2026-12-13 22:29:05  AutoCalibrate C:\\private\\test.ini\n").Recent.Count==0,
                    "report keeps paths private");
+            // The engine started another log between the two stops.
+            string log=Path.Combine(Path.GetTempPath(),"syplay-"+Guid.NewGuid().ToString("N")+".log"), previous=log+".previous";
+            try {
+                Expect(StartupHistory.Read(log,previous,"re9.exe").Stops==0,"no log yet");
+                File.WriteAllText(log,stalled);
+                Expect(StartupHistory.Read(log,previous,"re9.exe").Stops==1,"one log only");
+                File.WriteAllText(previous,String.Concat(Enumerable.Repeat("2026-12-13 22:00:00  Depth route: picture 1\n",20000))+stalled);
+                Expect(StartupHistory.Read(log,previous,"re9.exe").Repeated,"what the last log ends with still counts");
+                File.WriteAllText(log,String.Concat(Enumerable.Repeat("2026-12-13 23:00:00  Depth route: picture 1\n",20000))+stalled);
+                Expect(StartupHistory.Read(log,previous,"re9.exe").Stops==1,"a long log is enough by itself");
+            } finally { File.Delete(log); File.Delete(previous); }
         }
         static bool GlassesVisible(Launcher launcher) {
             return Shown(launcher,"ShutterPane");
@@ -938,7 +999,7 @@ namespace SyPlay {
             string current=Addon.Hash(AppFiles.Plugin);
             Expect(!Addon.Behind(current) && !Addon.Behind(null) && !Addon.Behind(new string('A',64)),"the capture shipped here is the current one");
             foreach(string hash in new[]{Addon.Release030,Addon.LocalSmallPass,Addon.LocalDepth,Addon.Release057,Addon.Release058,Addon.Release0516,
-                    Addon.Release0517,Addon.Release0518,Addon.Release0519,Addon.Release0520})
+                    Addon.Release0517,Addon.Release0518,Addon.Release0519,Addon.Release0520,Addon.Release060,Addon.Release062,Addon.Release063,Addon.Release064,Addon.Release065,Addon.Release066,Addon.Release068,Addon.Release069,Addon.Release0610,Addon.Release0611,Addon.Release0612})
                 Expect(Addon.Behind(hash)==(hash!=current),"behind once it is no longer the one shipped here: "+hash.Substring(0,8));
             Action<string> choosing=route=>{
                 ReliefRoute.Choose(library.Profiles[game.Key],route);
@@ -946,7 +1007,7 @@ namespace SyPlay {
                 Named<ListBox>(launcher,"Games").SelectedItem=game;
             };
             Func<string> state=()=>((TextBlock)launcher.View.FindName("State")).Text;
-            foreach(string env in new[]{"SYPLAY_TEST_0520","SYPLAY_TEST_0519","SYPLAY_TEST_0518","SYPLAY_TEST_0517","SYPLAY_TEST_0516","SYPLAY_TEST_058","SYPLAY_TEST_057","SYPLAY_TEST_056","SYPLAY_TEST_054","SYPLAY_TEST_052","SYPLAY_TEST_051","SYPLAY_TEST_050","SYPLAY_TEST_040","SYPLAY_TEST_030","SYPLAY_TEST_LOCAL_SMALL","SYPLAY_TEST_LOCAL_DEPTH",
+            foreach(string env in new[]{"SYPLAY_TEST_0612","SYPLAY_TEST_0611","SYPLAY_TEST_0610","SYPLAY_TEST_069","SYPLAY_TEST_068","SYPLAY_TEST_066","SYPLAY_TEST_065","SYPLAY_TEST_064","SYPLAY_TEST_063","SYPLAY_TEST_062","SYPLAY_TEST_060","SYPLAY_TEST_0520","SYPLAY_TEST_0519","SYPLAY_TEST_0518","SYPLAY_TEST_0517","SYPLAY_TEST_0516","SYPLAY_TEST_058","SYPLAY_TEST_057","SYPLAY_TEST_056","SYPLAY_TEST_054","SYPLAY_TEST_052","SYPLAY_TEST_051","SYPLAY_TEST_050","SYPLAY_TEST_040","SYPLAY_TEST_030","SYPLAY_TEST_LOCAL_SMALL","SYPLAY_TEST_LOCAL_DEPTH",
                                         "SYPLAY_TEST_PRE_REPORT","SYPLAY_TEST_PRE_CROSS",
                                         "SYPLAY_TEST_PRE_ALIAS","SYPLAY_TEST_PRE_STAMP","SYPLAY_TEST_PRE_STAR",
                                         "SYPLAY_TEST_PRE_INDIRECT","SYPLAY_TEST_PRE_RENAME","SYPLAY_TEST_020",
@@ -967,6 +1028,17 @@ namespace SyPlay {
                 if(String.IsNullOrEmpty(preReport)) continue;
                 bool compatible=env=="SYPLAY_TEST_030" || env=="SYPLAY_TEST_LOCAL_SMALL" || env=="SYPLAY_TEST_LOCAL_DEPTH";
                 string expectedHash=env=="SYPLAY_TEST_057"?Addon.Release057:
+                    env=="SYPLAY_TEST_0612"?Addon.Release0612:
+                    env=="SYPLAY_TEST_0611"?Addon.Release0611:
+                    env=="SYPLAY_TEST_0610"?Addon.Release0610:
+                    env=="SYPLAY_TEST_069"?Addon.Release069:
+                    env=="SYPLAY_TEST_068"?Addon.Release068:
+                    env=="SYPLAY_TEST_066"?Addon.Release066:
+                    env=="SYPLAY_TEST_065"?Addon.Release065:
+                    env=="SYPLAY_TEST_064"?Addon.Release064:
+                    env=="SYPLAY_TEST_063"?Addon.Release063:
+                    env=="SYPLAY_TEST_062"?Addon.Release062:
+                    env=="SYPLAY_TEST_060"?Addon.Release060:
                     env=="SYPLAY_TEST_0520"?Addon.Release0520:
                     env=="SYPLAY_TEST_0519"?Addon.Release0519:
                     env=="SYPLAY_TEST_0518"?Addon.Release0518:
@@ -1358,7 +1430,8 @@ namespace SyPlay {
                 GameIni.Window.Write(views.Window,own,()=>{});
             };
             written();
-            GameIni.Blur.Write(views.Blur,engine,()=>{});
+            GameIni.Together(GameIni.Blur,GameIni.Reflections,GameIni.Refractions).Write(views.Blur,engine,()=>{});
+            views.Reflections=views.Refractions="yes";
             accept=false;
             click("Remove");
             Expect(dialog.Contains("Game.ini") && dialog.Contains("Engine.ini") && GameIni.Window.State(own)==IniState.Conforming &&
@@ -1368,7 +1441,7 @@ namespace SyPlay {
             Expect(Addon.Inspect(unknown.Exe)==Check.MissingReShade,"remove on second game");
             Expect(File.ReadAllText(own)=="[Player]\r\nKeep=1\r\n" && (File.GetAttributes(own)&FileAttributes.ReadOnly)==0 &&
                 views.IniWritten==null && state().StartsWith("3D retirée",StringComparison.Ordinal),"its own Game.ini given back with the 3D");
-            Expect(!File.Exists(engine) && views.Blur.Written==null && views.Blur.Word==null && !views.Wrote,"and no Engine.ini where there was none");
+            Expect(!File.Exists(engine) && views.Blur.Written==null && views.Blur.Word==null && !views.Wrote && views.Reflections==null && views.Refractions==null,"and no Engine.ini where there was none");
             Expect(File.Exists(Launcher.LibraryFile),"and the library says so");
             // Changed since: left as it is, and said. Nothing else of SyPlay3D is needed for it to be given back.
             written();
@@ -1425,7 +1498,7 @@ namespace SyPlay {
             Expect(ProfileCatalog.HasLocal(exe,dir),"learned layer decisions");
             File.WriteAllText(ini,learned);
             launcher.ShowCalibration(CalibrationUpdate.Parse("SYPLAY CALIBRATION SAVED 16 16 16 16 60"));
-            Expect(planet.Detail=="Appris sur ce PC" && planet.Tint!=prey.Tint && planet.Tip.Contains("sur ce PC") &&
+            Expect(planet.Detail=="Appris sur ce PC" && planet.Tip.Contains("sur ce PC") &&
                 Object.Equals(Named<StackPanel>(launcher,"GameLine").ToolTip,planet.Tip) && Named<TextBlock>(launcher,"GameDetail").Text==planet.Detail,"said beside its title immediately after save");
             Expect(Shown(launcher,"LearnedPane") && Named<Button>(launcher,"Retrain").Content.ToString()=="Réentraîner","local action");
             MenuChecks(launcher,preview);
@@ -1643,7 +1716,84 @@ namespace SyPlay {
                 Named<ListBox>(launcher,"Games").ContextMenu.Items.OfType<MenuItem>().Single(m=>m.Header.ToString()=="Remove this cover").RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
                 Expect(bare.Cover==null && bare.Shade!=null,"then it is drawn again");
                 GridChecks(launcher,plain,bare);
+                Signs(scratch,preview,make);
             } finally { Artwork.Caches=caches; Artwork.Web=web; Artwork.Own=own; }
+        }
+        // What the covers say of the 3D in each game, one of every kind, over pictures of every shape.
+        static void Signs(string scratch,bool preview,Func<string,string,Game> make) {
+            string learned=Directory.CreateDirectory(Path.Combine(scratch,"Learned signs")).FullName;
+            var names=new[]{"Bare","Prepared","Learnt","Native","Late native","Late depth","Paused","Older kept"};
+            var games=names.Select(n=>make(n,(700+Array.IndexOf(names,n)).ToString())).ToList();
+            foreach(var g in games) {
+                string own=Path.Combine(g.Root,g.Title+".exe");
+                File.Copy(g.Exe,own,true);
+                g.Exe=own; g.Choices=new List<string>{own};
+            }
+            string now=Addon.Hash(AppFiles.Plugin);
+            Action<int,string> equip=(i,hash)=>{
+                File.WriteAllText(Path.Combine(games[i].Root,Addon.Name),"");
+                File.WriteAllText(Path.Combine(games[i].Root,Addon.Receipt),"SyPlay 3D v2\n"+hash+"\n-\n-");
+            };
+            for(int i=1;i<7;++i) equip(i,i==4 || i==5 ? Addon.Release065 : now);
+            equip(7,Addon.Release030);
+            File.WriteAllText(Path.Combine(games[6].Root,Addon.InactiveRuntime),"");
+            foreach(int i in new[]{2,5,6,7})
+                File.WriteAllText(Path.Combine(learned,games[i].Title+".ini"),"# SyPlay AutoCalibrate v1\n# Frames 16, scenes 16\nconvergence = 0.1035839\nconvergence_follows = 1\n");
+            // The worst large picture there is for the words over it.
+            Put(Path.Combine(scratch,@"librarycache\703\library_hero.jpg"),Picture(1920,620,Colors.White));
+            var lib=new LibrarySettings{Language="fr",Selected=games[3].Key};
+            foreach(int i in new[]{3,4}) {
+                var p=lib.Profiles[games[i].Key]=new Preferences{Game=games[i].Exe,ReviewedExe=games[i].Exe,Language="fr"};
+                ReliefRoute.Choose(p,i==3 ? ReliefRoute.Auto : ReliefRoute.Game);
+                p.Views.Program=ViewsAnswer.Stamp(games[i].Exe);
+                p.Views.Two=true;
+                // Read by an earlier SyPlay3D: what was seen since still holds.
+                p.Views.Answer=new ViewsAnswer{Exe=games[i].Exe,Line="argument=yes rectangle=yes framing=short spacing=yes",By="0.6.0"};
+            }
+            // A square, a wide one, a small one: the player's own pictures come as they are.
+            var shapes=new[]{new Size(600,900),new Size(460,215),new Size(400,400),new Size(60,90)};
+            for(int i=0;i<games.Count;++i) {
+                string file=Path.Combine(scratch,"shape.png");
+                Put(file,Picture((int)shapes[i%4].Width,(int)shapes[i%4].Height,i%2==0 ? Colors.White : Color.FromRgb(120,60,40)));
+                Expect(Artwork.Choose(games[i],file),"a cover of any shape");
+            }
+            Func<Launcher> open=()=>new Launcher(lib,games,true,learnedFolder:learned);
+            var launcher=open();
+            Func<string> all=()=>String.Join("|",games.Select(g=>g.SignText+(g.Waiting ? "*" : "")));
+            Expect(all()=="|3D à essayer|3D|3D native|Mise à jour|3D*||3D","each cover says its own: "+all());
+            Expect(games[3].Detail=="Testé sur ce PC" && games[1].Detail=="Pas encore testé" && games[2].Detail=="Appris sur ce PC","two eyes seen here are a test too");
+            Expect(games[3].Spoken=="Native, Testé sur ce PC, 3D native" && games[5].Spoken=="Late depth, Appris sur ce PC, 3D, Mise à jour du capteur disponible" && games[0].Spoken=="Bare, Pas encore testé","and aloud: "+games[5].Spoken);
+            var picker=Named<ListBox>(launcher,"Games");
+            Host(launcher,(host,root)=>{
+                var faces=Inside<Grid>(picker).Where(f=>f.Name=="Face").Select(f=>Place(f,root)).ToList();
+                Expect(faces.Count==games.Count && faces.All(f=>f.Width==123 && f.Height==185),"whatever its picture's shape, a cover is 123 by 185");
+                foreach(var row in faces.GroupBy(f=>f.Top)) Expect(row.Select(f=>f.Bottom).Distinct().Count()==1,"and the rows are straight");
+                Expect(Inside<ListBoxItem>(picker).All(c=>c.ToolTip==null),"no tip over a cover: the player's wish");
+            });
+            if(preview) RenderPage(launcher,"LibraryTab","launcher-signs-fr.png");
+            Press(launcher,"Lang");
+            Expect(all()=="|3D to try|3D|Native 3D|Update|3D*||3D","in English too: "+all());
+            if(preview) {
+                RenderPage(launcher,"LibraryTab","launcher-signs-en.png");
+                Render(launcher,Path.Combine(AppFiles.Bin,"launcher-signs-small.png"),944,640);
+                Render(launcher,Path.Combine(AppFiles.Bin,"launcher-signs-large.png"),1900,1040);
+            }
+            // The sign follows what is chosen for the game, and the program it was seen in.
+            var kept=lib.Profiles[games[3].Key];
+            ReliefRoute.Choose(kept,ReliefRoute.Depth);
+            open();
+            Expect(games[3].SignText=="3D to try" && games[3].Detail=="Not tested yet","depth chosen instead, and never learned");
+            ReliefRoute.Choose(kept,ReliefRoute.Auto);
+            kept.Views.Program="another";
+            open();
+            Expect(games[3].SignText=="3D to try","the game was updated: to be seen again");
+            kept.Views.Program=ViewsAnswer.Stamp(games[3].Exe);
+            kept.Views.Alone=true;
+            open();
+            Expect(games[3].SignText=="3D to try","held against it: depth");
+            // The first sentence of the state line carries, the rest explains; nothing of it is lost.
+            foreach(var said in new[]{Tuple.Create("Ready to play in 3D",19),Tuple.Create("Ready\nAn update waits. Later.",5),Tuple.Create("Version 6.9.1 is there. Try it.",23),Tuple.Create("",0),Tuple.Create("Wait… then play",5)})
+                Expect(Launcher.FirstSentence(said.Item1)==said.Item2,"first sentence of: "+said.Item1);
         }
         // The covers under the arrows, and what follows the window's size.
         static void GridChecks(Launcher launcher,Game first,Game last) {
@@ -1970,6 +2120,14 @@ namespace SyPlay {
             Expect(!EyeSharpness.Offered(twice,screen),"Exact is not offered before the interface was seen apart");
             twice.Views.Apart=true;
             Expect(EyeSharpness.Offered(twice,screen),"then it is");
+            twice.Views.Apart=false;
+            string known=Path.Combine(scratch,"Known-Win64-Shipping.exe");
+            Fake(known);
+            twice.Game=known;
+            twice.Views.Learn(ViewsAnswer.Read(known,"argument=yes rectangle=no framing=no spacing=no"));
+            Expect(!EyeSharpness.Offered(twice,screen),"nor for a program that has the option and is not recognised");
+            twice.Views.Learn(ViewsAnswer.Read(known,"argument=yes rectangle=yes framing=short spacing=yes"));
+            Expect(EyeSharpness.Offered(twice,screen) && !twice.Views.Apart,"a program that is recognised needs no first session");
             twice.Format="fp720:50";
             Expect(!EyeSharpness.Offered(twice,screen),"unless it gives no more than Light");
             var real=Session.MainScreen();
@@ -2056,6 +2214,7 @@ namespace SyPlay {
             record.Learn(say(possible));
             record.Sharpness=EyeSharpness.Exact; record.Two=record.Apart=true; record.Failed=1; record.GameIni="yes"; record.IniProject="Sample";
             record.Blur.Word="yes"; record.Blur.Project="Sample"; record.Blur.Written="AB"; record.Blur.Kept="Engine.ini.before-SyPlay3D";
+            record.Blur.Lines="r.DepthOfFieldQuality r.Lumen.Reflections.Allow"; record.Reflections=record.Refractions="yes";
             string file=Path.Combine(scratch,"views.json");
             auto(record).Save(file);
             var back=Preferences.Load(file);
@@ -2063,10 +2222,11 @@ namespace SyPlay {
                    back.Views.Failed==1 && back.Views.GameIni=="yes" && back.Views.IniProject=="Sample" && back.Views.Answer.For(exe) &&
                    back.Views.Answer.Line==possible && !back.Views.Meet(exe),"settings survive the file");
             Expect(back.Views.Window.Word=="yes" && back.Views.Window.Project=="Sample" && back.Views.Blur.Word=="yes" && back.Views.Blur.Project=="Sample" &&
-                   back.Views.Blur.Written=="AB" && back.Views.Blur.Kept=="Engine.ini.before-SyPlay3D" && back.Views.Blur.Original==null,"and what was written in both files");
+                   back.Views.Blur.Written=="AB" && back.Views.Blur.Kept=="Engine.ini.before-SyPlay3D" && back.Views.Blur.Original==null &&
+                   back.Views.Reflections=="yes" && back.Views.Refractions=="yes" && back.Views.Blur.Lines==record.Blur.Lines,"and what was written in both files");
             File.WriteAllText(file,"{\"Views\":{\"GameIni\":\"yes\",\"IniWritten\":\"CD\",\"Blur\":null}}");
             back=Preferences.Load(file);
-            Expect(back.Views.Window.Word=="yes" && back.Views.Window.Written=="CD" && back.Views.Blur!=null && back.Views.Blur.Word==null && back.Views.Wrote,
+            Expect(back.Views.Window.Word=="yes" && back.Views.Window.Written=="CD" && back.Views.Blur!=null && back.Views.Blur.Word==null && back.Views.Wrote && back.Views.Reflections==null && back.Views.Refractions==null,
                    "a file of 0.5.22 is read as it was");
             File.WriteAllText(file,"{\"Language\":\"fr\",\"Strength\":15,\"OwnViews\":true,\"OwnViewsDouble\":true,\"Views\":null}");
             back=Preferences.Load(file);
@@ -2077,6 +2237,23 @@ namespace SyPlay {
         static void GameIniChecks(string scratch) {
             IniChecks(scratch,GameIni.Window,"Game.ini","[/Script/EngineSettings.GeneralProjectSettings]","bUseBorderlessWindow","True","1","False");
             IniChecks(scratch,GameIni.Blur,"Engine.ini","[SystemSettings]","r.DepthOfFieldQuality","0","-1","2");
+            IniChecks(scratch,GameIni.Reflections,"Engine.ini","[SystemSettings]","r.Lumen.Reflections.Allow","0","00","1");
+            IniChecks(scratch,GameIni.Refractions,"Engine.ini","[SystemSettings]","r.Refraction.Blur.TemporalAA","0","-1","1");
+            // Two lines, as one: only what is not there is added.
+            var both=GameIni.Together(GameIni.Blur,GameIni.Reflections);
+            var latin=System.Text.Encoding.GetEncoding(28591);
+            Func<string,string> with=text=>latin.GetString(both.With(latin.GetBytes(text)));
+            const string blur="r.DepthOfFieldQuality=0\r\n", mirrors="r.Lumen.Reflections.Allow=0\r\n", section="[SystemSettings]\r\n";
+            Expect(with("")==section+blur+mirrors && both.File=="Engine.ini" && both.Name=="r.DepthOfFieldQuality r.Lumen.Reflections.Allow","two lines, one section");
+            Expect(with(section+blur)==section+blur+mirrors && with(section+mirrors+"\r\n[B]\r\n")==section+mirrors+blur+"\r\n[B]\r\n","the one that is missing");
+            Expect(with(section+mirrors+blur)==section+mirrors+blur && both.Conforms(latin.GetBytes(section+mirrors+blur)) &&
+                   !both.Conforms(latin.GetBytes(section+blur)) && !both.Conforms(latin.GetBytes(section+blur+mirrors+"r.DepthOfFieldQuality=2")),"as needed with both only");
+            Expect(GameIni.Together(GameIni.Blur)==GameIni.Blur,"one line is itself");
+            Refuses(()=>GameIni.Together(GameIni.Window,GameIni.Blur),"never of two files");
+            Expect(GameIni.Sparkles(@"C:\Games\S.T.A.L.K.E.R. 2\Stalker2\Binaries\Win64\Stalker2-Win64-Shipping.exe") &&
+                   !GameIni.Sparkles(@"C:\Games\Stalker2\Other\Binaries\Win64\Stalker2.exe") && !GameIni.Sparkles(@"C:\Stalker2.exe") && !GameIni.Sparkles(null),
+                   "the project says which game it is");
+            Expect(GameIni.Smears(@"C:\Games\S.T.A.L.K.E.R. 2\Stalker2\Binaries\Win64\Stalker2-Win64-Shipping.exe") && !GameIni.Smears(@"C:\Stalker2.exe") && !GameIni.Smears(null),"and for the water");
         }
         // `also`: another value that does as well. `against`: one that does not.
         static void IniChecks(string scratch,GameIni ini,string file,string section,string name,string value,string also,string against) {
@@ -2558,9 +2735,19 @@ namespace SyPlay {
             Expect(Sharp(launcher,"exact").IsEnabled && !Shown(launcher,"SharpWhy"),"then it is offered");
             Tick(Sharp(launcher,"exact"));
             Expect(EyeSharpness.Of(pa)=="exact" && Sharp(launcher,"exact").IsChecked==true && !line.Text.Contains("1440"),"Exact chosen: its size is written on its card alone");
+            Expect(!Tip(Sharp(launcher,"exact")).Contains("as much as Maximum"),"seen apart: it costs what it shows");
             pa.Views.Apart=false;
             Reopen(launcher);
             Expect(Sharp(launcher,"exact").IsEnabled && Sharp(launcher,"exact").IsChecked==true,"a level already chosen is never taken away");
+            // S.T.A.L.K.E.R. 2: played in its two eyes, recognised, and Exact stayed locked.
+            Tick(Sharp(launcher,"light"));
+            Expect(!Sharp(launcher,"exact").IsEnabled,"locked again");
+            pa.Views.Learn(ViewsAnswer.Read(a.Exe,possible));
+            Reopen(launcher);
+            Expect(Sharp(launcher,"exact").IsEnabled && !Shown(launcher,"SharpWhy") && Tip(Sharp(launcher,"exact")).Contains("as much as Maximum"),
+                   "a program that is recognised has Exact at once, with what it costs at first");
+            pa.Views.Answer=null; pa.Views.Meet(a.Exe);
+            Reopen(launcher);
             Tick(Sharp(launcher,"maximum"));
             Expect(EyeSharpness.Of(pa)=="maximum" && pa.OwnViewsDouble && Sharp(launcher,"maximum").IsChecked==true,"Maximum chosen");
             Tick(Sharp(launcher,"light"));
@@ -2876,6 +3063,7 @@ namespace SyPlay {
             Expect(Shown(launcher,"BlurPane") && blur.IsChecked==true && !blur.IsEnabled,"off by the player's own hand: shown, and left to them");
             File.Delete(engine);
             File.SetAttributes(ini,FileAttributes.Normal);
+            Mirrors(scratch);
             // Laid out otherwise: started as in 0.5.19, with no file to prepare.
             var c=new Game{Title="Bare",FolderId="local-bare",Root=scratch,Exe=Path.Combine(scratch,"Bare.exe"),Choices=new List<string>{Path.Combine(scratch,"Bare.exe")}};
             Fake(c.Exe);
@@ -2884,6 +3072,132 @@ namespace SyPlay {
             launcher=new Launcher(lib,new List<Game>{c},true,msg=>{ throw new Exception("no question here"); });
             start=launcher.PrepareEyes();
             Expect(start.TwoEyes && start.Window.Width==5120 && start.Window.Height==2880 && !start.Exact,"the two beta boxes start a game as they did");
+        }
+        // Lumen's reflections, wrong in the right eye of S.T.A.L.K.E.R. 2 (23 December 2026): the same file as the blur.
+        static void Mirrors(string scratch) {
+            Func<string,Launcher> open=null;
+            string question=null; bool accept=true; int questions=0;
+            Preferences p=null; string engine=null;
+            open=name=>{
+                string file=Path.Combine(scratch,"Mirrors",name,name,@"Binaries\Win64",name+"-Win64-Shipping.exe");
+                Fake(file);
+                var game=new Game{Title=name,FolderId=Games.LocalKey(Path.Combine(scratch,"Mirrors",name)),Root=Path.Combine(scratch,"Mirrors",name),
+                    Exe=file,Choices=new List<string>{file}};
+                var lib=new LibrarySettings{Language="en"};
+                p=lib.Profiles[game.Key]=new Preferences{Game=file,ReviewedExe=file,Target="window",Format="sequential",Language="en"};
+                ReliefRoute.Choose(p,ReliefRoute.Game);
+                engine=GameIni.Blur.Locate(file);
+                return new Launcher(lib,new List<Game>{game},true,msg=>{ question=msg; ++questions; return accept; });
+            };
+            const string blur="r.DepthOfFieldQuality=0", mirrors="r.Lumen.Reflections.Allow=0", water="r.Refraction.Blur.TemporalAA=0";
+            Func<string> text=()=>File.Exists(engine) ? File.ReadAllText(engine) : null;
+            Func<int> beside=()=>Directory.GetFiles(Path.GetDirectoryName(engine)).Length;
+
+            var launcher=open("Stalker2");
+            Directory.CreateDirectory(Path.GetDirectoryName(engine));
+            const string own="[Core.System]\r\nPaths=x\r\n";
+            File.WriteAllText(engine,own);
+            launcher.PrepareEyes();
+            Expect(questions==1 && question.Contains(engine) && question.Contains(blur) && question.Contains(mirrors) && question.Contains(water),"three lines, one question: "+question);
+            Expect(text()==own+"\r\n[SystemSettings]\r\n"+blur+"\r\n"+mirrors+"\r\n"+water+"\r\n" && p.Views.Blur.Word=="yes" && p.Views.Reflections=="yes" && p.Views.Refractions=="yes" && beside()==2,"written once: "+text());
+            launcher.PrepareEyes();
+            ReliefRoute.Choose(p,ReliefRoute.Depth); launcher.PrepareEyes();
+            Expect(questions==1 && text()==own && p.Views.Reflections=="yes" && p.Views.Refractions=="yes" && p.Views.Blur.Word=="yes" && beside()==1,"given back in depth, and the word stays");
+            ReliefRoute.Choose(p,ReliefRoute.Game); launcher.PrepareEyes();
+            Expect(questions==1 && text().Contains(mirrors) && text().Contains(blur) && text().Contains(water),"there again in two eyes");
+            // One of them is changed: from the original again, never one file over the other.
+            p.Views.Blur.Word="no"; launcher.PrepareEyes();
+            Expect(questions==1 && text()==own+"\r\n[SystemSettings]\r\n"+mirrors+"\r\n"+water+"\r\n" && p.Views.Blur.Word=="no" && beside()==2,"the blur is back, the others stay off: "+text());
+            launcher.PrepareEyes();
+            Expect(p.Views.Blur.Word=="no" && questions==1,"and a no is never a yes");
+            p.Views.Reflections="no"; launcher.PrepareEyes();
+            Expect(text()==own+"\r\n[SystemSettings]\r\n"+water+"\r\n" && questions==1,"the water alone: "+text());
+            p.Views.Refractions="no"; launcher.PrepareEyes();
+            Expect(text()==own && beside()==1 && p.Views.Blur.Written==null,"none: the game's own file");
+
+            // As 0.6.5 left it: the blur's line written, nothing said of the reflections.
+            p.Views.Blur.Word="yes"; p.Views.Reflections="no"; launcher.PrepareEyes();
+            p.Views.Blur.Lines=null; p.Views.Reflections=null;
+            Expect(questions==1 && text().Contains(blur) && !text().Contains(mirrors),"the file of 0.6.5");
+            accept=false; launcher.PrepareEyes();
+            Expect(questions==2 && question.Contains(mirrors) && !question.Contains(blur) && text().Contains(blur) && !text().Contains(mirrors) &&
+                   p.Views.Reflections=="no" && p.Views.Blur.Word=="yes","asked about the new line only; no, and the other one stays");
+            launcher.PrepareEyes();
+            Expect(questions==2,"asked once");
+            p.Views.Reflections=null; accept=true; launcher.PrepareEyes();
+            Expect(questions==3 && text()==own+"\r\n[SystemSettings]\r\n"+blur+"\r\n"+mirrors+"\r\n" && beside()==2,"yes: one file, from the original");
+            // As 0.6.9 left it: both of these written, nothing said of the water.
+            p.Views.Refractions=null; launcher.PrepareEyes();
+            Expect(questions==4 && question.Contains(water) && !question.Contains(blur) && !question.Contains(mirrors) && p.Views.Refractions=="yes" &&
+                   text()==own+"\r\n[SystemSettings]\r\n"+blur+"\r\n"+mirrors+"\r\n"+water+"\r\n" && beside()==2,"asked about the water only: "+text());
+            // Changed since by the player: asked again, and never taken back.
+            File.SetAttributes(engine,FileAttributes.Normal);
+            File.WriteAllText(engine,"[Mine]\r\n");
+            ReliefRoute.Choose(p,ReliefRoute.Depth); launcher.PrepareEyes();
+            Expect(text()=="[Mine]\r\n" && p.Views.Reflections==null && p.Views.Refractions==null && p.Views.Blur.Word==null && p.Views.Blur.Written==null,"theirs");
+            ReliefRoute.Choose(p,ReliefRoute.Game); accept=false; launcher.PrepareEyes();
+            Expect(questions==5 && text()=="[Mine]\r\n","and asked before it is touched");
+            foreach(var f in Directory.GetFiles(Path.GetDirectoryName(engine))) { File.SetAttributes(f,FileAttributes.Normal); File.Delete(f); }
+
+            // Its own "Async compute": read, said on the page and at a start, never written; gone once it is off.
+            string applied=Path.Combine(GameIni.Local,"Stalker2",@"Saved\GameSettings\AppliedSettingsWin64.cfg");
+            Directory.CreateDirectory(Path.GetDirectoryName(applied));
+            p.Views.Blur.Word=p.Views.Reflections=p.Views.Refractions="no"; questions=0;
+            foreach(string said in new[]{"AsyncCompute = true\r\n","ShowHUD = true\r\nasynccompute=True","AsyncCompute = false\r\n","AsyncCompute = true\r\nAsyncCompute = false\r\n","Other = true\r\n",""}) {
+                bool on=!said.Contains("false") && said.IndexOf("async",StringComparison.OrdinalIgnoreCase)>=0;
+                File.WriteAllText(applied,said,new System.Text.UTF8Encoding(true));
+                ReliefRoute.Choose(p,ReliefRoute.Game);
+                Reopen(launcher);
+                var begun=launcher.PrepareEyes();
+                Expect(Shown(launcher,"AsyncPane")==on && (begun.Notice!=null)==on && File.ReadAllText(applied)==said,"\""+said+"\": "+begun.Notice);
+                launcher.BeginEyes(begun,false);
+                launcher.ShowViews("views:two");
+                Expect(Named<TextBlock>(launcher,"State").Text.Contains("Async compute")==on,"said over the game: "+Named<TextBlock>(launcher,"State").Text);
+                if(on) {
+                    File.WriteAllText(applied,"AsyncCompute = false\r\n");
+                    launcher.ShowViews("views:two");
+                    Expect(!Named<TextBlock>(launcher,"State").Text.Contains("Async compute"),"and no longer, once off");
+                    File.WriteAllText(applied,said,new System.Text.UTF8Encoding(true));
+                    ReliefRoute.Choose(p,ReliefRoute.Depth);
+                    Reopen(launcher);
+                    Expect(!Shown(launcher,"AsyncPane") && launcher.PrepareEyes().Notice==null,"not in depth");
+                }
+            }
+            File.Delete(applied);
+            Expect(questions==0 && !GameIni.AsyncCompute(p.Game) && !GameIni.AsyncCompute(null) && !GameIni.AsyncCompute(@"C:\Else\Else.exe"),"nothing asked, nothing without the file");
+
+            // Another game: its reflections are its own, until the player says otherwise on the page.
+            launcher=open("MirrorsOther");
+            questions=0; accept=true;
+            launcher.PrepareEyes();
+            Expect(questions==1 && !question.Contains("Lumen") && !text().Contains("Lumen") && !question.Contains("Refraction") && !text().Contains("Refraction"),"not asked where it is not known to be needed");
+            Reopen(launcher);
+            var off=Named<CheckBox>(launcher,"ReflectionsOff");
+            Expect(Shown(launcher,"ReflectionsPane") && off.IsEnabled && off.IsChecked==false && Named<CheckBox>(launcher,"BlurOff").IsChecked==true,"a switch for it");
+            accept=false; off.IsChecked=true;
+            Expect(questions==2 && question.Contains(mirrors) && !question.Contains(blur) && off.IsChecked==false && p.Views.Reflections=="no","it asks, and a no is a no");
+            accept=true; off.IsChecked=true;
+            Expect(questions==3 && off.IsChecked==true && p.Views.Reflections=="yes" && !text().Contains("Lumen"),"a yes, for the next start");
+            launcher.PrepareEyes();
+            Expect(questions==3 && text()=="[SystemSettings]\r\n"+blur+"\r\n"+mirrors+"\r\n","which asks nothing more");
+            Reopen(launcher);
+            Expect(off.IsEnabled && off.IsChecked==true && Named<CheckBox>(launcher,"BlurOff").IsEnabled,"written here: still a choice");
+            off.IsChecked=false; launcher.PrepareEyes();
+            Expect(questions==3 && text()=="[SystemSettings]\r\n"+blur+"\r\n","and back");
+            Reopen(launcher);
+            var behind=Named<CheckBox>(launcher,"RefractionsOff");
+            Expect(Shown(launcher,"RefractionsPane") && behind.IsEnabled && behind.IsChecked==false && off.IsChecked==false,"a switch for the water");
+            behind.IsChecked=true; launcher.PrepareEyes();
+            Expect(questions==4 && question.Contains(water) && !question.Contains(mirrors) && text()=="[SystemSettings]\r\n"+blur+"\r\n"+water+"\r\n" && p.Views.Reflections=="no","its own line: "+text());
+            behind.IsChecked=false; launcher.PrepareEyes();
+            Expect(questions==4 && text()=="[SystemSettings]\r\n"+blur+"\r\n","and back too");
+            ReliefRoute.Choose(p,ReliefRoute.Depth); launcher.PrepareEyes();
+            Expect(!File.Exists(engine),"no file where there was none");
+            File.WriteAllText(engine,"[SystemSettings]\r\n"+mirrors+"\r\n");
+            ReliefRoute.Choose(p,ReliefRoute.Game);
+            Reopen(launcher);
+            Expect(off.IsChecked==true && !off.IsEnabled && Named<CheckBox>(launcher,"BlurOff").IsEnabled,"off by the player's own hand: shown, and left to them");
+            File.Delete(engine);
         }
         // The engine's pipe, with a program that speaks as it does: nothing of the bridge is used.
         static void EyesSession() {
@@ -3235,7 +3549,7 @@ namespace SyPlay {
                 var lib=LibrarySettings.Load(Path.Combine(scratch,"library.json"),prefs);
                 lib.Folders.Add(games);
                 var launcher=new Launcher(lib,catalog.List(),true);
-                Expect(launcher.View.Title=="SyPlay3D" && Launcher.Version=="0.6.0" &&
+                Expect(launcher.View.Title=="SyPlay3D" && Launcher.Version=="0.7.0" &&
                        ((TextBlock)launcher.View.FindName("ReleaseVersion")).Text==Launcher.Version,"product and version");
                 var picker=Named<ListBox>(launcher,"Games");
                 var filter=Named<TextBox>(launcher,"Search");

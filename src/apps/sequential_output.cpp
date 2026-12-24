@@ -31,13 +31,7 @@ SequentialOutput::SequentialOutput(ID3D11Device* engine, HWND window, int width,
                             D3D11_SDK_VERSION, &device_, nullptr, &ctx_),
           "sequential output: device");
     // Ahead of the game and of the relief on the card: a refresh does not wait.
-    ComPtr<IDXGIDevice1> ours;
-    check(device_.As(&ours), "sequential output: device");
-    for (int priority = 7; priority > 0; --priority)
-        if (SUCCEEDED(ours->SetGPUThreadPriority(priority))) {
-            priority_ = priority;
-            break;
-        }
+    priority_ = go_before_the_game(device_.Get());
 
     // A few pictures wait in line, each made for the refresh it will be seen at: the
     // card may then be late with one without the screen going without it.
@@ -381,7 +375,7 @@ void SequentialOutput::run() {
     PairInfo source[kTold];
     double measured = 0, age = -1, input_age = -1;
     constexpr int kTurns = 16;
-    double slept[kTurns]{};
+    double slept[kTurns]{}, held[kTurns]{};
     int pending[kTurns]{};
     const bool derived = clock_->derived();
     long long landed[4] = {};
@@ -500,7 +494,9 @@ void SequentialOutput::run() {
             const PairInfo pair = !card && centre >= 0 ? info_[centre] : PairInfo{};
             source[pictures % kTold] = pair;
             due_of[pictures % kTold] = fresh ? last_due : now + 1000;
+            const double handing = clock_ms();
             check(chain_->Present(1, 0), "sequential output: Present");
+            held[pictures % kTurns] = clock_ms() - handing;
             before = now;
             ++pictures;
             UINT number = 0;
@@ -532,7 +528,8 @@ void SequentialOutput::run() {
                             auto& n = stats_.slips;
                             if (!n || at - stats_.slip[(n - 1) % stats_.kSlips].at > 60) {
                                 stats_.slip[n++ % stats_.kSlips] = {at, *std::max_element(slept, slept + kTurns),
-                                    int(late), *std::max_element(pending, pending + kTurns)};
+                                    int(late), *std::max_element(pending, pending + kTurns),
+                                    *std::max_element(held, held + kTurns)};
                             }
                         }
                         // Flat, both eyes are given the same: there is no wrong moment.

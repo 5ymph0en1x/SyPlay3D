@@ -119,15 +119,25 @@ const uint8_t* find_bytes(const uint8_t* data, size_t size, const uint8_t* what,
 
 namespace {
 
+// Games are built by Microsoft's compiler, most of them, or by Clang (S.T.A.L.K.E.R. 2):
+// the same functions, in the same order in their table, in other words. Each shape below
+// is one compiler's.
+//
 // FFakeStereoRenderingDevice::AdjustViewRect, as Unreal Engine 5 is built for Windows:
 // the width halved, and the right view one width further. Whole, but for one byte: where
-// the device keeps a number of its own (kMemberAt).
+// the device keeps a number of its own (kMemberAt, by chance the same in both).
 constexpr uint8_t kRectangle[] = {
     0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x8B, 0x5C, 0x24, 0x28, 0x44, 0x8B, 0xDA, 0x4C, 0x8B, 0x54,
     0x24, 0x30, 0xD1, 0x2B, 0x8B, 0x41, 0x00, 0x99, 0x2B, 0xC2, 0x33, 0xD2, 0xD1, 0xF8, 0x8B, 0xC8,
     0x41, 0x8B, 0x02, 0xF7, 0xF1, 0xB9, 0x02, 0x00, 0x00, 0x00, 0x41, 0x89, 0x02, 0x41, 0x8B, 0xC3,
     0x99, 0xF7, 0xF9, 0x0F, 0xAF, 0x13, 0x48, 0x8B, 0x5C, 0x24, 0x08, 0x41, 0x01, 0x10, 0x41, 0x0F,
     0xAF, 0x02, 0x41, 0x01, 0x01, 0xC3};
+constexpr uint8_t kRectangleClang[] = {
+    0x56, 0x57, 0x41, 0x89, 0xD2, 0x4C, 0x8B, 0x5C, 0x24, 0x38, 0x41, 0xD1, 0x2B, 0x48, 0x8B, 0x74,
+    0x24, 0x40, 0x8B, 0x06, 0x8B, 0x49, 0x00, 0x89, 0xCF, 0xC1, 0xEF, 0x1F, 0x01, 0xCF, 0xD1, 0xFF,
+    0x31, 0xD2, 0xF7, 0xF7, 0x89, 0x06, 0x44, 0x89, 0xD0, 0xC1, 0xE8, 0x1F, 0x44, 0x01, 0xD0, 0x89,
+    0xC1, 0x83, 0xE1, 0xFE, 0x41, 0x29, 0xCA, 0x45, 0x0F, 0xAF, 0x13, 0x45, 0x01, 0x10, 0xD1, 0xF8,
+    0x0F, 0xAF, 0x06, 0x41, 0x01, 0x01, 0x5F, 0x5E, 0xC3};
 constexpr size_t kMemberAt = 22;
 
 // Its GetStereoProjectionMatrix, in the two forms seen. The long one tells the views
@@ -148,6 +158,15 @@ constexpr uint8_t kShortB[] = {0x48, 0x8B, 0xFA, 0xF3, 0x0F, 0x59, 0x05};   // a
 constexpr uint8_t kShortC[] = {0x48, 0x8B, 0xD9, 0xE8};                     // at 26
 constexpr uint8_t kOne[] = {0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0xF0, 0x3F};
 constexpr size_t kShortBody = 0xB3;
+// The short one by Clang: push rsi / push rdi / sub rsp,68h / four registers kept /
+//   movss xmm6,[rcx+10h] / mulss xmm6,[?] ... mov rsi,rdx ... mov rcx,1.0 ... mov rax,rsi
+constexpr uint8_t kShortClang[] = {
+    0x56, 0x57, 0x48, 0x83, 0xEC, 0x68, 0x44, 0x0F, 0x29, 0x4C, 0x24, 0x50, 0x44, 0x0F, 0x29, 0x44,
+    0x24, 0x40, 0x0F, 0x29, 0x7C, 0x24, 0x30, 0x0F, 0x29, 0x74, 0x24, 0x20, 0xF3, 0x0F, 0x10, 0x71,
+    0x10, 0xF3, 0x0F, 0x59, 0x35};
+constexpr uint8_t kOneClang[] = {0x48, 0xB9, 0, 0, 0, 0, 0, 0, 0xF0, 0x3F};
+constexpr uint8_t kGivenBackClang[] = {0x48, 0x89, 0xF0};    // mov rax,rsi
+constexpr size_t kShortBodyClang = 0xDF;
 
 // Its CalculateStereoViewOffset: the world's scale (xmm3) kept and multiplied by the
 // project's setting, then the views told apart. Nothing else may be scaled by it.
@@ -157,6 +176,17 @@ constexpr uint8_t kSpacingC[] = {0xF3, 0x0F, 0x59, 0xB0, 0x00, 0x01, 0x00, 0x00}
 constexpr uint8_t kSpacingD[] = {0x83, 0xFF, 0xFF};                                // cmp edi,-1
 constexpr uint8_t kSpacingE[] = {0x40, 0xF6, 0xC7, 0x01};                          // test dil,1
 constexpr size_t kSpacingBody = 0x138;
+// By Clang it keeps five registers more before the scale: push r14 / push rsi / push rdi /
+//   push rbx / sub rsp,0A8h
+constexpr uint8_t kSpacingClang[] = {0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xA8, 0, 0, 0};
+constexpr size_t kScaleKept = 0x30, kScaleKeptClang = 0x40;    // by where it has been kept
+
+// FSystemResolution::RequestResolutionChange writes the size it is given in this form,
+// and alone does. It is told how, windowed or not, in its third number.
+constexpr wchar_t kSizeForm[] = L"\0%dx%d%s";
+constexpr uint8_t kModeTested[] = {0x45, 0x85, 0xC0};        // test r8d,r8d
+constexpr uint8_t kModeClang[] = {0x41, 0x83, 0xF8, 0x02};   // cmp r8d,2
+constexpr size_t kResizeLeast = 0x80, kResizeMost = 0x300;   // 0xD5 to 0x18E in eight games
 
 constexpr wchar_t kArgument[] = L"\0emulatestereo";   // and the zero that ends it
 
@@ -222,6 +252,10 @@ FramingForm form_of(const Program& program, uint64_t address) {
         f && begins(f, kShortA) && begins(f + 15, kShortB) && begins(f + 26, kShortC) &&
         within(f, kShortBody, kOne))
         return FramingForm::short_form;
+    if (const uint8_t* f = program.code(address, kShortBodyClang);
+        f && begins(f, kShortClang) && within(f, kShortBodyClang, kOneClang) &&
+        within(f, kShortBodyClang, kGivenBackClang))
+        return FramingForm::short_form;
     return FramingForm::unknown;
 }
 
@@ -240,19 +274,23 @@ StereoTable read_stereo_table(const void* image) {
     // The one function, whole: its opening is looked for, the rest compared.
     const uint8_t* function = nullptr;
     size_t found = 0;
-    for (unsigned i = 0; i < program.count; ++i) {
-        const IMAGE_SECTION_HEADER& s = program.sections[i];
-        if (!Program::runs(s) || s.Misc.VirtualSize < sizeof kRectangle) continue;
-        const uint8_t* at = program.base + s.VirtualAddress;
-        const uint8_t* const end = at + s.Misc.VirtualSize - sizeof kRectangle + 1;
-        const std::boyer_moore_horspool_searcher opening(kRectangle, kRectangle + kMemberAt);
-        while ((at = std::search(at, end + kMemberAt - 1, opening)) < end) {
-            if (!memcmp(at + kMemberAt + 1, kRectangle + kMemberAt + 1,
-                        sizeof kRectangle - kMemberAt - 1) && !found++)
-                function = at;
-            ++at;
+    const auto look_for = [&](const uint8_t* shape, size_t length) {
+        const std::boyer_moore_horspool_searcher opening(shape, shape + kMemberAt);
+        for (unsigned i = 0; i < program.count; ++i) {
+            const IMAGE_SECTION_HEADER& s = program.sections[i];
+            if (!Program::runs(s) || s.Misc.VirtualSize < length) continue;
+            const uint8_t* at = program.base + s.VirtualAddress;
+            const uint8_t* const end = at + s.Misc.VirtualSize - length + 1;
+            while ((at = std::search(at, end + kMemberAt - 1, opening)) < end) {
+                if (!memcmp(at + kMemberAt + 1, shape + kMemberAt + 1, length - kMemberAt - 1) &&
+                    !found++)
+                    function = at;
+                ++at;
+            }
         }
-    }
+    };
+    look_for(kRectangle, sizeof kRectangle);
+    look_for(kRectangleClang, sizeof kRectangleClang);
     if (found > 1) out.why = ViewsState::ambiguous;
     if (found != 1) return out;
 
@@ -292,7 +330,8 @@ StereoTable read_stereo_table(const void* image) {
     if (const uint8_t* f = program.code(entry(StereoTable::kSpacing), 1))
         out.spacing_rva = uint32_t(f - program.base);
     if (const uint8_t* f = program.code(entry(StereoTable::kSpacing), kSpacingBody))
-        out.spacing = begins(f, kSpacingA) && within(f, 0x30, kSpacingB) &&
+        out.spacing = ((begins(f, kSpacingA) && within(f, kScaleKept, kSpacingB)) ||
+                       (begins(f, kSpacingClang) && within(f, kScaleKeptClang, kSpacingB))) &&
                       within(f, kSpacingBody, kSpacingC) && within(f, kSpacingBody, kSpacingD) &&
                       within(f, kSpacingBody, kSpacingE);
     return out;
@@ -308,6 +347,98 @@ StereoTable find_stereo_table(const void* image) {
     StereoTable none;
     none.unreadable = true;
     return none;
+}
+
+namespace {
+
+// The function that holds an address of code, by the program's own list of them: where it
+// begins and how long it is. One laid out in several pieces is its first.
+bool function_at(const Program& program, uint32_t rva, uint32_t& begin, uint32_t& length) {
+    const auto& dir = program.nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
+    const uint32_t whole = program.nt->OptionalHeader.SizeOfImage;
+    if (!dir.VirtualAddress || dir.Size < sizeof(RUNTIME_FUNCTION) || dir.VirtualAddress >= whole ||
+        dir.Size > whole - dir.VirtualAddress)
+        return false;
+    const auto* const first = reinterpret_cast<const RUNTIME_FUNCTION*>(program.base + dir.VirtualAddress);
+    const auto* const last = first + dir.Size / sizeof(RUNTIME_FUNCTION);
+    const auto* after = std::upper_bound(first, last, rva, [](uint32_t at, const RUNTIME_FUNCTION& f) {
+        return at < f.BeginAddress;
+    });
+    if (after == first || rva >= (--after)->EndAddress) return false;
+    RUNTIME_FUNCTION f = *after;
+    for (int pieces = 0; pieces < 8; ++pieces) {
+        if (f.UnwindData & 3 || f.UnwindData > whole - 4) return false;
+        const uint8_t* const how = program.base + f.UnwindData;
+        if (!(how[0] >> 3 & UNW_FLAG_CHAININFO)) {
+            begin = f.BeginAddress, length = f.EndAddress - f.BeginAddress;
+            return f.EndAddress > f.BeginAddress;
+        }
+        const size_t further = 4 + 2 * ((how[2] + 1) & ~1);
+        if (f.UnwindData + further + sizeof f > whole) return false;
+        memcpy(&f, how + further, sizeof f);
+    }
+    return false;
+}
+
+ResizeSite read_resize_function(const void* image) {
+    ResizeSite out;
+    const Program program(image);
+    if (!program.base) return out;
+    // The words, then the code that takes their address, then the function it is in.
+    std::vector<uint32_t> forms;
+    for (unsigned i = 0; i < program.count; ++i) {
+        const IMAGE_SECTION_HEADER& s = program.sections[i];
+        if (!Program::holds_data(s)) continue;
+        const uint8_t* at = program.base + s.VirtualAddress;
+        const uint8_t* const end = at + Program::filled(s);
+        size_t more = 0;
+        while ((at = find_bytes(at, size_t(end - at), reinterpret_cast<const uint8_t*>(kSizeForm),
+                                sizeof kSizeForm, more)) != nullptr) {
+            forms.push_back(uint32_t(at - program.base) + 2);
+            if (forms.size() > 8) return out;
+            ++at;
+        }
+    }
+    if (forms.empty()) return out;
+    std::vector<uint32_t> functions;
+    for (unsigned i = 0; i < program.count; ++i) {
+        const IMAGE_SECTION_HEADER& s = program.sections[i];
+        if (!Program::runs(s) || s.Misc.VirtualSize < 7) continue;
+        const uint8_t* const from = program.base + s.VirtualAddress;
+        const uint8_t* const end = from + s.Misc.VirtualSize - 6;
+        // lea r64,[rip+?]: 48 or 4C, 8D, then a byte whose five lowest bits say so.
+        for (const uint8_t* at = from + 1;
+             (at = static_cast<const uint8_t*>(memchr(at, 0x8D, size_t(end - at)))) != nullptr; ++at) {
+            if ((at[-1] != 0x48 && at[-1] != 0x4C) || (at[1] & 0xC7) != 0x05) continue;
+            int32_t to;
+            memcpy(&to, at + 2, sizeof to);
+            const uint32_t rva = uint32_t(at - program.base);
+            if (std::find(forms.begin(), forms.end(), uint32_t(rva + 6 + to)) == forms.end()) continue;
+            uint32_t begin = 0, length = 0;
+            if (!function_at(program, rva, begin, length) || length < kResizeLeast || length > kResizeMost)
+                continue;
+            const uint8_t* const f = program.base + begin;
+            if ((within(f, length, kModeTested) || within(f, length, kModeClang)) &&
+                std::find(functions.begin(), functions.end(), begin) == functions.end())
+                functions.push_back(begin);
+        }
+    }
+    out.why = functions.size() > 1 ? ViewsState::ambiguous : ViewsState::not_found;
+    if (functions.size() != 1) return out;
+    out.rva = functions[0];
+    out.function = const_cast<uint8_t*>(program.base + out.rva);
+    out.why = ViewsState::nothing;
+    return out;
+}
+
+}  // namespace
+
+ResizeSite find_resize_function(const void* image) {
+    __try {
+        return read_resize_function(image);
+    } __except (cannot_be_read(GetExceptionCode())) {
+    }
+    return {};
 }
 
 ProjectionSite StereoTable::projection() const {
@@ -457,9 +588,23 @@ void stood(void* device, int32_t view, void* rotation, float scale, void* positi
     ViewsBlock* const told = g_position_told.load(std::memory_order_relaxed);
     float by = views_float(told->spacing_wanted);
     by = std::isfinite(by) && by > 0 ? std::clamp(by, kSpacingLeast, kSpacingMost) : 1.0f;
+    // The game gives the middle of the two eyes, three doubles, and gets the eye.
+    EyeStand stand;
+    double middle[3];
+    memcpy(middle, position, sizeof middle);
     g_position.load(std::memory_order_relaxed)(device, view, rotation, by == 1.0f ? scale : scale * by,
                                                position);
     views_float(told->spacing, by);
+    if (view != 0 && view != 1) return;
+    memcpy(stand.at, position, sizeof stand.at);
+    double way = 0;
+    for (int i = 0; i < 3; ++i) {
+        stand.aside[i] = stand.at[i] - middle[i];
+        way += stand.aside[i] * stand.aside[i];
+    }
+    stand.metre = scale;
+    // An eye is some centimetres away from the middle; anything else is not understood.
+    if (scale > 0 && way > 0 && way < 0.25 * double(scale) * scale) eye_stands().add(stand);
 }
 
 // One table entry, kept to be given back. False when it cannot be written.
@@ -501,6 +646,40 @@ void SpacingHook::remove() { give_back(g_position_slot, g_position, g_position_t
 void ProjectionHook::picture(uint32_t width, uint32_t height) {
     if (!width || !height) return;
     g_shape.store(double(width) / double(height), std::memory_order_relaxed);
+}
+
+void EyeStands::add(const EyeStand& s) {
+    AcquireSRWLockExclusive(&lock_);
+    bool known = false;                         // asked again for the same picture
+    for (size_t i = 1; i <= (std::min)(count_, size_t(6)) && !known; ++i)
+        known = all_[(next_ + kKept - i) % kKept] == s;
+    if (!known) {
+        all_[next_] = s;
+        next_ = (next_ + 1) % kKept;
+        count_ = (std::min)(count_ + 1, kKept);
+    }
+    ReleaseSRWLockExclusive(&lock_);
+}
+std::vector<EyeStand> EyeStands::kept() const {
+    std::vector<EyeStand> out;
+    out.reserve(kKept);
+    AcquireSRWLockShared(&lock_);
+    for (size_t i = count_; i > 0; --i) out.push_back(all_[(next_ + kKept - i) % kKept]);
+    ReleaseSRWLockShared(&lock_);
+    return out;
+}
+EyeStands& eye_stands() {
+    static EyeStands stands;
+    return stands;
+}
+
+float weapon_share(const ViewsBlock& told) {
+    float wanted = views_float(told.weapon_wanted);
+    if (!(std::isfinite(wanted) && wanted > 0)) wanted = kWeaponShare;
+    const float scene = views_float(told.spacing);
+    if (!(std::isfinite(scene) && scene > 0)) return 1;     // the eyes' place is not known
+    // Never farther apart than the scene's.
+    return (std::min)((std::max)(wanted, kWeaponLeast) / scene, 1.0f);
 }
 
 bool wait_for_calls(DWORD most_ms) {

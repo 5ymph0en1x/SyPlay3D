@@ -196,6 +196,7 @@ void ReliefRenderer::render(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* 
     if((mask || settings.double_exclusion) &&
        (!settings.regional || !settings.bubbles || settings.fixed_point ||
         mask>0xfff || std::popcount(mask)!=(settings.double_exclusion?2:1))) depth=nullptr;
+    flat_ = !depth;
     if (!depth) {
         previous_ = {};
         if (steady_) steady_->reset();
@@ -396,6 +397,7 @@ void ReliefRenderer::render(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* 
     for (int i = 0; i < 2; ++i) {
         cb.eye_sign = i == 0 ? 1.0f : -1.0f;
         ctx->UpdateSubresource(cb_[i].Get(), 0, nullptr, &cb, 0, 0);
+        relief_px_ = cb.relief_px;
     }
 
     UINT gx = (depth_width + 7) / 8, gy = (depth_height + 7) / 8;

@@ -342,6 +342,9 @@ void SideBySide::render(ID3D11DeviceContext* ctx, ID3D11ShaderResourceView* whol
     }
     std::copy(std::begin(cut.box), std::end(cut.box), cb.box);
     tell_over(cb, over, hdr_);
+    // The plain picture asked for: the interface on the screen as well, or it would be the
+    // one thing left in relief.
+    if (settings.flat) cb.over_shift = 0;
     ctx->ClearState();
     ctx->UpdateSubresource(cb_.Get(), 0, nullptr, &cb, 0, 0);
     ctx->CSSetConstantBuffers(0, 1, cb_.GetAddressOf());

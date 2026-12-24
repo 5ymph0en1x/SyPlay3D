@@ -33,8 +33,10 @@
 #include "addon/layer_watch.h"
 #include "addon/kept_watch.h"
 #include "addon/parts_watch.h"
+#include "addon/nanite_eyes.h"
 #include "addon/pass_log.h"
 #include "addon/step_trace.h"
+#include "addon/weapon_eyes.h"
 #include "addon/plane_state.h"
 #include "bridge/producer12.h"
 #include "bridge/depth_copy.h"
@@ -183,6 +185,7 @@ struct Record {
     // our twins that got a view with it, which live as long as a list that writes them.
     std::vector<PartsWatch::Event> parts;
     std::vector<ComPtr<ID3D12Resource>> twins;
+    bool numbered = false;              // a view was copied here with its number, see OrderProof
     // The steps looked at (StepTrace), and where their rows go.
     std::vector<int> steps;
     ComPtr<ID3D12Resource> steps_in;
@@ -229,6 +232,8 @@ struct __declspec(uuid("b7c1a5f2-3f0e-4c3d-9a61-5d2d4b7e8f10")) ListState {
     bool elsewhere = false;             // other targets, the shown picture apart
     uint64_t elsewhere_on = 0;          // the first of them
     uint64_t spoiled[4] = {};           // those that could have held one, if bound alone
+    bool veil = false;                  // one of them, beside the picture and nothing else:
+                                        // a menu blurs what is behind it, and goes on
     // A game's own two views: the targets that may be the picture it puts together.
     PartsWatch::Event canvas[4] = {};
     uint32_t canvases = 0;
@@ -237,6 +242,8 @@ struct __declspec(uuid("b7c1a5f2-3f0e-4c3d-9a61-5d2d4b7e8f10")) ListState {
     bool suspending = false;
     bool in_pass = false;
     api::viewport view = {};
+    WeaponEyes::Bound held;             // for what the player holds: only with two views
+    NaniteEyes::Work work;              // and what its compute shaders have bound
 
     explicit ListState(Capture& c) : capture(c) {}
     void reset() {
@@ -268,6 +275,7 @@ struct __declspec(uuid("b7c1a5f2-3f0e-4c3d-9a61-5d2d4b7e8f10")) ListState {
         record.cleans.clear();
         record.parts.clear();
         record.twins.clear();
+        record.numbered = false;
         record.steps.clear();
         record.steps_in.Reset();
         record.turns.clear();
@@ -275,13 +283,19 @@ struct __declspec(uuid("b7c1a5f2-3f0e-4c3d-9a61-5d2d4b7e8f10")) ListState {
         canvases = 0;
         elsewhere_on = 0;
         view = {};
+        held.reset();
+        work.reset();
     }
 };
 
 // One per Direct3D device.
 class __declspec(uuid("e2d9a7c4-61b8-4f7a-8c35-0a9f6e1d2b73")) Capture {
 public:
-    explicit Capture(ID3D12Device* device) : device_(device) {}
+    explicit Capture(ID3D12Device* device) : weapon(device), pieces(device), device_(device) {}
+
+    WeaponEyes weapon;                  // what the player holds, in a game with two views
+    NaniteEyes pieces;                  // and what of it the card finds by itself
+    AddressTable steps_of;              // the compute pipelines that do so, and light it
 
     AddressTable pipelines;             // what each does
     AddressTable depths;                // the depth buffers there are
@@ -683,6 +697,13 @@ public:
             diary_on = false;
             steps_on = Steps::off;
         }
+        if (own_views_mode()) {
+            const float share = own_views_weapon(weapon.meshes() + pieces.pieces());
+            weapon.presented(share, pieces.pieces() > 0);
+            pieces.presented(share);
+            for (const std::string& news : {weapon.news(), pieces.news()})
+                if (!news.empty()) say(reshade::log::level::info, news);
+        }
         steps_.presented();
         // The steps are read once the card is done with them, some pictures later.
         std::string steps;
@@ -718,6 +739,8 @@ public:
         layer_watch_.next_frame();
         kept_watch_.next_frame();
         parts_watch_.next_frame();
+        both_left_ = parts_watch_.both_left();
+        maybe_left_ = parts_watch_.maybe_both_left();
         frame_.kept_layers.clear();
         frame_.cleans.clear();
         frame_.steps.clear();
@@ -730,6 +753,10 @@ public:
         const bool current=chain==chains_.current();
         chains_.remove(chain);
         if (!current) return;
+        {
+            const std::lock_guard numbers(clean_mutex_);
+            order_proof_.restart();
+        }
         route_trace_.reset("swapchain-released");
         boundary(DepthDelivery::Reset);
         active_=false;
@@ -841,16 +868,17 @@ public:
     // A game without HDR puts its picture together from its two views, then blends its
     // interface straight over it (see PartsWatch). Called where the game copies a region
     // of `from`, which is in the state a copy needs: the same goes into a twin of ours,
-    // at the same place. No resource of the game's is touched, nor changes state.
-    void keep_part(api::command_list* list, ListState& s, uint64_t from, uint32_t from_part,
+    // at the same place. No resource of the game's is touched, nor changes state; but for
+    // a game that copies both views to the left, see shift_views. True: the copy is made.
+    bool keep_part(api::command_list* list, ListState& s, uint64_t from, uint32_t from_part,
                    const api::subresource_box* from_box, uint64_t on,
                    const api::subresource_box* to_box) {
         const auto count = [](std::atomic<uint32_t>& n) { n.fetch_add(1, std::memory_order_relaxed); };
         const D3D12_RESOURCE_DESC a = native(from)->GetDesc();
-        if (a.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) return;
+        if (a.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) return false;
         count(parts_seen_);
         D3D12_RESOURCE_DESC d;
-        if (!like_shown(on, d)) return count(parts_other_);
+        if (!like_shown(on, d)) return count(parts_other_), false;
         D3D12_BOX box = {0, 0, 0, 0, 0, 1};
         if (from_box) {
             box = {UINT(from_box->left), UINT(from_box->top), 0, UINT(from_box->right),
@@ -860,7 +888,7 @@ public:
             box.right = (std::max)(UINT(a.Width >> mip), 1u);
             box.bottom = (std::max)(a.Height >> mip, 1u);
         }
-        if (box.right <= box.left || box.bottom <= box.top) return;
+        if (box.right <= box.left || box.bottom <= box.top) return false;
         PartsWatch::Event e = {PartsWatch::What::Part, on, from};
         e.at.left = to_box ? int(to_box->left) : 0;
         e.at.top = to_box ? int(to_box->top) : 0;
@@ -869,10 +897,166 @@ public:
         e.width = int(d.Width);
         e.height = int(d.Height);
         // A piece of an interface, or of what is drawn for it: no view is so small.
-        if (e.at.area() * 8 < int64_t(e.width) * e.height) return count(parts_small_);
+        if (e.at.area() * 8 < int64_t(e.width) * e.height) return count(parts_small_), false;
+        PartsWatch::Event asked = e;
+        asked.what = PartsWatch::What::Asked;
+        s.record.parts.push_back(asked);        // twice the same is what is looked for
+        if (PartsWatch::at_left(e) && maybe_left_.load(std::memory_order_relaxed) &&
+            shift_views(list, s, e, a, d, from_part, box))
+            return true;
         e.twin = twin_of_part(list, s, e, a, d, from_part, box);
+        if (e.twin) {
+            const auto rest = beside(e);
+            for (uint64_t to : {e.on, e.twin}) lay_again(list, native(from), from_part, box, native(to), rest);
+            if (!rest.empty()) e.view = std::exchange(e.at, PartsWatch::half_of(e.at, e.width, e.height));
+            e.number = number(list, s);
+        }
         count(e.twin ? parts_kept_ : parts_missed_);
         s.record.part(e);
+        return false;
+    }
+
+    // What a view smaller than its half leaves of it, see PartsWatch::beside.
+    static std::vector<PartsWatch::Rect> beside(const PartsWatch::Event& e) {
+        const ViewRoom r = own_views_room();
+        return PartsWatch::beside(e.at, e.width, e.height, int(r.room.width), int(r.room.height),
+                                  int(r.given.width), int(r.given.height));
+    }
+    // The view `box` of `from`, or as much of it as goes in, to each place of `on`: both
+    // are in the states a copy needs.
+    static void lay_again(api::command_list* list, ID3D12Resource* from, uint32_t from_part, const D3D12_BOX& box,
+                          ID3D12Resource* on, const std::vector<PartsWatch::Rect>& places, int right = 0) {
+        auto* commands = reinterpret_cast<ID3D12GraphicsCommandList*>(uintptr_t(list->get_native()));
+        D3D12_TEXTURE_COPY_LOCATION to{}, view{};
+        to.Type = view.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        to.pResource = on;
+        view.pResource = from;
+        view.SubresourceIndex = from_part;
+        for (const auto& at : places) {
+            const D3D12_BOX part = {box.left, box.top, 0, box.left + UINT(at.width()), box.top + UINT(at.height()), 1};
+            commands->CopyTextureRegion(&to, UINT(at.left + right), UINT(at.top), 0, &view, &part);
+        }
+    }
+
+    // For a game that copies its right view over its left one (PartsWatch::both_left). Its
+    // lists are recorded in any order, on several threads: which of the two a copy is
+    // cannot be told here. So each does the same in its turn on the card: the view copied
+    // before it goes to the left, this one to the right, and is kept for the next. After
+    // the second, both are where they belong. Until it is sure, the view is only kept, so
+    // that the first picture put right is right.
+    bool shift_views(api::command_list* list, ListState& s, const PartsWatch::Event& e,
+                     const D3D12_RESOURCE_DESC& source, const D3D12_RESOURCE_DESC& like,
+                     uint32_t from_part, const D3D12_BOX& box) {
+        auto* commands = reinterpret_cast<ID3D12GraphicsCommandList*>(uintptr_t(list->get_native()));
+        if (!commands || s.in_pass || source.SampleDesc.Count != 1 || !one_picture(like) ||
+            family(source.Format) != family(like.Format) ||
+            commands->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT)
+            return false;
+        const bool sure = both_left_.load(std::memory_order_relaxed);
+        const UINT half = UINT(like.Width / 2);
+        ComPtr<ID3D12Resource> before, ours;
+        {
+            const std::lock_guard lock(clean_mutex_);
+            if (view_before_.texture && shape_of(view_before_.texture->GetDesc()) != shape_of(like))
+                old_twins_.push_back(std::exchange(view_before_, {}));
+            if (!view_before_.texture && !make_twin(like, view_before_.texture)) return false;
+            view_before_.used = now_ms();
+            before = view_before_.texture;
+            if (sure && active_ && !layered_ && plain_) {
+                const int turn = turns_.take(e.on, {0, 0, e.width, e.height}, TwinTurns::kPlaces);
+                if (PartTwin* const twin = turn < 0 ? nullptr : &part_twins_[turn]) {
+                    if (twin->texture && shape_of(twin->texture->GetDesc()) != shape_of(like))
+                        old_twins_.push_back(std::exchange(*twin, {}));
+                    if (twin->texture || make_twin(like, twin->texture)) {
+                        twin->used = now_ms();
+                        ours = twin->texture;
+                    }
+                }
+            }
+        }
+        const auto place = [](ID3D12Resource* r, uint32_t part) {
+            D3D12_TEXTURE_COPY_LOCATION l{};
+            l.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            l.pResource = r;
+            l.SubresourceIndex = part;
+            return l;
+        };
+        const auto turn = [&](D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
+            D3D12_RESOURCE_BARRIER b{};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b.Transition = {before.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, from, to};
+            commands->ResourceBarrier(1, &b);
+        };
+        const auto view = place(native(e.from), from_part), kept = place(before.Get(), 0);
+        if (sure) {
+            const D3D12_BOX all = {0, 0, 0, UINT(e.at.width()), UINT(e.at.height()), 1};
+            const auto rest = ours ? beside(e) : std::vector<PartsWatch::Rect>{};
+            turn(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            for (ID3D12Resource* on : {native(e.on), ours.Get()}) {
+                if (!on) continue;
+                const auto to = place(on, 0);
+                commands->CopyTextureRegion(&to, 0, 0, 0, &kept, &all);
+                commands->CopyTextureRegion(&to, half, 0, 0, &view, &box);
+                lay_again(list, before.Get(), 0, all, on, rest);
+                lay_again(list, native(e.from), from_part, box, on, rest, int(half));
+            }
+            turn(D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+            PartsWatch::Event at = e;
+            at.twin = uint64_t(uintptr_t(ours.Get()));
+            if (ours) at.number = number(list, s);
+            if (!rest.empty()) at.view = std::exchange(at.at, PartsWatch::half_of(e.at, e.width, e.height));
+            at.from = 0;
+            s.record.part(at);
+            at.from = e.from;
+            for (PartsWatch::Rect* r : {&at.at, &at.view})
+                if (r->area()) r->left += int(half), r->right += int(half);
+            s.record.part(at);
+            if (ours) s.record.keep_twin(ours);
+            (ours ? parts_kept_ : parts_missed_).fetch_add(1, std::memory_order_relaxed);
+        }
+        commands->CopyTextureRegion(&kept, 0, 0, 0, &view, &box);
+        return sure;
+    }
+
+    // For OrderProof, once a game was seen to use two queues. The number of the view that
+    // is copied here, written by the card along with it.
+    uint64_t number(api::command_list* list, ListState& s) {
+        if (!crossing_.load(std::memory_order_relaxed)) return 0;
+        const std::lock_guard lock(clean_mutex_);
+        s.record.numbered = true;
+        return numbers_.record(device_, reinterpret_cast<ID3D12GraphicsCommandList*>(uintptr_t(list->get_native())),
+                               number_now_);
+    }
+    // Where the number there is now will be read, plus one: this list copies the game's
+    // picture onto the shown one.
+    int number_seen(api::command_list* list, ListState& s) {
+        if (!crossing_.load(std::memory_order_relaxed) || s.record.numbered || s.in_pass) return 0;
+        auto* commands = reinterpret_cast<ID3D12GraphicsCommandList*>(uintptr_t(list->get_native()));
+        if (!commands || commands->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return 0;
+        const std::lock_guard lock(clean_mutex_);
+        if (!number_now_) return 0;
+        if (!numbers_seen_) {
+            D3D12_HEAP_PROPERTIES mem{};
+            mem.Type = D3D12_HEAP_TYPE_READBACK;
+            D3D12_RESOURCE_DESC d{};
+            d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            d.Width = OrderProof::kSlots * kNumberBytes;
+            d.Height = d.DepthOrArraySize = d.MipLevels = 1;
+            d.SampleDesc.Count = 1;
+            d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            void* at = nullptr;
+            if (FAILED(device_->CreateCommittedResource(&mem, D3D12_HEAP_FLAG_NONE, &d,
+                    D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&numbers_seen_))) ||
+                FAILED(numbers_seen_->Map(0, nullptr, &at))) {
+                numbers_seen_.Reset();
+                return 0;
+            }
+            numbers_at_ = static_cast<const uint8_t*>(at);
+        }
+        const int slot = order_proof_.take([this](int i) { return number_at(i); });
+        commands->CopyBufferRegion(numbers_seen_.Get(), UINT64(slot) * kNumberBytes, number_now_.Get(), 0,
+                                   kNumberBytes);
+        return slot + 1;
     }
 
     // Size and kind of format in one number: what a twin of the shown picture has. The
@@ -903,6 +1087,25 @@ public:
     }
 
 private:
+    // As StampWriter12 writes it: sixteen bits in each of four numbers.
+    uint64_t number_at(int slot) const {
+        uint32_t digits[4];
+        std::memcpy(digits, numbers_at_ + size_t(slot) * kNumberBytes, sizeof digits);
+        uint64_t number = 0;
+        for (int i = 0; i < 4; ++i) number |= uint64_t(digits[i] & 0xffff) << (16 * i);
+        return number;
+    }
+    // A picture put together on another queue: only once the card has shown which one the
+    // game copies from there.
+    void prove_order(PartsWatch::Found& made) {
+        const std::lock_guard lock(clean_mutex_);
+        if (made.twin) crossing_ = made.across;
+        if (numbers_at_) order_proof_.picture([this](int i) { return number_at(i); });
+        if (!made.across) return;
+        if (made.number && made.seen) order_proof_.expect(made.seen - 1, made.number);
+        if (!order_proof_.sure())
+            made = {0, "its views were copied on another queue, and the card has not shown that they are of this picture"};
+    }
     // Of the shown picture's own format: the game's may be the typeless one of the same
     // family, which nothing can read. Always left ready to be copied into.
     bool make_twin(D3D12_RESOURCE_DESC d, ComPtr<ID3D12Resource>& ours) {
@@ -928,7 +1131,9 @@ private:
         ComPtr<ID3D12Resource> texture;
         {
             const std::lock_guard lock(clean_mutex_);
-            PartTwin& ours = part_twins_[turns_.take(e.on, e.at)];
+            const int turn = turns_.take(e.on, e.at);
+            if (turn < 0) return 0;
+            PartTwin& ours = part_twins_[turn];
             if (ours.texture && shape_of(ours.texture->GetDesc()) != shape_of(like))
                 old_twins_.push_back(std::exchange(ours, {}));
             if (!ours.texture && !make_twin(like, ours.texture)) return 0;
@@ -962,10 +1167,15 @@ private:
             used |= 1u << (ours - std::begin(part_twins_));
         }
         frame_.twins.clear();
-        turns_.shown(used);
+        uint32_t busy = 0;
+        for (PartTwin& t : part_twins_)
+            if (t.read && !bridge_.done(t.read)) busy |= 1u << (&t - part_twins_);
+            else t.read = 0;
+        turns_.shown(used, busy);
         const auto idle = [&](const PartTwin& t) { return now - t.used > kTwinIdleMs; };
         for (PartTwin& t : part_twins_)
             if (t.texture && idle(t)) t = {};
+        if (view_before_.texture && idle(view_before_)) view_before_ = {};
         std::erase_if(old_twins_, idle);
     }
 
@@ -1464,6 +1674,8 @@ private:
             PartsWatch::Found made;
             if (found.copy<0) made=plain_ ? parts_watch_.under(uint64_t(uintptr_t(back)),uintptr_t(queue))
                                           : PartsWatch::Found{0,"nothing is taken back from an HDR picture"};
+            const bool across=made.across;
+            prove_order(made);
             ID3D12Resource* twin=nullptr;       // of its two views, or of the picture whole
             for (const auto* ours : {&frame_.twins,&frame_.cleans})
                 for (const auto& t : *ours)
@@ -1475,6 +1687,30 @@ private:
                                 : std::string("interface in the picture: ")+found.why+"; "+
                                   (made.twin ? "our copy of its views is gone" : made.why);
             views_note_+=" ("+kept_watch_.account()+"; "+parts_watch_.account()+")";
+            if (across || order_proof_.agreed() || order_proof_.against()) {
+                char proof[120];
+                std::snprintf(proof,sizeof proof,"; two queues: the card agrees with their order in %u pictures, %u against",
+                              order_proof_.agreed(),order_proof_.against());
+                views_note_+=proof;
+            }
+            {
+                // Half taken apart is worse than whole: only when all of it can be.
+                const uint64_t shown=uint64_t(uintptr_t(back));
+                const auto view=twin || !parts_watch_.opened(shown) ? parts_watch_.filled(shown) : PartsWatch::Size{};
+                own_views_filled(view.width,view.height);
+                const auto copied=parts_watch_.copied();
+                own_views_copied(copied.width,copied.height);
+                const ViewRoom r=own_views_room();
+                char smaller[140]="";
+                if (view.width)
+                    std::snprintf(smaller,sizeof smaller,"; each view, %dx%d, copied again into the rest of its half",
+                                  view.width,view.height);
+                else if (r.given.width<r.room.width || r.given.height<r.room.height)
+                    std::snprintf(smaller,sizeof smaller,"; views of %ux%u in halves of %ux%u, none copied again beside",
+                                  r.given.width,r.given.height,r.room.width,r.room.height);
+                views_note_+=smaller;
+            }
+            if (both_left_) views_note_+="; the game copies both views to the left: each is put back in its half";
             {
                 char since[160];
                 std::snprintf(since,sizeof since,"; since the start %u whole copies of pictures "
@@ -1502,6 +1738,11 @@ private:
                        sent==Publish::Settling ? DepthDelivery::Settling :
                        sent==Publish::Idle ? DepthDelivery::Idle : DepthDelivery::Failed);
                 without_=sent==Publish::Done;
+                if (without_ && across) {
+                    // The queue that writes it does not wait for the one that reads it now.
+                    const std::lock_guard twins(clean_mutex_);
+                    for (PartTwin& t : part_twins_) if (t.texture.Get()==twin) t.read=bridge_.submitted();
+                }
                 account(sent,true,without_);
                 return;
             }
@@ -2128,6 +2369,7 @@ private:
         }
         if (without_) out += "interface: in the picture, which goes without it too\n";
         if (!views_note_.empty()) out += "two views: " + views_note_ + "\n";
+        if (own_views_mode()) out += weapon.report() + pieces.report();
         out += selection_;
         out += ledger_.text();
         if (!bridge_.last_error().empty()) add("last error: %s\n", bridge_.last_error().c_str());
@@ -2229,12 +2471,22 @@ private:
     struct PartTwin {
         ComPtr<ID3D12Resource> texture;
         double used = 0;
+        uint64_t read = 0;          // the submission of ours that reads it on another queue
     };
     static constexpr double kTwinIdleMs = 2000;
     PartTwin part_twins_[TwinTurns::kPlaces];   // these three under clean_mutex_
     std::vector<PartTwin> old_twins_;           // of another size: the card may not be done
     TwinTurns turns_;
+    PartTwin view_before_;                      // the last view copied, for shift_views
     PartsWatch parts_watch_;
+    // The views copied on one queue and shown by another, under clean_mutex_ too.
+    static constexpr UINT kNumberBytes = 16;
+    std::atomic<bool> crossing_=false;
+    StampWriter12 numbers_;
+    ComPtr<ID3D12Resource> number_now_, numbers_seen_;
+    const uint8_t* numbers_at_ = nullptr;
+    OrderProof order_proof_;
+    std::atomic<bool> both_left_=false, maybe_left_=false;     // what it says, for whoever records
     std::atomic<uint32_t> parts_seen_{0}, parts_kept_{0}, parts_missed_{0}, parts_small_{0},
                           parts_other_{0};
     std::atomic<bool> layered_=false;   // the last picture's interface was apart
@@ -2282,6 +2534,10 @@ ListState* list_of(api::command_list* list) {
     return is_d3d12(list->get_device()) ? list->get_private_data<ListState>() : nullptr;
 }
 
+ID3D12GraphicsCommandList* commands_of(api::command_list* list) {
+    return reinterpret_cast<ID3D12GraphicsCommandList*>(uintptr_t(list->get_native()));
+}
+
 void on_init_device(api::device* device) {
     guarded([&] {
         if (is_d3d12(device))
@@ -2291,7 +2547,9 @@ void on_init_device(api::device* device) {
 }
 void on_destroy_device(api::device* device) {
     guarded([&] {
-        if (is_d3d12(device)) device->destroy_private_data<Capture>();
+        if (!is_d3d12(device)) return;
+        if (Capture* c = capture_of(device)) c->pieces.end();
+        device->destroy_private_data<Capture>();
     });
 }
 
@@ -2341,11 +2599,22 @@ void on_init_pipeline(api::device* device, api::pipeline_layout, uint32_t count,
         }
         if (graphics) c->pipelines.put(pipeline.handle, uint8_t(bits | compare << 4));
         else if (compute) c->pipelines.put(pipeline.handle, kCompute);
+        if (graphics || !compute || !own_views_mode()) return;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (parts[i].type != api::pipeline_subobject_type::compute_shader || !parts[i].count || !parts[i].data) continue;
+            const auto& shader = *static_cast<const api::shader_desc*>(parts[i].data);
+            // One may take the place of another that is gone.
+            if (const auto step = nanite_step(shader.code, shader.code_size); step != NaniteStep::none)
+                c->steps_of.put(pipeline.handle, uint8_t(step));
+        }
     });
 }
 void on_destroy_pipeline(api::device* device, api::pipeline pipeline) {
     guarded([&] {
-        if (Capture* c = capture_of(device)) c->pipelines.remove(pipeline.handle);
+        if (Capture* c = capture_of(device)) {
+            c->pipelines.remove(pipeline.handle);
+            c->steps_of.remove(pipeline.handle);
+        }
     });
 }
 
@@ -2371,6 +2640,9 @@ void on_init_resource(api::device* device, const api::resource_desc& desc,
             may_hold_an_interface(native(resource.handle)))
             if (Capture* c = capture_of(device))
                 c->layers.put(resource.handle, Capture::kMayHold);
+        if (own_views_mode() && desc.type == api::resource_type::buffer &&
+            (desc.usage & api::resource_usage::unordered_access) != api::resource_usage::undefined)
+            if (Capture* c = capture_of(device)) c->pieces.buffer_made(native(resource.handle));
         if (own_views_mode() && desc.type == api::resource_type::texture_2d &&
             (desc.usage & api::resource_usage::render_target) != api::resource_usage::undefined &&
             Capture::one_picture(native(resource.handle)->GetDesc()))
@@ -2400,6 +2672,10 @@ void on_destroy_resource(api::device* device, api::resource resource) {
         if (c && c->depths.get(resource.handle, bits)) c->depth_gone(resource.handle);
         if (c && c->layers.get(resource.handle, bits)) c->layer_gone(resource.handle);
         if (c) c->sheets.remove(resource.handle);
+        if (c && own_views_mode()) {
+            c->weapon.buffer_gone(resource.handle);
+            c->pieces.buffer_gone(resource.handle);
+        }
     });
 }
 // What is shown is never a layer, and must not be held: the game could not resize it.
@@ -2444,6 +2720,7 @@ void bind(api::command_list* list, ListState& s, uint32_t count,
     s.canvases = 0;
     s.canvas_told = false;
     const bool alone = count == 1 && !s.depth, views = own_views_mode();
+    int spoiled = 0;
     for (uint32_t i = 0; i < (std::min)(count, 4u); ++i) {
         if (!targets[i].handle) continue;
         const uint64_t target = list->get_device()->get_resource_from_view(targets[i]).handle;
@@ -2461,6 +2738,7 @@ void bind(api::command_list* list, ListState& s, uint32_t count,
             if (!s.elsewhere) s.elsewhere_on = target;
             s.elsewhere = true;
             s.spoiled[i] = target;
+            ++spoiled;
         } else if (bits == Capture::kMayHold) {
             const D3D12_RESOURCE_DESC d = native(target)->GetDesc();
             s.layer = target;
@@ -2468,6 +2746,8 @@ void bind(api::command_list* list, ListState& s, uint32_t count,
             s.layer_height = float(d.Height);
         }
     }
+    // Unreal blurs the picture and empties the layer there by one draw onto both.
+    s.veil = views && count == 2 && !s.depth && s.canvases == 1 && spoiled == 1;
 }
 
 // What this draw means for the textures that may hold an interface.
@@ -2475,7 +2755,7 @@ void tell_layers(ListState& s, uint64_t vertices) {
     using What = LayerWatch::What;
     if (s.target_count && (s.pipeline & kMasked)) return;
     for (const uint64_t id : s.spoiled)
-        if (id) s.record.layer(id, What::Covered);
+        if (id) s.record.layer(id, s.veil ? What::Laid : What::Covered);
     const bool views = own_views_mode(), blended = views && (s.pipeline & kBlends);
     if (s.elsewhere)
         s.record.layer(0, What::Elsewhere, s.view.width, views ? s.elsewhere_on : 0, blended);
@@ -2516,6 +2796,7 @@ void on_close_list(api::command_list* list) {
         if (auto* s=list_of(list)) {
             s->capture.after_write(list,*s);
             s->capture.checkpoint(list,*s);
+            s->capture.weapon.close(commands_of(list), s->held, !s->in_pass && !s->suspending);
         }
     });
 }
@@ -2642,6 +2923,8 @@ void on_bind_pipeline(api::command_list* list, api::pipeline_stage, api::pipelin
         if (!s) return;
         uint8_t bits;
         s->bound_pipeline=true;
+        s->work.pipeline = pipeline.handle;
+        s->work.step = s->capture.steps_of.get(pipeline.handle, bits) ? NaniteStep(bits) : NaniteStep::none;
         if (!s->capture.pipelines.get(pipeline.handle, bits)) {
             s->kind = ListState::Kind::Unknown;
         } else if (bits == kCompute) {
@@ -2660,6 +2943,114 @@ void on_bind_viewports(api::command_list* list, uint32_t first, uint32_t count,
         if (!s) return;
         s->view = views[0];
         s->record.watch.set_range({views[0].min_depth, views[0].max_depth});
+    });
+}
+
+// What WeaponEyes needs to know of a list: only listened to in a game with two views.
+bool for_graphics(api::shader_stage stages) {
+    return (stages & api::shader_stage::vertex) != static_cast<api::shader_stage>(0);
+}
+bool for_compute(api::shader_stage stages) {
+    return (stages & api::shader_stage::compute) != static_cast<api::shader_stage>(0);
+}
+void on_lay_out(api::command_list* list, api::shader_stage stages, api::pipeline_layout layout, uint32_t first,
+                uint32_t count, const api::descriptor_table* tables, uint32_t, const uint32_t*) {
+    guarded([&] {
+        ListState* s = list_of(list);
+        if (!s) return;
+        if (!count && for_graphics(stages)) s->held.lay_out(layout.handle);
+        if (!for_compute(stages)) return;
+        s->work.lay_out(layout.handle);
+        for (uint32_t i = 0; i < count; ++i)
+            if (auto* const p = s->work.param(first + i)) p->kind = NaniteEyes::Work::table, p->value = tables[i].handle;
+    });
+}
+// What NaniteEyes puts back after itself.
+void on_words(api::command_list* list, api::shader_stage stages, api::pipeline_layout, uint32_t place, uint32_t first,
+              uint32_t count, const void* values) {
+    if (!for_compute(stages)) return;
+    guarded([&] { if (ListState* s = list_of(list)) s->work.set_words(place, first, count, values); });
+}
+void on_address(NaniteEyes::Work& work, uint32_t place, const api::descriptor_table_update& update) {
+    using Work = NaniteEyes::Work;
+    Work::Param* const p = work.param(place);
+    if (!p) return;
+    p->kind = Work::nothing;
+    if (update.count != 1 || !update.descriptors) {
+        work.odd = true;
+        return;
+    }
+    switch (update.type) {
+    case api::descriptor_type::constant_buffer: p->kind = Work::constants; break;
+    case api::descriptor_type::buffer_shader_resource_view: p->kind = Work::read; break;
+    case api::descriptor_type::buffer_unordered_access_view: p->kind = Work::written; break;
+    default: work.odd = true; return;           // rays, or what comes after them
+    }
+    const auto& at = *static_cast<const api::buffer_range*>(update.descriptors);
+    p->buffer = at.buffer.handle ? native(at.buffer.handle) : nullptr;
+    p->offset = at.offset;
+}
+void on_init_layout(api::device* device, uint32_t count, const api::pipeline_layout_param* params,
+                    api::pipeline_layout layout) {
+    guarded([&] {
+        Capture* c = capture_of(device);
+        if (!c || !layout.handle) return;
+        int resources = -1;
+        int8_t constants[4] = {-1, -1, -1, -1};
+        for (uint32_t i = 0; i < count && i < NaniteEyes::Work::kMost; ++i) {
+            const api::pipeline_layout_param& p = params[i];
+            const auto its = [&](const api::descriptor_range& r) {
+                const bool table = p.type == api::pipeline_layout_param_type::descriptor_table ||
+                                   p.type == api::pipeline_layout_param_type::descriptor_table_with_flags;
+                if (r.dx_register_space) return;
+                if (table && resources < 0 && !r.binding && !r.dx_register_index && r.count >= 5 &&
+                    (r.type == api::descriptor_type::buffer_shader_resource_view ||
+                     r.type == api::descriptor_type::texture_shader_resource_view))
+                    resources = int(i);
+                if (!table && r.type == api::descriptor_type::constant_buffer && r.dx_register_index < 4)
+                    constants[r.dx_register_index] = int8_t(i);
+            };
+            switch (p.type) {
+            case api::pipeline_layout_param_type::push_descriptors: its(p.push_descriptors); break;
+            case api::pipeline_layout_param_type::descriptor_table:
+            case api::pipeline_layout_param_type::push_descriptors_with_ranges:
+                for (uint32_t k = 0; k < p.descriptor_table.count; ++k) its(p.descriptor_table.ranges[k]);
+                break;
+            case api::pipeline_layout_param_type::descriptor_table_with_flags:
+            case api::pipeline_layout_param_type::push_descriptors_with_ranges_and_flags:
+                for (uint32_t k = 0; k < p.descriptor_table_with_flags.count; ++k) its(p.descriptor_table_with_flags.ranges[k]);
+                break;
+            default: break;
+            }
+        }
+        c->pieces.laid_out(layout.handle, resources, constants);
+    });
+}
+void on_constants(api::command_list* list, api::shader_stage stages, api::pipeline_layout, uint32_t place,
+                  const api::descriptor_table_update& update) {
+    if (for_compute(stages)) guarded([&] { if (ListState* s = list_of(list)) on_address(s->work, place, update); });
+    if (!for_graphics(stages)) return;
+    guarded([&] {
+        ListState* s = list_of(list);
+        if (!s) return;
+        if (update.type != api::descriptor_type::constant_buffer || update.count != 1 || !update.descriptors)
+            return s->held.unset(place);
+        const auto& at = *static_cast<const api::buffer_range*>(update.descriptors);
+        if (at.buffer.handle) s->held.set(place, native(at.buffer.handle), at.offset);
+        else s->held.unset(place);
+    });
+}
+void on_index_buffer(api::command_list* list, api::resource buffer, uint64_t offset, uint32_t) {
+    guarded([&] {
+        if (ListState* s = list_of(list)) s->held.index_buffer = buffer.handle, s->held.index_offset = offset;
+    });
+}
+void on_scissors(api::command_list* list, uint32_t first, uint32_t count, const api::rect* rects) {
+    guarded([&] {
+        ListState* s = list_of(list);
+        if (!s) return;
+        s->held.one_scissor = !first && count == 1;
+        if (s->held.one_scissor) s->held.scissor = {rects->left, rects->top, rects->right, rects->bottom};
     });
 }
 
@@ -2684,6 +3075,7 @@ void on_barrier(api::command_list* list, uint32_t count, const api::resource* re
             }
             uint8_t bits;
             if (from[i] == to[i] || !resources[i].handle) continue;
+            if (views) s->capture.pieces.moved(resources[i].handle, uint32_t(to[i]));
             const auto id=resources[i].handle;
             // Said after the whole call: one that changes twice in it is no longer as told here.
             if (steps_on != Steps::off && std::count_if(resources, resources + count, [&](api::resource r) { return r.handle == id; }) == 1)
@@ -2789,9 +3181,18 @@ bool on_draw(api::command_list* list, uint32_t vertices, uint32_t instances, uin
     drawn(list, uint64_t(vertices) * instances, 0);
     return false;
 }
-bool on_draw_indexed(api::command_list* list, uint32_t indices, uint32_t instances, uint32_t,
-                     int32_t, uint32_t) {
+bool on_draw_indexed(api::command_list* list, uint32_t indices, uint32_t instances, uint32_t first,
+                     int32_t base, uint32_t first_instance) {
     drawn(list, uint64_t(indices) * instances, 0);
+    bool made = false;
+    if (own_views_mode())
+        guarded([&] {
+            ListState* s = list_of(list);
+            if (s && s->depth)
+                made = s->capture.weapon.draw(commands_of(list), s->held,
+                                              {indices, instances, first, base, first_instance});
+        });
+    if (made) return true;
     return false;
 }
 bool on_mesh(api::command_list* list, uint32_t, uint32_t, uint32_t) {
@@ -2803,6 +3204,20 @@ bool on_dispatch(api::command_list* list, uint32_t, uint32_t, uint32_t) {
         ListState* s = list_of(list);
         if (!s) return;
         s->capture.after_write(list,*s);
+        if (s->work.step != NaniteStep::none && own_views_mode() && !s->in_pass && !s->suspending) {
+            struct Binder final : NaniteEyes::Binder {
+                api::command_list* const list;
+                explicit Binder(api::command_list* l) : list(l) {}
+                void lay(uint64_t layout) override {
+                    list->bind_descriptor_tables(api::shader_stage::all_compute, {layout}, 0, 0, nullptr);
+                }
+                void bind(uint64_t layout, uint32_t place, uint64_t table) override {
+                    const api::descriptor_table its = {table};
+                    list->bind_descriptor_tables(api::shader_stage::all_compute, {layout}, place, 1, &its);
+                }
+            } binder(list);
+            s->capture.pieces.before(commands_of(list), s->work, binder, s->capture.weapon);
+        }
         if (!diary_on) return;
         PassLog::State state;
         state.compute = true;
@@ -2810,22 +3225,26 @@ bool on_dispatch(api::command_list* list, uint32_t, uint32_t, uint32_t) {
     });
     return false;
 }
-bool on_indirect(api::command_list* list, api::indirect_command type, api::resource, uint64_t,
+bool on_indirect(api::command_list* list, api::indirect_command type, api::resource arguments, uint64_t offset,
                  uint32_t count, uint32_t) {
     // Direct3D 12 does not say what an indirect command is: the pipeline does. How many
     // there really are is only known to the card; `count` is the most there can be.
-    const ListState* s = list_of(list);
+    ListState* s = list_of(list);
     if (!s) return false;
     if (type != api::indirect_command::dispatch && type != api::indirect_command::dispatch_rays &&
-        s->kind == ListState::Kind::Draws)
+        s->kind == ListState::Kind::Draws) {
         drawn(list, 0, std::clamp(count, 1u, 64u));
-    else
+        // The weapon may be among these too: seen when it comes through to the card's list.
+        if (own_views_mode() && s->depth)
+            guarded([&] { s->capture.weapon.indirect(commands_of(list), s->held, native(arguments.handle), offset); });
+    } else {
         on_dispatch(list, 0, 0, 0);
+    }
     return false;
 }
 
 void note_copy(api::command_list* list, const char* what, api::resource from, api::resource to,
-               bool whole = false) {
+               bool whole = false, const char* arrow = " ->") {
     guarded([&] {
         ListState* s = to.handle ? list_of(list) : nullptr;
         uint8_t bits;
@@ -2842,10 +3261,11 @@ void note_copy(api::command_list* list, const char* what, api::resource from, ap
             D3D12_RESOURCE_DESC d;
             if (s->capture.like_shown(to.handle, d))
                 s->record.part({PartsWatch::What::Whole, to.handle, from.handle, twin, {},
-                                int(d.Width), int(d.Height)});
+                                int(d.Width), int(d.Height), 0, false, 0,
+                                shown ? s->capture.number_seen(list, *s) : 0});
         }
         if (s && diary_on && native(to.handle)->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D)
-            s->record.log.note(what, native(from.handle), " ->", native(to.handle));
+            s->record.log.note(what, native(from.handle), arrow, native(to.handle));
     });
 }
 void watch_depth_copy(api::command_list* list, api::resource from) {
@@ -2884,14 +3304,19 @@ bool on_copy_region(api::command_list* list, api::resource from, uint32_t subres
                     a.DepthOrArraySize == 1 && b.DepthOrArraySize == 1 && all(from_box) &&
                     all(to_box);
         });
-    note_copy(list, whole ? "copy" : "copy part of", from, to, whole);
+    char arrow[64] = " ->";
+    if (!whole && from_box)
+        std::snprintf(arrow, sizeof arrow, " (%ux%u to %u,%u) ->", from_box->right - from_box->left,
+                      from_box->bottom - from_box->top, to_box ? to_box->left : 0, to_box ? to_box->top : 0);
+    note_copy(list, whole ? "copy" : "copy part of", from, to, whole, arrow);
+    bool made = false;
     if (!whole && !to_part && from.handle && to.handle && own_views_mode())
         guarded([&] {
             if (ListState* s = list_of(list))
-                s->capture.keep_part(list, *s, from.handle, subresource, from_box, to.handle,
-                                     to_box);
+                made = s->capture.keep_part(list, *s, from.handle, subresource, from_box, to.handle,
+                                            to_box);
         });
-    return false;
+    return made;
 }
 
 void on_execute_list(api::command_queue* queue, api::command_list* list) {
@@ -2995,6 +3420,13 @@ void register_d3d12() {
     reshade::register_event<addon_event::init_swapchain>(on_init_swapchain);
     reshade::register_event<addon_event::destroy_swapchain>(on_destroy_swapchain);
     reshade::register_event<addon_event::present>(on_present);
+    if (!own_views_mode()) return;
+    reshade::register_event<addon_event::bind_descriptor_tables>(on_lay_out);
+    reshade::register_event<addon_event::push_descriptors>(on_constants);
+    reshade::register_event<addon_event::push_constants>(on_words);
+    reshade::register_event<addon_event::init_pipeline_layout>(on_init_layout);
+    reshade::register_event<addon_event::bind_index_buffer>(on_index_buffer);
+    reshade::register_event<addon_event::bind_scissor_rects>(on_scissors);
 }
 
 }  // namespace sj3d

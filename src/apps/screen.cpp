@@ -4,6 +4,7 @@
 #include "apps/edid.h"
 
 #include <bcrypt.h>
+#include "core/journal_file.h"
 #include "core/paths.h"
 
 #include <algorithm>
@@ -75,21 +76,24 @@ void disable_test_journal() { test_session = true; }
 
 void journal(const char* format, ...) {
     if (test_session) return;
-    static std::FILE* const file = [] {
+    // Never closed: what ends after main still writes. Every line is on the disk already.
+    static JournalFile& file = [] () -> JournalFile& {
         std::filesystem::create_directories(captures());
-        return _wfopen((captures() / L"engine.log").c_str(), L"ab");
+        return *new JournalFile(captures() / L"engine.log", 64 << 20);
     }();
-    if (!file) return;
     SYSTEMTIME t;
     GetLocalTime(&t);
-    std::fprintf(file, "%04d-%02d-%02d %02d:%02d:%02d  ", t.wYear, t.wMonth, t.wDay, t.wHour,
-                 t.wMinute, t.wSecond);
-    va_list args;
+    char when[32];
+    std::snprintf(when, sizeof when, "%04d-%02d-%02d %02d:%02d:%02d  ", t.wYear, t.wMonth, t.wDay,
+                  t.wHour, t.wMinute, t.wSecond);
+    va_list args, again;
     va_start(args, format);
-    std::vfprintf(file, format, args);
+    va_copy(again, args);
+    std::string text(size_t((std::max)(0, std::vsnprintf(nullptr, 0, format, args))), '\0');
+    std::vsnprintf(text.data(), text.size() + 1, format, again);
+    va_end(again);
     va_end(args);
-    std::fputc('\n', file);
-    std::fflush(file);
+    file.line(when + text);
 }
 
 bool Screen::look() {

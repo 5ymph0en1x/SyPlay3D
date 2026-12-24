@@ -1,7 +1,13 @@
+#include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <string>
+#include <thread>
+#include <vector>
 
 #include "apps/edid.h"
 #include "apps/nvidia_mode.h"
@@ -9,6 +15,7 @@
 #include "apps/game_framegen.h"
 #include "check.h"
 #include "core/frame_file.h"
+#include "core/journal_file.h"
 #include "core/layout.h"
 #include "core/profile.h"
 
@@ -123,6 +130,19 @@ TEST(layout_full_sbs_desktop) {
     CHECK((desktop_sbs(5120, 1080).eye[1] == Rect{2880, 0, 1920, 1080}));
 }
 
+// What a game that draws its own two views may draw exactly: the launcher sizes the
+// game's window on the same numbers (EyeSharpness.Eye in OwnViews.cs).
+TEST(layout_an_eye_is_told_at_its_full_size) {
+    const auto same = [](Rect r, int w, int h) { return r == Rect{0, 0, w, h}; };
+    CHECK(same(whole_eye(Signal::Fp720), 1280, 720) && same(whole_eye(Signal::Fp1080), 1920, 1080));
+    // Squeezed on the way, whole on the screen.
+    CHECK(same(whole_eye(Signal::Sbs1080), 1920, 1080) && same(whole_eye(Signal::Tab1080), 1920, 1080));
+    CHECK(same(whole_eye(Signal::Anaglyph), 1920, 1080) && same(whole_eye(Signal::FullSbs), 1920, 1080));
+    const auto desk = desktop_sbs(5120, 1440), oled = desktop_sbs(2560, 1440);
+    CHECK(same(whole_eye(Signal::FullSbs, &desk), 2560, 1440));
+    CHECK(same(whole_eye(Signal::FullSbs, &oled), 1280, 720));
+}
+
 TEST(layout_names) {
     Signal s = Signal::Anaglyph;
     CHECK(parse_signal("tab1080", s) && s == Signal::Tab1080);
@@ -153,6 +173,100 @@ static FrameData small_frame() {
 
 static fs::path temp_file(const char* name) {
     return fs::temp_directory_path() / name;
+}
+
+static std::string all_of(const fs::path& file) {
+    std::ifstream in(file, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), {});
+}
+
+static std::string numbered(int i) {
+    char text[32];
+    std::snprintf(text, sizeof text, "line %06d of the day", i);
+    return text;
+}
+
+TEST(journal_never_outgrows_its_room) {
+    const fs::path folder = temp_file("sj3d_test_journal");
+    fs::remove_all(folder);
+    fs::create_directories(folder);
+    const fs::path log = folder / "engine.log", before = folder / "engine.previous.log";
+    const auto taken = [&] {
+        uintmax_t all = 0;
+        for (const auto& f : fs::directory_iterator(folder)) all += f.file_size();
+        return all;
+    };
+    constexpr uintmax_t kMost = 4000;
+
+    // One long session: the limit holds at every line, and what is left is the end, whole.
+    uintmax_t worst = 0;
+    {
+        JournalFile journal(log, kMost);
+        for (int i = 0; i < 2000; ++i) {
+            journal.line(numbered(i));
+            worst = (std::max)(worst, taken());
+        }
+    }
+    CHECK_MSG(worst <= kMost, "%llu bytes", static_cast<unsigned long long>(worst));
+    const auto last_of = [&](int end) {
+        const std::string text = all_of(before) + all_of(log);
+        const int lines = int(std::count(text.begin(), text.end(), '\n'));
+        std::string expected;
+        for (int i = end - lines; i < end; ++i) expected += numbered(i) + "\n";
+        return text == expected ? lines : -1;
+    };
+    CHECK(last_of(2000) >= 80);
+
+    // The next session goes on after it.
+    { JournalFile(log, kMost).line(numbered(2000)); }
+    CHECK(last_of(2001) >= 80);
+
+    // Left by a version that never erased anything: both are cut down, before a line is written.
+    std::string huge;
+    for (int i = 0; i < 9000; ++i) huge += numbered(i) + "\n";
+    std::ofstream(before, std::ios::binary) << huge;
+    std::ofstream(log, std::ios::binary) << huge;
+    {
+        JournalFile journal(log, kMost);
+        CHECK(taken() <= kMost);
+        journal.line(numbered(9000));
+    }
+    CHECK(taken() <= kMost && last_of(9001) >= 70);
+
+    // The one before is too long, and the other is not: it is cut down all the same.
+    std::ofstream(before, std::ios::binary) << huge;
+    std::ofstream(log, std::ios::binary) << numbered(9000) << "\n";
+    { JournalFile journal(log, kMost); }
+    CHECK(taken() <= kMost && last_of(9001) >= 70);
+
+    // Another engine writes in it: nothing is lost, and the room is found again after it.
+    std::ofstream(log, std::ios::binary) << huge;
+    if (std::FILE* other = _wfopen(log.c_str(), L"ab")) {
+        JournalFile journal(log, kMost);
+        journal.line("still here");
+        CHECK(all_of(log) == huge + "still here\n");
+        std::fclose(other);
+        for (int i = 0; i < 200; ++i) journal.line(numbered(i));
+    } else {
+        CHECK(false);
+    }
+    CHECK(taken() <= kMost && last_of(200) >= 80);
+
+    // Several threads: every line is whole.
+    fs::remove(log);
+    fs::remove(before);
+    {
+        JournalFile journal(log, kMost);
+        std::vector<std::thread> writers;
+        for (int w = 0; w < 4; ++w)
+            writers.emplace_back([&] { for (int i = 0; i < 500; ++i) journal.line(numbered(i)); });
+        for (auto& w : writers) w.join();
+    }
+    const std::string text = all_of(before) + all_of(log);
+    CHECK(taken() <= kMost && text.size() % (numbered(0).size() + 1) == 0);
+    for (size_t at = 0; at < text.size(); at += numbered(0).size() + 1)
+        if (text.compare(at, 5, "line ") || text[at + numbered(0).size()] != '\n') { CHECK(false); break; }
+    fs::remove_all(folder);
 }
 
 TEST(frame_file_round_trip) {
@@ -220,6 +334,9 @@ TEST(profile_of_a_game) {
     CHECK(with("# mine\r\n\r\nrelief = 0.02   # strong\r\nconvergence=0.03\r\n"));
     CHECK(p.relief && *p.relief == 0.02f && p.convergence && *p.convergence == 0.03f);
     CHECK(with("objective_markers = 1") && p.objective_markers == 1.0f);
+    // What a game pins on its world goes on what it covers, unless its profile says no.
+    CHECK(markers_wanted(p) && markers_wanted(Profile()));
+    CHECK(with("objective_markers = 0") && !markers_wanted(p));
     for (const char* wrong : {"objective_markers = 2", "relief", "relief = ", "relief = a lot", "relief = 0.5",
                               "relef = 0.01", "sight_x = nan"}) {
         CHECK_MSG(!with(wrong), "%s", wrong);

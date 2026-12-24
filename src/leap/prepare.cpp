@@ -188,10 +188,18 @@ Result prepare(Device& device, Store& store, const Options& options, Log& log) {
         if (!id.empty()) store.report(id, head + log.text() + more);
         return result;
     };
-    // A failed preparation: nothing starts again by itself for this device.
+    // A failed preparation: nothing starts again by itself for this device. It is suspended since `begin` already;
+    // what is written here is why.
+    const auto suspend = [&](const std::string& why) {
+        if (!store.fail(id, why)) say("why it failed could not be kept on this PC");
+    };
     const auto fail = [&](const std::string& why) {
-        store.fail(id, why);
+        suspend(why);
         return end(Result::Failed, "failed: " + why);
+    };
+    const auto ready = [&](std::string line) {
+        if (!store.done(id)) say("the suspension could not be lifted: it will have to be asked again next time");
+        return end(Result::Ready, std::move(line));
     };
 
     const Seen first = device.seen();
@@ -240,6 +248,8 @@ Result prepare(Device& device, Store& store, const Options& options, Log& log) {
     }
 
     const bool for_good = !options.checks_only;
+    if (for_good && !store.begin(id))
+        return end(Result::Refused, "refused: a failure could not be kept on this PC, nothing was written");
     if (!device.flash({kImage, kImageSize}, kept, for_good, log))
         return for_good ? fail("the write did not complete; the Leap Motion still runs its maker's firmware")
                         : end(Result::Failed, "failed: the checks before the write did not pass");
@@ -271,7 +281,7 @@ Result prepare(Device& device, Store& store, const Options& options, Log& log) {
         if (since >= kStockBy) {
             const std::string why = "nothing answers after 85 s: unplug the Leap Motion and plug it back in; "
                                     "if it no longer appears as a camera, see SHUTTER.md";
-            store.fail(id, why);
+            suspend(why);
             return end(Result::Unknown, "unknown: " + why);
         }
     }
@@ -280,7 +290,7 @@ Result prepare(Device& device, Store& store, const Options& options, Log& log) {
     switch (ask_mark(device, mark)) {
         case Told::Emitter:
             more = "\nmark not checked: the emitter was started before the loader could be asked\n";
-            return end(Result::Ready, "ready: the emitter came first, mark not checked");
+            return ready("ready: the emitter came first, mark not checked");
         case Told::Silent: return fail("the loader appeared but does not answer");
         case Told::Mark: break;
     }
@@ -290,7 +300,7 @@ Result prepare(Device& device, Store& store, const Options& options, Log& log) {
     more = "\n";
     tell_found(device, more);
     tell_black_box(device, more);
-    return end(Result::Ready, "ready");
+    return ready("ready");
 }
 
 }  // namespace sj3d::leaptool

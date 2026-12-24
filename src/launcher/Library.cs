@@ -76,7 +76,8 @@ namespace SyPlay {
         // The parts whose size follows the window's, and nothing else.
         void Fit(double wide,double high) {
             if(Shown("CardPane")) return;
-            Find<Grid>("HeroPane").Height=Math.Max(300,Math.Min(440,Math.Min(wide*.283,high*.42)));
+            // A whole number: between two rows of pixels, its lower edge would show as a line.
+            Find<Grid>("HeroPane").Height=Math.Round(Math.Max(300,Math.Min(440,Math.Min(wide*.283,high*.42))));
             Find<Grid>("SearchPane").Width=Math.Max(110,Math.Min(320,wide-840));
             Text("Store").Visibility=Show(wide>=1040);
         }
@@ -250,10 +251,9 @@ namespace SyPlay {
 
         Game heroOf;
         int heroTurn;
-        // The word on the game chosen, beside where it comes from.
+        // Where the game chosen comes from, and what is known of it.
         void ShowGameLine() {
             Text("GameDetail").Text=game.Detail;
-            Text("GameDetail").Foreground=(Brush)new BrushConverter().ConvertFromString(game.Tint);
             Text("GameSource").Text=game.Source;
             Find<StackPanel>("GameLine").ToolTip=game.Tip;
         }

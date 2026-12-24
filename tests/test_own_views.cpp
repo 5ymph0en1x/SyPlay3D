@@ -12,6 +12,7 @@
 #include "apps/views_of.h"
 #include "bridge/own_views.h"
 #include "check.h"
+#include "fake_resize.h"
 #include "fake_stereo.h"
 
 using namespace sj3d;
@@ -186,6 +187,30 @@ struct Image {
         else code(0x1800, fake_stereo::kShortFraming);
         pointer(at, origin + 0x1200), pointer(at + 24, origin + 0x1400), pointer(at + 32, origin + 0x1800);
     }
+    // The same table as Clang builds it: one form of framing, the short one.
+    void stereo_clang(uint32_t at, uint64_t origin) {
+        code(0x1200, fake_stereo::kRectangleClang);
+        code(0x1400, fake_stereo::kPositionClang);
+        code(0x1800, fake_stereo::kShortFramingClang);
+        pointer(at, origin + 0x1200), pointer(at + 24, origin + 0x1400), pointer(at + 32, origin + 0x1800);
+    }
+    // The list of its functions, at 0x3800, in order; all of them in one piece.
+    void functions(std::initializer_list<RUNTIME_FUNCTION> list) {
+        auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(bytes.data() + 0x80);
+        nt->OptionalHeader.SizeOfImage = uint32_t(bytes.size());
+        nt->OptionalHeader.NumberOfRvaAndSizes = 16;
+        nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION] = {
+            0x3800, uint32_t(list.size() * sizeof(RUNTIME_FUNCTION))};
+        memcpy(&bytes[0x3800], list.begin(), list.size() * sizeof(RUNTIME_FUNCTION));
+        bytes[0x3900] = 1;                       // a plain one: version 1, no code
+    }
+    // Code at `at` that takes the address of what is at `of`.
+    void takes(uint32_t at, uint32_t of) {
+        const uint8_t lea[] = {0x48, 0x8D, 0x15};
+        code(at, lea);
+        const int32_t far_away = int32_t(of) - int32_t(at + 7);
+        memcpy(&bytes[at + 3], &far_away, 4);
+    }
     void pointer(uint32_t at, uint64_t value) { memcpy(&bytes[at], &value, sizeof value); }
     uint64_t here(uint32_t rva) const { return uint64_t(reinterpret_cast<uintptr_t>(bytes.data())) + rva; }
 };
@@ -212,6 +237,28 @@ TEST(own_views_finds_the_stereo_table) {
             CHECK(t.known() == (kKnownRectangle | kKnownFraming | kKnownSpacing |
                                 (long_form ? 0 : kKnownShort)));
         }
+    for (const bool loaded : {true, false}) {    // by the other compiler
+        Image image;
+        image.stereo_clang(0x3018, loaded ? image.here(0) : 0x140000000ull);
+        const StereoTable t = find_stereo_table(image.bytes.data());
+        CHECK(t.table_rva == 0x3018 && t.rectangle_rva == 0x1200 && t.member == 0x1C && t.spacing &&
+              t.framing == FramingForm::short_form &&
+              t.known() == (kKnownRectangle | kKnownFraming | kKnownSpacing | kKnownShort));
+        Image other = image;
+        other.pointer(0x3018, other.here(0x1200));
+        other.bytes[0x1200 + 72] ^= 0x10;
+        CHECK(!find_stereo_table(other.bytes.data()).table);
+        // Neither the framing nor the distance is taken for what it no longer is.
+        other = image;
+        for (const uint32_t slot : {0u, 24u, 32u})
+            other.pointer(0x3018 + slot, other.here(slot == 0 ? 0x1200 : slot == 24 ? 0x1400 : 0x1800));
+        other.bytes[0x1800 + 0x5E] = 0, other.bytes[0x1400 + 0x31] = 0;
+        CHECK(find_stereo_table(other.bytes.data()).known() == kKnownRectangle);
+        // One of each: which is the game's is not known.
+        other.code(0x1300, fake_stereo::kRectangle);
+        CHECK(!find_stereo_table(other.bytes.data()).table &&
+              find_stereo_table(other.bytes.data()).why == ViewsState::ambiguous);
+    }
     {   // The landmark's one free byte may be any; any other byte may not.
         Image image;
         image.stereo(0x3018, image.here(0));
@@ -366,6 +413,85 @@ TEST(own_views_takes_the_three_functions_and_gives_them_back) {
     ProjectionHook::picture(16, 9);
 }
 
+// The other compiler's, run for real as well: a program laid out where code may run.
+TEST(own_views_takes_the_functions_of_another_compiler) {
+    auto* const at = static_cast<uint8_t*>(
+        VirtualAlloc(nullptr, 0x5000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    CHECK(at);
+    if (!at) return;
+    Image image;
+    image.stereo_clang(0x3018, uint64_t(reinterpret_cast<uintptr_t>(at)));
+    memcpy(at, image.bytes.data(), image.bytes.size());
+    ViewsLink game;
+    CHECK(game.create(GetCurrentProcessId()));
+    ProjectionHook::picture(640, 360);
+    const StereoTable table = find_stereo_table(at);
+    CHECK(table.table && RectangleHook::install(table.at(StereoTable::kRectangle), game.block()) &&
+          SpacingHook::install(table.at(StereoTable::kSpacing), game.block()));
+    InterlockedExchange(&game.block()->state,
+                        LONG(ProjectionHook::install(table.projection(), game.block())));
+    InterlockedExchange(&game.block()->known, table.known());
+    if (table.table) {
+        const int wrong = fake_stereo::taken_and_right(table.table, false, 640.0 / 360.0);
+        CHECK_MSG(wrong == 0, "wrong: %d", wrong);
+    }
+    ProjectionHook::remove(), RectangleHook::remove(), SpacingHook::remove();
+    CHECK(!memcmp(at + 0x3018, &image.bytes[0x3018], 40));
+    ProjectionHook::picture(16, 9);
+    VirtualFree(at, 0, MEM_RELEASE);
+}
+
+// The game's own function that changes the size of its picture: found by the words it
+// writes, where it begins, and never mistaken for another.
+TEST(own_views_finds_how_the_game_changes_its_size) {
+    const uint8_t by_microsoft[] = {0x45, 0x85, 0xC0}, by_clang[] = {0x41, 0x83, 0xF8, 0x02};
+    const auto program = [&](bool clang) {
+        Image image;
+        memcpy(&image.bytes[0x3100], L"\0%dx%d%s", 18);
+        image.takes(0x1A40, 0x3102);
+        if (clang) image.code(0x1A20, by_clang);
+        else image.code(0x1A20, by_microsoft);
+        image.functions({{0x1200, 0x1300, 0x3900}, {0x1A00, 0x1AF0, 0x3900}, {0x1C00, 0x1CF0, 0x3900}});
+        return image;
+    };
+    for (const bool clang : {false, true}) {
+        const Image image = program(clang);
+        const ResizeSite site = find_resize_function(image.bytes.data());
+        CHECK(site.rva == 0x1A00 && site.function == image.bytes.data() + 0x1A00 &&
+              site.why == ViewsState::nothing);
+    }
+    {   // In two pieces: the second says which is the first.
+        Image image = program(false);
+        image.takes(0x1A40, 0x3200), image.takes(0x1C10, 0x3102);
+        const RUNTIME_FUNCTION first{0x1A00, 0x1AF0, 0x3900};
+        image.bytes[0x3910] = 1 | UNW_FLAG_CHAININFO << 3;
+        memcpy(&image.bytes[0x3914], &first, sizeof first);
+        image.functions({{0x1200, 0x1300, 0x3900}, first, {0x1C00, 0x1CF0, 0x3910}});
+        CHECK(find_resize_function(image.bytes.data()).rva == 0x1A00);
+    }
+    {   // Two functions, none that is told how, one in no list, no such words, no program.
+        Image twice = program(false), dumb = program(false), loose = program(false), silent = program(false);
+        twice.takes(0x1C40, 0x3102), twice.code(0x1C20, by_microsoft);
+        CHECK(!find_resize_function(twice.bytes.data()).function &&
+              find_resize_function(twice.bytes.data()).why == ViewsState::ambiguous);
+        dumb.bytes[0x1A21] = 0;
+        CHECK(!find_resize_function(dumb.bytes.data()).function);
+        loose.functions({{0x1200, 0x1300, 0x3900}});
+        CHECK(!find_resize_function(loose.bytes.data()).function);
+        silent.bytes[0x3102] = 'x';
+        CHECK(!find_resize_function(silent.bytes.data()).function);
+        const std::vector<uint8_t> nothing(0x1000, 0);
+        CHECK(!find_resize_function(nothing.data()).function);
+    }
+    // This very program has one, as a game has.
+    fake_resize::wanted = {};
+    const ResizeSite own = find_resize_function(GetModuleHandleW(nullptr));
+    CHECK(own.function == reinterpret_cast<void*>(&fake_resize::request));
+    fake_resize::request(5120, 2880, 2);
+    CHECK(fake_resize::wanted.width == 5120 && fake_resize::wanted.height == 2880 &&
+          fake_resize::wanted.how == 2);
+}
+
 // A thread of the game that is inside one of our functions as they are given back: they
 // are not unloaded under it.
 namespace {
@@ -405,6 +531,21 @@ TEST(own_views_refuses_another_version) {
     game.block()->version = kViewsVersion;
     CHECK(engine.open(GetCurrentProcessId()) && !engine.other_version());
 }
+// A capture of before 0.6.9 is still in the game, whose block is shorter: it opens, and what
+// that capture does not know is nothing.
+TEST(own_views_opens_a_shorter_block) {
+    const auto name = views_block_name(GetCurrentProcessId());
+    const HANDLE old = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                          offsetof(ViewsBlock, copied), name.c_str());
+    CHECK(old && GetLastError() != ERROR_ALREADY_EXISTS);
+    auto* const theirs = static_cast<ViewsBlock*>(MapViewOfFile(old, FILE_MAP_ALL_ACCESS, 0, 0, 0));
+    CHECK(theirs);
+    theirs->version = kViewsVersion, theirs->magic = kViewsMagic, theirs->given_width = 2560;
+    ViewsLink engine;
+    CHECK(engine.open(GetCurrentProcessId()) && engine.block()->given_width == 2560 && !engine.block()->copied);
+    UnmapViewOfFile(theirs);
+    CloseHandle(old);
+}
 
 // On real games, when a list of them is given: SYPLAY_TEST_UNREAL_GAMES is a text file,
 // one program a line and what is expected of it, `<long|short|none>[,far]|<path>`, `far`
@@ -440,6 +581,9 @@ TEST(own_views_reads_the_listed_games) {
                                  : t.framing == FramingForm::short_form ? "short" : "none";
         std::printf("    %-34s table +%X, %.0f ms\n", path.stem().string().c_str(), t.table_rva, ms);
         std::printf("    %s\n", views_answer(program.data()).c_str());
+        const ResizeSite resize = find_resize_function(program.data());
+        std::printf("    its size is changed at +%X\n", resize.rva);
+        CHECK_MSG(resize.function || expected == "none", "%s", line.c_str());
         CHECK_MSG(form == expected && argument == (expected != "none") && t.spacing == spaced,
                   "%s", line.c_str());
     }

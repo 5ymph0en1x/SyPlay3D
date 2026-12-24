@@ -65,6 +65,24 @@ TEST(flat_capture_writes_readable_grids) {
               text.find("across queues, 2 grids: 0 agree, 0 neutral, 2 against (")!=text.npos,"%s",text.c_str());
 }
 
+// Key C in relief: the depth that was chosen and the others, each on a line of its own.
+TEST(flat_capture_tells_depths_of_one_size_apart) {
+    Desk d;
+    CHECK(d.capture.start(d.id,5,d.stem,0,{},"Relief capture"));
+    for(int i=1;i<=6;++i) {
+        auto g=probe_grid(i,DepthSite::Present,i%2?0:1);
+        g->tag.resource=i%2?35:37;
+        d.send(*g);
+        CHECK(!d.capture.tick(i*100));
+    }
+    const auto n=d.finish(2100);
+    const auto& text=d.capture.report();
+    CHECK_MSG(n && *n==6 && text.starts_with("Relief capture: 6 depth grids") &&
+              text.find("\n  R35 2560x1440 present, 3 grids: 3 agree")!=text.npos &&
+              text.find("\n  R37 2560x1440 present, 3 grids: 0 agree, 0 neutral, 3 against (")!=text.npos,"%s",text.c_str());
+    CHECK(!fs::exists(d.stem.string()+".png"));     // the capture beside it holds the picture
+}
+
 TEST(flat_capture_ignores_a_second_press) {
     Desk d;
     CHECK(d.capture.start(d.id,5,d.stem,0));

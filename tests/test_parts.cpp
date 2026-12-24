@@ -355,6 +355,73 @@ TEST(parts_whole_copies_count_as_one) {
     CHECK(t.why("already"));
 }
 
+// Guns of Eschaton, 22 December 2026: both views are copied to the left of the picture,
+// one over the other, and its right half is never written again.
+TEST(parts_both_views_copied_to_the_left) {
+    Told t;
+    const auto asked = [&](Rect at, uint64_t on = kOwn, uint64_t from = kEyeL) {
+        t.w.add({What::Asked, on, from, 0, at, kW, kH}, t.lane);
+    };
+    // `drawn`: where a right view is drawn too. It always is somewhere, before it is copied.
+    const auto pictures = [&](int count, Rect a, Rect b, uint64_t on = kOwn, uint64_t drawn = kEyeR) {
+        for (int i = 0; i < count; ++i) {
+            t.opaque(drawn, kRight, 3);
+            asked(a);
+            asked(b, on, kEyeR);
+            t.w.next_frame();
+        }
+    };
+    const int enough = PartsWatch::kAlike;
+    // Not at once: several pictures in a row say so.
+    pictures(1, kLeft, kLeft);
+    CHECK(t.w.maybe_both_left() && !t.w.both_left());
+    pictures(enough - 2, kLeft, kLeft);
+    CHECK(!t.w.both_left());
+    pictures(1, kLeft, kLeft);
+    CHECK(t.w.both_left());
+    // Pictures with no view at all, a menu's, change nothing; nor does the interface.
+    for (int i = 0; i < 20; ++i) t.w.next_frame();
+    CHECK(t.w.both_left());
+    asked(kLeft);
+    asked(kLeft, kOwn, kEyeR);
+    t.blended(kOwn);
+    t.w.next_frame();
+    CHECK(t.w.both_left());
+    // One picture otherwise, and the game's copies are its own again: put where they
+    // belong, one alone, three, onto two pictures, or the right one drawn.
+    const auto over = [&] {
+        const bool is = !t.w.both_left() && !t.w.maybe_both_left();
+        pictures(enough, kLeft, kLeft);
+        return is && t.w.both_left();
+    };
+    pictures(1, kLeft, kRight);
+    CHECK(over());
+    asked(kLeft);
+    t.w.next_frame();
+    CHECK(over());
+    asked(kLeft);
+    pictures(1, kLeft, kLeft);
+    CHECK(over());
+    pictures(1, kLeft, kLeft, kBack);
+    CHECK(over());
+    pictures(1, kLeft, kLeft, kOwn, kOwn);
+    CHECK(over());
+    // What is no left half, however often.
+    pictures(3 * enough, kAll, kAll);
+    CHECK(!t.w.maybe_both_left());
+    pictures(3 * enough, kRight, kRight);
+    CHECK(!t.w.maybe_both_left());
+    pictures(3 * enough, {0, 100, kW / 2, kH}, {0, 100, kW / 2, kH});
+    CHECK(!t.w.maybe_both_left());
+    // What the game asks is not what was done: the pieces do not count it.
+    t.w.next_frame();
+    asked(kLeft);
+    asked(kLeft, kOwn, kEyeR);
+    t.blended(kOwn);
+    t.whole(kOwn, kBack);
+    CHECK(t.why("not copied"));
+}
+
 TEST(parts_a_twin_holds_one_picture_at_a_time) {
     // Ours was used again for another picture before this one was shown.
     Told t;
@@ -370,6 +437,188 @@ TEST(parts_a_twin_holds_one_picture_at_a_time) {
     t.blended(kOwn);
     t.whole(kOwn, kBack);
     CHECK(t.why("drawn straight"));
+}
+
+// The game's own word on the size of its views: S.T.A.L.K.E.R. 2, 23 December 2026, which
+// copies one to 0,0 and the other to 2560,0 in the picture it lays its interface over.
+TEST(parts_the_size_of_the_views_as_the_game_copies_them) {
+    using Size = PartsWatch::Size;
+    Told t;
+    const auto of = [&](std::initializer_list<Rect> places, uint64_t on = kOwn, uint64_t last = kOwn) {
+        t.w.next_frame();
+        size_t i = 0;
+        for (const Rect& at : places) t.w.add({What::Asked, ++i == places.size() ? last : on, kEyeL, 0, at, kW, kH}, 1);
+        return t.w.copied();
+    };
+    const auto at = [](int x, int w, int h, int y = 0) { return Rect{x, y, x + w, y + h}; };
+    CHECK(of({kLeft, kRight}) == Size({1280, 1440}) && of({kRight, kLeft}) == Size({1280, 1440}));
+    CHECK(of({at(0, 1280, 720), at(1280, 1280, 720)}) == Size({1280, 720}));
+    CHECK(of({at(0, 960, 540), at(1280, 960, 540)}) == Size({960, 540}));
+    CHECK(of({at(0, 1280, 720), at(0, 1280, 720)}) == Size({1280, 720}));       // both to the left
+    t.w.next_frame();
+    CHECK(t.w.copied() == Size{});                                              // the last picture's only
+    // Not both, not alike, not where views go, onto two pictures, and more than two.
+    CHECK(of({}) == Size{} && of({kLeft}) == Size{} && of({kLeft, at(1280, 1280, 720)}) == Size{});
+    CHECK(of({kLeft, at(640, 1280, 1440)}) == Size{} && of({at(0, 1280, 700, 20), at(1280, 1280, 700)}) == Size{});
+    CHECK(of({kAll, kAll}) == Size{} && of({kRight, kRight}) == Size{} && of({kLeft, kRight}, kOwn, kBack) == Size{});
+    CHECK(of({kLeft, kRight, kLeft}) == Size{});
+}
+
+// Views of the size the engine asked for, smaller than their halves: what is left of each
+// half gets copies of its view.
+TEST(parts_smaller_views_fill_their_halves) {
+    using Rects = std::vector<Rect>;
+    const auto beside = [](Rect at, int gw, int gh, int rw = 2560, int rh = 2880) {
+        return PartsWatch::beside(at, 5120, 2880, rw, rh, gw, gh);
+    };
+    CHECK(beside({0, 0, 2560, 1440}, 2560, 1440) == Rects({{0, 1440, 2560, 2880}}));
+    CHECK(beside({2560, 0, 5120, 1440}, 2560, 1440) == Rects({{2560, 1440, 5120, 2880}}));
+    // Of half a half and more: what is left is cut, and nothing is left bare nor done twice.
+    const Rects cut = beside({2560, 0, 4096, 1080}, 1536, 1080);
+    int64_t sum = 1536 * 1080;
+    for (const Rect& r : cut) {
+        CHECK(r.left >= 2560 && r.right <= 5120 && r.bottom <= 2880 && r.width() <= 1536 && r.height() <= 1080);
+        sum += r.area();
+    }
+    CHECK(cut.size() == 5 && sum == 2560 * 2880);
+    // All its room; another size than the one given; elsewhere; another picture.
+    CHECK(beside({0, 0, 2560, 2880}, 2560, 2880).empty() && beside({0, 0, 2560, 1400}, 2560, 1440).empty());
+    CHECK(beside({0, 16, 2560, 1456}, 2560, 1440).empty() && beside({64, 0, 2624, 1440}, 2560, 1440).empty());
+    CHECK(beside({0, 0, 2560, 1440}, 2560, 1440, 1280, 1440).empty() && beside({0, 0, 2560, 1440}, 0, 0, 0, 0).empty());
+    CHECK(beside({0, 0, 2560, 1}, 2560, 1).empty());         // thousands of them: no view
+
+    Told t;
+    const auto small_view = [&](Rect half) {
+        PartsWatch::Event e{What::Part, kOwn, kEyeL, kTwin, half, kW, kH};
+        e.view = {half.left, 0, half.right, kH / 2};
+        t.w.add(e, t.lane);
+    };
+    const PartsWatch::Size small{kW / 2, kH / 2};
+    small_view(kLeft), small_view(kRight), t.blended(kOwn), t.whole(kOwn, kBack);
+    CHECK(t.w.under(kBack, 1).twin == kTwin && t.w.filled(kBack) == small);
+    // No interface: nothing to take apart, but the halves are full.
+    t.w.next_frame();
+    small_view(kLeft), small_view(kRight), t.whole(kOwn, kBack);
+    CHECK(!t.w.under(kBack, 1).twin && t.w.filled(kBack) == small);
+    // One of them only; large views; nothing.
+    t.w.next_frame();
+    small_view(kLeft), t.part(kOwn, kRight), t.whole(kOwn, kBack);
+    CHECK(t.w.filled(kBack) == PartsWatch::Size{});
+    t.w.next_frame();
+    t.views(kOwn), t.whole(kOwn, kBack);
+    CHECK(t.w.filled(kBack) == PartsWatch::Size{} && t.w.filled(777) == PartsWatch::Size{});
+    // An effect over one of the views alone, though it is a quarter of the picture; and
+    // the same, opaque: the picture is no longer ours.
+    for (bool blended : {true, false}) {
+        t.w.next_frame();
+        small_view(kLeft), small_view(kRight);
+        PartsWatch::Event e{What::Drew, kOwn, 0, 0, {0, 0, kW / 2, kH / 2}, kW, kH, 3, blended};
+        t.w.add(e, t.lane);
+        t.blended(kOwn), t.whole(kOwn, kBack);
+        CHECK(t.why(blended ? "of its own" : "something opaque") && t.w.filled(kBack) == PartsWatch::Size{});
+    }
+    // A game that copies both to the left still shows it by smaller ones, but not one
+    // that draws its right view where it goes.
+    for (bool drawn : {false, true}) {
+        Told left;
+        for (int i = 0; i < PartsWatch::kAlike + 1; ++i) {
+            for (uint64_t eye : {kEyeL, kEyeR})
+                left.w.add({What::Asked, kOwn, eye, 0, {0, 0, kW / 2, kH / 2}, kW, kH}, 1);
+            if (drawn) left.w.add({What::Drew, kOwn, 0, 0, {kW / 2, 0, kW, kH / 2}, kW, kH, 3, false}, 1);
+            left.w.next_frame();
+        }
+        CHECK(left.w.both_left() == !drawn);
+    }
+}
+
+// Guns of Eschaton, 23 December 2026: put together on one queue, copied onto the shown
+// picture on the other, where it is read.
+TEST(parts_put_together_on_another_queue) {
+    Told t;
+    const auto numbered = [&](Rect at, uint64_t number) {
+        PartsWatch::Event e{What::Part, kOwn, kEyeL, kTwin, at, kW, kH};
+        e.number = number;
+        t.w.add(e, 2);
+    };
+    const auto shown = [&](int seen, uint64_t lane = 1) {
+        PartsWatch::Event e{What::Whole, kBack, kOwn, 0, kAll, kW, kH};
+        e.seen = seen;
+        t.w.add(e, lane);
+    };
+    const auto on_two = [&] { t.lane = 2, t.blended(kOwn), t.lane = 1; };
+    numbered(kLeft, 40), numbered(kRight, 41), on_two(), shown(6);
+    PartsWatch::Found found = t.w.under(kBack, 1);
+    CHECK(found.twin == kTwin && found.across && found.number == 41 && found.seen == 6);
+    // All on the queue that shows it: nothing to be proved.
+    t.w.next_frame();
+    t.views(kOwn), t.blended(kOwn), t.whole(kOwn, kBack);
+    found = t.w.under(kBack, 1);
+    CHECK(found.twin == kTwin && !found.across);
+    // Drawn on once more after the copy, by the queue that made it: still of that queue.
+    t.w.next_frame();
+    numbered(kLeft, 42), numbered(kRight, 43), on_two(), shown(7);
+    t.blended(kBack);
+    CHECK(t.w.under(kBack, 1).twin == kTwin && t.w.under(kBack, 1).across);
+    // Copied by a queue that does not show it, or not copied at all, or a view by each.
+    t.w.next_frame();
+    numbered(kLeft, 44), numbered(kRight, 45), on_two(), shown(8, 3);
+    CHECK(t.why("another queue"));
+    t.w.next_frame();
+    t.lane = 2, t.views(kBack), t.blended(kBack), t.lane = 1;
+    CHECK(t.why("another queue"));
+    t.w.next_frame();
+    numbered(kLeft, 46), t.part(kOwn, kRight), t.blended(kOwn), shown(9);
+    CHECK(t.why("another queue"));
+}
+
+// The card's own word for it.
+TEST(parts_the_card_says_which_picture_was_copied) {
+    uint64_t card[OrderProof::kSlots] = {};
+    const auto read = [&](int slot) { return card[slot]; };
+    uint64_t number = 100;
+    // One picture; `off`: how many pictures away the one copied is; `late`: read later.
+    const auto picture = [&](OrderProof& proof, int off = 0) {
+        const int slot = proof.take(read);
+        proof.expect(slot, ++number);
+        proof.picture(read);
+        card[slot] = number + off;
+    };
+    OrderProof good;
+    int before = 0;
+    while (!good.sure() && before < 100) picture(good), ++before;
+    CHECK(before >= OrderProof::kSure && before <= OrderProof::kSure + 3);
+    for (int i = 0; i < 200; ++i) picture(good);
+    good.picture(read), good.picture(read);         // nothing waits: the others use its slots
+    CHECK(good.sure() && !good.against() && good.agreed() > 200);
+    // The next one's, or the last one's: never.
+    for (int off : {-1, 1}) {
+        OrderProof bad;
+        for (int i = 0; i < 400; ++i) {
+            picture(bad, off);
+            CHECK(!bad.sure());
+        }
+        CHECK(bad.against() > 300 && !bad.agreed());
+    }
+    // Once is enough to doubt, for long.
+    picture(good, -1);
+    for (int i = 0; i < OrderProof::kDoubt; ++i) picture(good);
+    CHECK(!good.sure() && good.against() == 1);
+    for (int i = 0; i < 2 * OrderProof::kSure; ++i) picture(good);
+    CHECK(good.sure());
+    // A number half written is not judged; one that never comes is no agreement.
+    const int slot = good.take(read);
+    good.expect(slot, ++number);
+    card[slot] = 7;
+    good.picture(read);
+    card[slot] = number;
+    good.picture(read), good.picture(read);
+    CHECK(good.sure() && good.against() == 1);
+    good.expect(good.take(read), ++number);
+    for (int i = 0; i <= OrderProof::kLate + 1; ++i) good.picture(read);
+    CHECK(!good.sure() && good.against() == 2);
+    // Another swap chain: from the start.
+    good.restart();
+    CHECK(!good.sure() && !good.against());
 }
 
 // Which of ours each view goes into, chosen while lists are recorded: in any order, on
@@ -419,6 +668,28 @@ TEST(parts_turns_put_the_views_of_a_picture_together) {
     turns.shown(bit(l) | bit(r));
     CHECK(left() == right());
     turns.shown(bit(0));
+    // Each copy with one of ours to itself: eight at most, and never one that is open.
+    TwinTurns whole;
+    uint32_t open = 0;
+    for (int i = 0; i < 4; ++i) {
+        const int one = whole.take(kOwn, kAll, TwinTurns::kPlaces), two = whole.take(kOwn, kAll, TwinTurns::kPlaces);
+        CHECK(one != two && !(open & (bit(one) | bit(two))));
+        open |= bit(one) | bit(two);
+    }
+    CHECK(open == 0xff);
+    whole.shown(open);
+    CHECK(whole.take(kOwn, kLeft) == 0);
+    // Still read by another queue: not written again before it is done; none, if all are.
+    TwinTurns read;
+    CHECK(read.take(kOwn, kLeft) == 0 && read.take(kOwn, kRight) == 0);
+    read.shown(bit(0), bit(0));
+    CHECK(read.take(kOwn, kLeft) == 1 && read.take(kOwn, kRight) == 1);
+    read.shown(bit(1), bit(1));
+    CHECK(read.take(kOwn, kLeft) == 0 && read.take(kOwn, kRight) == 0);
+    read.shown(bit(0), 0xff);
+    CHECK(read.take(kOwn, kLeft) == -1);
+    read.shown(0);
+    CHECK(read.take(kOwn, kLeft) >= 0);
     // Views never submitted, for ever: no more than there are places.
     for (int i = 0; i < 50; ++i) {
         const int place = left();

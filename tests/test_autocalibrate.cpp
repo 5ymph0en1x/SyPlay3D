@@ -6,6 +6,7 @@
 
 #include "apps/live_calibration.h"
 #include "apps/calibration_display.h"
+#include "apps/screen_card.h"
 #include "apps/relief_share.h"
 #include "relief/relief.h"
 #include "check.h"
@@ -144,6 +145,13 @@ TEST(autocalibrate_measures_pq_without_changing_user_preferences) {
     overlay_calibration(manual, r.learned);
     CHECK(manual.relief == .019f && manual.hdr_white == 250.f && manual.hdr_peak == 1000.f);
     CHECK(manual.objective_markers == 1.f && manual.convergence);
+    // What the player switched off in the profile stays off, whatever was seen since.
+    Profile seen, off, silent;
+    seen.objective_markers = 1.f;
+    off.objective_markers = 0.f;
+    overlay_calibration(off, seen);
+    overlay_calibration(silent, seen);
+    CHECK(off.objective_markers == 0.f && silent.objective_markers == 1.f);
 }
 
 TEST(autocalibrate_marker_needs_repeated_captioned_icons) {
@@ -204,6 +212,16 @@ TEST(autocalibrate_background_staging_and_persistence) {
     live.tick(&flat,0);
     live.tick(&flat,5001);
     CHECK(live.progress().message()=="NO_DEPTH 0 0 0 16 60");
+    // Two views the game draws come without depth, and miss nothing: the wait begins again
+    // with the first picture that is for this to read.
+    live.rest();
+    CHECK(live.progress().message()=="WAIT 0 0 0 16 60");
+    live.tick(&flat,20000);
+    live.tick(&flat,24999);
+    CHECK(live.progress().message()=="WAIT 0 0 0 16 60");
+    live.tick(&flat,25001);
+    CHECK(live.progress().message()=="NO_DEPTH 0 0 0 16 60");
+    live.rest();
     Profile previous;
     std::string read_error;
     CHECK(load_profile(path,previous,read_error) && previous.sight_y==.125f);
@@ -336,6 +354,69 @@ TEST(autocalibrate_long_caption_fits_its_card) {
             spill+=lit && (x<14 || x>=384-14);
         }
         CHECK_MSG(ink>400 && !spill,"%d lit, %d in the margins",ink,spill);
+    }
+}
+
+// What a key of the two eyes did, on the screen, where the player is looking.
+TEST(keys_of_the_two_eyes_say_what_they_did) {
+    using N=OwnViewsNote;
+    const auto label=[](N n,bool fr) { const ScreenCard::Text t=views_card(n,fr); return t.title+L"|"+t.label; };
+    CHECK(label({N::weapon,.25f},true)==L"Arme|25 %" && label({N::weapon,.25f},false)==L"Weapon|25%");
+    CHECK(label({N::weapon,.35f,false},true)==L"Arme : 35 %|Pas encore reconnue : fais quelques pas");
+    CHECK(label({N::weapon,.35f,false},false)==L"Weapon: 35%|Not found yet: walk a few steps");
+    CHECK(label({N::eyes,1},true)==L"Écart des yeux|100 %" && label({N::eyes,.95f},false)==L"Eye distance|95%");
+    CHECK(label({N::eyes,1,true,false},true)==L"Écart des yeux|Pas réglable dans ce jeu");
+    CHECK(label({N::screen,.018f},false)==L"Screen depth|1.8%" && label({N::screen,.018f},true)==L"Recul de l’écran|1,8 %");
+    CHECK(label({N::two_eyes,1},true)==L"Les deux yeux du jeu|Oui" && label({N::two_eyes,0},false)==L"The game’s two eyes|Off");
+    CHECK(label({N::filled,1},true)==L"Image|Plein écran" && label({N::filled,0},false)==L"Picture|Whole height");
+    // Which eye the glasses open first is kept from one session to the next: exchanged without
+    // a word by a key next to the weapon's, it spoiled three sessions (23 December 2026).
+    const auto order=[](bool other,bool fr) { const ScreenCard::Text t=eye_order_card(other,fr); return t.title+L"|"+t.label; };
+    CHECK(order(true,true)==L"Yeux échangés|Ctrl+Alt+X pour revenir" && order(true,false)==L"Eyes swapped|Ctrl+Alt+X to go back");
+    CHECK(order(false,true)==L"Ordre des yeux|Comme au départ" && order(false,false)==L"Eye order|As at the start");
+    CHECK(eye_order_card(true,true).warning && !eye_order_card(false,true).warning);
+    CHECK(views_card({N::eyes,1},true).bar==.5f && views_card({N::weapon,.25f,false},true).warning && !views_card({N::weapon,.25f},true).warning);
+
+    const auto& g=test::gpu();
+    ComPtr<ID3D11ShaderResourceView> l,r;
+    const auto left=make_eye(g.device.Get(),2560,1440,l),right=make_eye(g.device.Get(),2560,1440,r);
+    const auto lit=[&](const Texture& eye,const char* name) {
+        const auto px=read_back(g.device.Get(),g.ctx.Get(),eye.tex.Get());
+        if (const char* out=std::getenv("SJ3D_TEST_OUT")) save_png(fs::path(out)/name,2560,1440,px.data());
+        const int x0=(2560-512)/2,y0=1440/35;
+        int ink=0;
+        for (int y=0;y<1440;++y) for (int x=0;x<2560;++x) {
+            const bool on=px[(y*2560+x)*4+1]>100;
+            ink+=on;
+            CHECK(!on || (x>=x0+18 && x<x0+512-18 && y>=y0 && y<y0+85));
+        }
+        return ink;
+    };
+    const auto clean=[&] {
+        const float none[4]={};
+        for (auto* uav:{left.uav.Get(),right.uav.Get()}) g.ctx->ClearUnorderedAccessViewFloat(uav,none);
+    };
+    ScreenCard card;
+    double now=1000;
+    int i=0;
+    for (const N n:{N{N::weapon,.35f,false},N{N::weapon,.25f},N{N::eyes,1},N{N::eyes,1,true,false},N{N::screen,-.018f},N{N::two_eyes,1}})
+        for (const bool fr:{true,false}) {
+            clean();
+            card.set(views_card(n,fr),2500);
+            card.draw(g,left,right,now);
+            const int ink=lit(left,("views_card_"+std::to_string(i++)+(fr?"_fr.png":"_en.png")).c_str());
+            CHECK_MSG(ink>600 && lit(right,"right.png")==ink,"%d",ink);
+            now+=2400, clean(), card.draw(g,left,right,now);
+            CHECK(lit(left,"still.png")==ink);
+            now+=200, clean(), card.draw(g,left,right,now);
+            CHECK(!lit(left,"gone.png"));
+        }
+    for (const bool other:{true,false}) for (const bool fr:{true,false}) {
+        clean();
+        card.set(eye_order_card(other,fr),2500);
+        card.draw(g,left,right,now+=5000);
+        const int ink=lit(left,("eye_order_card_"+std::to_string(i++)+(fr?"_fr.png":"_en.png")).c_str());
+        CHECK_MSG(ink>600 && lit(right,"right.png")==ink,"%d",ink);
     }
 }
 

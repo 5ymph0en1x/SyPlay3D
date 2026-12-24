@@ -58,4 +58,9 @@ SignalLayout desktop_sbs(int width, int height) {
             {{x, y, w, h}, {width - half + x, y, w, h}}};
 }
 
+Rect whole_eye(Signal signal, const SignalLayout* desktop) {
+    if (desktop) return {0, 0, desktop->eye[0].w, desktop->eye[0].h};
+    return signal == Signal::Fp720 ? Rect{0, 0, 1280, 720} : Rect{0, 0, 1920, 1080};
+}
+
 }  // namespace sj3d

@@ -22,6 +22,7 @@
 #include "apps/args.h"
 #include "apps/grid_diagnostics.h"
 #include "apps/calibration_display.h"
+#include "apps/screen_card.h"
 #include "apps/flat_capture.h"
 #include "apps/leia_output.h"
 #include "apps/katanga_output.h"
@@ -268,8 +269,8 @@ struct Stats {
 
 // The game keeps the card busy all the time, and our four milliseconds wait for their
 // turn behind it: the picture then has to be taken much earlier, and is older when it is
-// seen. "High" is as far as it is safe to go: above it, NVIDIA cards that plan their own
-// work have been seen to hang.
+// seen. For the whole program, "high" is as far as it is safe to go: above it, NVIDIA cards
+// that plan their own work have been seen to hang. Our devices alone go higher.
 std::string go_first(ID3D11Device* device) {
     using SetClass = LONG(APIENTRY*)(HANDLE, int);
     constexpr int kHigh = 4;                // D3DKMT_SCHEDULINGPRIORITYCLASS_HIGH
@@ -278,12 +279,11 @@ std::string go_first(ID3D11Device* device) {
         if (const auto set = reinterpret_cast<SetClass>(reinterpret_cast<void*>(
                 GetProcAddress(gdi, "D3DKMTSetProcessSchedulingPriorityClass"))))
             status = set(GetCurrentProcess(), kHigh);
-    ComPtr<IDXGIDevice> dxgi;
-    HRESULT hr = device->QueryInterface(IID_PPV_ARGS(&dxgi));
-    if (SUCCEEDED(hr)) hr = dxgi->SetGPUThreadPriority(7);
+    const int priority = go_before_the_game(device);
     char text[96];
-    std::snprintf(text, sizeof text, "before the game on the card: %s, %s",
-                  status == 0 ? "yes" : "refused", SUCCEEDED(hr) ? "yes" : "refused");
+    std::snprintf(text, sizeof text, "before the game on the card: %s (priority %d, program %s)",
+                  priority >= kBeforeTheGame ? "yes" : "not when it fills the card", priority,
+                  status == 0 ? "high" : "ordinary");
     return text;
 }
 
@@ -315,12 +315,16 @@ struct Controls {
 } controls;
 
 // A game that draws its own two views, side by side: S, or the way it was started.
+// What a key of the two eyes just did, in the player's language, until it is on the screen.
+struct { bool french = false; std::optional<ScreenCard::Text> card; } views_told;
+
 OwnViewsRoute& own_views() {
     static OwnViewsRoute route({[](const std::string& line) { journal("%s", line.c_str()); },
                                 [](const std::string& line) {
                                     std::puts(line.c_str());
                                     std::fflush(stdout);
-                                }},
+                                },
+                                [](const OwnViewsNote& n) { views_told.card = views_card(n, views_told.french); }},
                                captures());
     return route;
 }
@@ -358,7 +362,7 @@ constexpr char kSequentialKeys[] =
 constexpr char kKeys[] =
     "1 fp720  2 fp1080  3 tab1080  4 sbs1080  A anaglyph | up/down relief  "
     "left/right convergence  F it follows | page up/down interface depth  H interface in the "
-    "relief | M objective markers  0 flat  L two layers  C capture  S the game's own two "
+    "relief | M info bubbles on what they cover  0 flat  L two layers  C capture  S the game's own two "
     "views, side by side  Esc quit";
 
 // Fixed, or following: then it is a preference on top of what it finds.
@@ -407,7 +411,7 @@ void on_key(WPARAM key) {
             break;
         case 'M':
             hud.markers = !hud.markers;
-            std::printf("objectives: %s\n", hud.markers ? "in the scene" : "with the HUD");
+            journal("Info bubbles: %s", hud.markers ? "on what they cover" : "with the interface");
             break;
         case VK_PRIOR: hud.depth = (std::min)(hud.depth + 0.001f, hud.limit); own_views().interface_moved(); break;
         case VK_NEXT: hud.depth = (std::max)(hud.depth - 0.001f, -hud.limit); own_views().interface_moved(); break;
@@ -432,7 +436,7 @@ void on_key(WPARAM key) {
 
 // The same keys, with Ctrl and Alt, work while the game has the keyboard.
 constexpr UINT kEverywhere[] = {VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_PRIOR, VK_NEXT,
-                                '0',   'H',     'L',     'C',      'F', 'M', 'O', 'S'};
+                                '0',   'H',     'L',     'C',      'F', 'M', 'O', 'S', 'W'};
 
 void listen_everywhere(HWND window) {
     if (controls.leia && controls.leia_tuning != LeiaTuning{} &&
@@ -454,7 +458,7 @@ void listen_everywhere(HWND window) {
     int taken = 0;
     for (const UINT key : kEverywhere)
         if (!RegisterHotKey(window, int(key), MOD_CONTROL | MOD_ALT |
-                            (key == 'M' || key == 'O' || key == 'S' ? MOD_NOREPEAT : 0), key)) {
+                            (key == 'M' || key == 'O' || key == 'S' || key == 'W' ? MOD_NOREPEAT : 0), key)) {
             ++taken;
             std::printf("Ctrl+Alt+%c (key %u) is taken by another program\n",
                         key >= '0' && key <= 'Z' ? char(key) : '?', key);
@@ -584,6 +588,7 @@ struct Stage {
     bool views_log_wanted = false;                // the capture is to say what the game draws
     bool halves_shown = false;
     CalibrationDisplay calibration_display;
+    ScreenCard key_card;                          // over it, for a moment
     GpuTimer timer;
     ComPtr<IDXGISwapChain2> chain;
     HANDLE can_present = nullptr;
@@ -842,13 +847,14 @@ struct Stage {
 
     // How many pixels an eye of the output really has: what a game may draw exactly.
     // The fast screen's; the main screen's for what is read from a texture or woven; a
-    // 720 or 1080 picture for the projectors, squeezed or not.
+    // 720 or 1080 picture for the projectors, squeezed or not, and for Full-SBS; half of
+    // the desktop when Full-SBS is laid on it.
     ViewSize eye_of_output() const {
         if (sequential) return {uint32_t(sequential->width()), uint32_t(sequential->height())};
         if (katanga || leia)
             return {uint32_t(GetSystemMetrics(SM_CXSCREEN)), uint32_t(GetSystemMetrics(SM_CYSCREEN))};
-        if (controls.desktop || signal == Signal::FullSbs) return {};
-        return signal == Signal::Fp720 ? ViewSize{1280, 720} : ViewSize{1920, 1080};
+        const Rect eye = whole_eye(signal, controls.desktop ? &*controls.desktop : nullptr);
+        return {uint32_t(eye.w), uint32_t(eye.h)};
     }
 
     void draw(const BridgeFrame& frame, const ReliefSettings& settings,
@@ -1129,6 +1135,8 @@ struct Stage {
               const Texture& left_eye, const Texture& right_eye,
               ID3D11ShaderResourceView* left, ID3D11ShaderResourceView* right, int64_t now) {
         calibration_display.draw(gpu, left_eye, right_eye, double(now)/qpc_per_ms());
+        if (const auto card = std::exchange(views_told.card, {})) key_card.set(*card, 2500);
+        key_card.draw(gpu, left_eye, right_eye, double(now)/qpc_per_ms());
         if (leia) {
             tune_leia(false);
             leia->update(left_eye, right_eye);
@@ -1430,7 +1438,7 @@ int main(int argc, char** argv) try {
         controls.hud.sight_y = p.sight_y.value_or(hud.sight_y);
         controls.hud.curve_x = p.curve_x.value_or(hud.curve_x);
         controls.hud.curve_y = p.curve_y.value_or(hud.curve_y);
-        controls.hud.markers = !no_markers && p.objective_markers.value_or(0.0f) > 0.5f;
+        controls.hud.markers = !no_markers && markers_wanted(p);
         controls.relief.follow = wanted_convergence < 0 && p.follow.value_or(0.0f) > 0.5f;
         controls.relief.closer = 1.0f;
         controls.hdr.white = p.hdr_white.value_or(HdrSettings().white);
@@ -1462,6 +1470,7 @@ int main(int argc, char** argv) try {
     };
     controls.full_quality=args.flag("--full-quality");
     // A game started with its engine's own stereo: Unreal's -emulatestereo, for one.
+    views_told.french=french;
     own_views().load();
     own_views().interface_depth=&controls.hud.depth;
     own_views().forced=own_views().on=args.flag("--side-by-side");
@@ -1776,10 +1785,13 @@ int main(int argc, char** argv) try {
     auto stage = std::make_unique<Stage>(window, warp, nullptr, controls.signal, panel, std::move(device));
     if (inertia_enabled) stage->start_inertia();
     std::string priority = warp || in_turn ? "" : go_first(stage->gpu.device.Get());
-    // Among our own work on the card, the pictures shown go before the relief.
+    // Among our own work on the card, the pictures shown go before the relief. Not when both
+    // go before the game: put behind it again, the relief gave 35 new pairs a second, not 60.
     const auto behind_the_output = [&] {
         ComPtr<IDXGIDevice> dxgi;
-        if (stage->sequential && SUCCEEDED(stage->gpu.device.As(&dxgi))) dxgi->SetGPUThreadPriority(0);
+        if (stage->sequential && stage->sequential->gpu_priority() < kBeforeTheGame &&
+            SUCCEEDED(stage->gpu.device.As(&dxgi)))
+            dxgi->SetGPUThreadPriority(0);
     };
     behind_the_output();
     if (stage->sequential)
@@ -1911,6 +1923,9 @@ int main(int argc, char** argv) try {
     std::string depth_notice;
     const auto notify_depth=[&](std::string code) {
         if (code=="READY" && intermittent) code="INTERMITTENT";
+        // Two views the game draws need no depth: that it is missing is no news, and what
+        // was said of it before is taken back.
+        if (own_views().on) code="READY";
         hint=depth_hint(code,false);
         // A finished banner is gone: it comes back once, to say this.
         const bool warn=hint==DepthHint::Intermittent && !told_intermittent;
@@ -1925,8 +1940,11 @@ int main(int argc, char** argv) try {
     };
     int64_t survey_since=0, survey_next=0;
     std::string layer_note;
+    MarkerCounts bubbles, bubbles_told;     // what the game pins on its world, as the card counts it
+    int64_t bubbles_at = 0, bubbles_next = 0;
     auto flat_capture = std::make_unique<FlatCapture>();    // holds a whole grid
     std::filesystem::path flat_report;
+    bool measures_wanted = false;       // key C: what the sensor measures goes with the capture
     std::string game_name;
     int recorded = 0, told_flat = 0;
     std::future<void> saving;           // a capture being written: 44 MB, not in our way
@@ -1951,6 +1969,8 @@ int main(int argc, char** argv) try {
     }
     bool sequential_relief = false, clock_gone = false;
     bool leap_beating = false;
+    // Which eye came first when the player put the glasses on: what a key makes of it is said.
+    const bool eyes_at_start = sequential_plan.shutter.swapped;
     const auto report_card = [&] {
         if (!launcher_card) return;
         const auto timing = stage->sequential->shutter();
@@ -2104,8 +2124,8 @@ int main(int argc, char** argv) try {
             for (auto n = first; n < now_so.slips; ++n) {
                 const Slip& slip = now_so.slip[n % now_so.kSlips];
                 journal("    sequential: DXGI slip at QPC %.2f ms (%.1f ms ago), %d refreshes late, "
-                        "max wait %.2f ms, GPU backlog %d", slip.at, clock_ms() - slip.at,
-                        slip.refreshes, slip.sleep_ms, slip.gpu_pending);
+                        "max wait %.2f ms, GPU backlog %d, max Present %.2f ms", slip.at, clock_ms() - slip.at,
+                        slip.refreshes, slip.sleep_ms, slip.gpu_pending, slip.present_ms);
             }
             sequential_told = now_so;
             const VariableRefresh refresh = refresh_watch->look();
@@ -2396,7 +2416,6 @@ int main(int argc, char** argv) try {
                     if (hidden_test && auto_requested) {
                         // Exercise the session transport under WARP with no profile I/O.
                         calibration = std::make_unique<LiveCalibration>(stage->gpu,std::filesystem::path{});
-                        report_progress(calibration->progress());
                     } else if (!auto_disabled && (auto_requested || !known) && !name.empty() &&
                         _stricmp(name.c_str(), "sj3d_source.exe")) {
                         try {
@@ -2420,7 +2439,6 @@ int main(int argc, char** argv) try {
                                 calibration = std::make_unique<LiveCalibration>(stage->gpu, learned);
                                 journal(retrain ? "AutoCalibrate: retraining, previous profile retained until save"
                                                 : "AutoCalibrate: sampling in the background");
-                                report_progress(calibration->progress());
                             }
                         } catch (const std::exception& e) {
                             journal("AutoCalibrate unavailable: %s", e.what());
@@ -2488,7 +2506,10 @@ int main(int argc, char** argv) try {
             if (controls.sequential_nudge || controls.sequential_swap) {
                 Shutter s = stage->sequential->shutter();
                 s.offset_ms += 0.1 * controls.sequential_nudge;
-                if (controls.sequential_swap) s.swapped = !s.swapped;
+                if (controls.sequential_swap) {
+                    s.swapped = !s.swapped;
+                    views_told.card = eye_order_card(s.swapped != eyes_at_start, views_told.french);
+                }
                 controls.sequential_nudge = 0;
                 controls.sequential_swap = false;
                 stage->sequential->set(s);
@@ -2555,7 +2576,7 @@ int main(int argc, char** argv) try {
             if (fresh.info.excluded_region && (controls.relief.fixed_point ||
                 (stage->layers && stage->layers->choice().flip_y))) fresh.info.flat=true;
             frame = std::move(fresh);
-            if (!frame->info.relayed) relief_share.add(!frame->info.flat);
+            if (!frame->info.relayed && !own_views().on) relief_share.add(!frame->info.flat);
             if (const bool now_so=profile_saved() && relief_share.intermittent(); now_so!=intermittent) {
                 intermittent=now_so;
                 if (!frame->info.flat) notify_depth("READY");
@@ -2697,7 +2718,15 @@ int main(int argc, char** argv) try {
             }
             turn.reset();
         }
-        if (calibration) {
+        if (calibration && own_views().on) {
+            // Two views the game draws: no depth to read, so nothing to learn and nothing
+            // to warn of. It begins, or goes on, if the player goes back to the other route.
+            calibration->rest();
+            if (last_progress && !last_progress->done()) {
+                last_progress.reset();
+                stage->calibration_display.clear();
+            }
+        } else if (calibration) {
             try {
                 auto result = calibration->tick(got && !frame->info.excluded_region ? &*frame : nullptr, double(now) / qpc_per_ms());
                 report_progress(calibration->progress());
@@ -2734,6 +2763,18 @@ int main(int argc, char** argv) try {
             journal("Layer analysis: local profile unchanged (%s)",e.what());
             review.reset();
         }
+        // Never waited for. Said when it has changed, and not more than once a minute.
+        if (MarkerCounts counted; stage->hud && stage->hud->read_markers(stage->gpu.ctx.Get(), counted)) {
+            bubbles = counted;
+            bubbles_at = now;
+            if (now >= bubbles_next && (counted.scene != bubbles_told.scene ||
+                                        counted.sheet != bubbles_told.sheet ||
+                                        counted.returned != bubbles_told.returned)) {
+                journal("%s", InterfaceMarkers::said(counted).c_str());
+                bubbles_told = counted;
+                bubbles_next = now + int64_t(60000 * qpc_per_ms());
+            }
+        }
         // A read-back can stall the CPU. Submit the eyes FIRST. The bridge
         // keeps this picture ours until the next successful acquire.
         // A first session with a game: what is needed to tune it comes by itself, but not
@@ -2758,6 +2799,7 @@ int main(int argc, char** argv) try {
         std::string correction_note;
         if (controls.incident) {
             controls.incident = false;
+            measures_wanted = true;
             // The passes of a picture are asked for below: in two views, with what each eye
             // holds before each of them.
             if (ViewsBlock* views = own_views().views()) InterlockedExchange(&views->steps, 1);
@@ -2775,6 +2817,7 @@ int main(int argc, char** argv) try {
             // A flat bridge slot can still contain depth bytes from an older
             // picture. Never write these next to today's colour as a pair.
             controls.capture=false;
+            measures_wanted=false;
             if (!flat_capture->busy()) {
                 bridge.ask_diary();
                 asked_at=now;
@@ -2828,6 +2871,12 @@ int main(int argc, char** argv) try {
                         ", HUD "+(controls.hud_in_relief?"in scene":applied.linear?"linear":
                                    frame->clean?"encoded":frame->layer?"separate":frame->over?"over each eye":"visual");
                     journal("%s (%s)",layer_note.c_str(),path.filename().string().c_str());
+                    // Counted within the last second: this very view.
+                    if (bubbles_at && now - bubbles_at < int64_t(1000 * qpc_per_ms())) {
+                        const auto counts = InterfaceMarkers::said(bubbles);
+                        journal("%s", counts.c_str());
+                        layer_note += "\n" + counts;
+                    }
                     layer_note += correction_note;
                     const auto save = [path, data = std::move(data)] {
                         std::string why;
@@ -2849,9 +2898,18 @@ int main(int argc, char** argv) try {
                         if (capture && report) owned_report = account;
                         bridge.ask_diary();
                         asked_at = now;
+                        // A hologram, a pane of glass: the depth in use knows nothing of them, and
+                        // the game may keep them in another. Two seconds of every depth measured.
+                        if (measures_wanted && !capture && !record_every && !flat_capture->busy()) {
+                            flat_report = account;
+                            flat_capture->start(bridge.producer_id(), bridge.engine_generation(),
+                                                std::filesystem::path(path).replace_extension(),
+                                                double(now)/qpc_per_ms(), {}, "Relief capture");
+                        }
                     } else account.clear();
                 } else
                     std::printf("capture: %s\n", err.c_str());
+                measures_wanted = false;
             }
         }
         // The sensor is told what was learned, and says what it found. One that

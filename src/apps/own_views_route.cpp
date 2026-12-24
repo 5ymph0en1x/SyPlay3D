@@ -87,7 +87,8 @@ void OwnViewsRoute::save_for_game() const {
     std::error_code ignored;
     std::filesystem::create_directories(folder_, ignored);
     std::ofstream file(file_for_game(), std::ios::trunc);
-    file << "horizon = " << halves.horizon << "\nspacing = " << spacing << "\n";
+    file << "horizon = " << halves.horizon << "\nspacing = " << spacing
+         << "\nweapon = " << weapon << "\n";
     if (interface_depth) file << "interface_depth = " << *interface_depth << "\n";
 }
 
@@ -105,20 +106,43 @@ bool OwnViewsRoute::framed() const {
 }
 bool OwnViewsRoute::whole() const { return framed() && link_.block()->calls > 0; }
 
-bool OwnViewsRoute::key(uintptr_t key) {
+bool OwnViewsRoute::key(uintptr_t key, uint64_t now_ms) {
     const bool sideways = key == VK_LEFT || key == VK_RIGHT, upright = key == VK_UP || key == VK_DOWN;
-    if (key != 'S' && !(on && (sideways || upright))) return false;
+    if (key != 'S' && !(on && (sideways || upright || key == 'W'))) return false;
+    if (key == 'W') {
+        // What the player holds, alone: the next of a few distances, the scene's own last.
+        // Those farther apart than the scene's would change nothing.
+        constexpr float kSteps[] = {0.15f, 0.25f, 0.35f, 0.5f, 0.7f, 1.0f};
+        const auto next = std::find_if(std::begin(kSteps), std::end(kSteps),
+                                       [&](float s) { return s > weapon + 0.01f; });
+        weapon = next == std::end(kSteps) || *next > spacing + 0.01f ? kSteps[0] : *next;
+        save_for_game();
+        const LONG meshes = link_.block() ? link_.block()->weapon_meshes : 0;
+        say("Side by side: for the weapon the eyes are %.0f %% as far apart as the game has them%s",
+            weapon * 100.0f, meshes ? "" : "; no weapon is known yet: walk and look around");
+        note({OwnViewsNote::weapon, weapon, meshes > 0});
+        weapon_asked_ = !meshes;
+        return true;
+    }
     if (key == 'S') {
         on = !on;
         save_everywhere();
+        note({OwnViewsNote::two_eyes, on ? 1.0f : 0.0f});
     } else if (upright && whole()) {
         // Whole views have nothing to cut: these set how far apart the two cameras are.
         if (!can(kKnownSpacing)) {
             say("Side by side: the distance between the eyes is not known in this game: left as it is");
+            note({OwnViewsNote::eyes, spacing, true, false});
             return true;
         }
-        const float step = key == VK_UP ? 0.05f : -0.05f;
+        // Windows may wait a whole second before it repeats a key.
+        const bool still = rests_ == key && now_ms - rests_ms_ < 1200;
+        rests_ = 0;
+        const float before = spacing, step = still ? 0 : key == VK_UP ? 0.05f : -0.05f;
         spacing = kept_within(std::round((spacing + step) * 20.0f) / 20.0f, kSpacingLeast, kSpacingMost);
+        if (spacing == 1.0f && (still || before != 1.0f)) rests_ = key, rests_ms_ = now_ms;
+        note({OwnViewsNote::eyes, spacing});
+        if (spacing == before) return true;
         save_for_game();
         say("Side by side: the eyes are %.0f %% as far apart as the game has them", spacing * 100.0f);
         return true;
@@ -126,11 +150,13 @@ bool OwnViewsRoute::key(uintptr_t key) {
         // Up: the picture fills the screen. Down: the whole height of the view.
         halves.fill = common_halves_.fill = key == VK_UP;
         save_everywhere();
+        note({OwnViewsNote::filled, halves.fill ? 1.0f : 0.0f});
     } else {
         // Right: the screen plane moves away, the scene comes out. As with one view.
         halves.horizon = kept_within(halves.horizon + (key == VK_LEFT ? 0.002f : -0.002f), -0.2f, 0.2f);
         if (program_.empty()) common_halves_.horizon = halves.horizon, save_everywhere();
         else save_for_game();
+        note({OwnViewsNote::screen, halves.horizon});
     }
     const SideBySideSettings told = believed();
     say("Side by side: %s, %s, horizon %.3f of the width behind the screen; views of "
@@ -162,11 +188,13 @@ void OwnViewsRoute::connected(DWORD pid, const std::wstring& program,
     ++game_;
     program_ = std::filesystem::path(program).filename().wstring();
     halves = common_halves_;
-    spacing = 1.0f;
+    spacing = 1.0f, weapon = kWeaponShare;
+    weapon_said_ = weapon_asked_ = false;
     if (!program_.empty())
         read_values(file_for_game(), [&](const std::string& name, float value) {
             if (name == "horizon") halves.horizon = kept_within(value, -0.2f, 0.2f);
             else if (name == "spacing") spacing = kept_within(value, kSpacingLeast, kSpacingMost);
+            else if (name == "weapon") weapon = kept_within(value, kWeaponLeast, 1.0f);
             else if (name == "interface_depth" && interface_depth && on)
                 *interface_depth = kept_within(value, -0.05f, 0.05f);
         });
@@ -176,7 +204,7 @@ void OwnViewsRoute::connected(DWORD pid, const std::wstring& program,
     if (ViewsBlock* told = link_.block()) {
         // What an engine that ended badly may have left asked for.
         InterlockedExchange(&told->eye_width, 0), InterlockedExchange(&told->eye_height, 0);
-        views_float(told->spacing_wanted, spacing);
+        views_float(told->spacing_wanted, spacing), views_float(told->weapon_wanted, weapon);
         switch (ViewsState(told->state)) {
             case ViewsState::applied:
                 say("    Side by side: the capture frames the game's views itself");
@@ -262,6 +290,13 @@ void OwnViewsRoute::made(Made what, bool apart, double now_ms, uint32_t view_wid
     a.last_ms = now_ms;
     a.view_width = view_width, a.view_height = view_height;
     a.step = step;
+    const LONG meshes = !weapon_said_ && link_.block() ? link_.block()->weapon_meshes : 0;
+    if (!meshes) return;
+    weapon_said_ = true;
+    if (weapon_asked_) note({OwnViewsNote::weapon, weapon});
+    weapon_asked_ = false;
+    say("Side by side: what the player holds is known, %ld meshes: for it alone the eyes are %.0f %% as "
+        "far apart as the game has them", meshes, 100.0f * (std::min)(weapon, spacing));
 }
 
 void OwnViewsRoute::views_are(const char* word) {
@@ -287,7 +322,7 @@ void OwnViewsPictures::follow(const OwnViewsRoute& route) {
     game_ = route.game();
     framings_known_ = -1;
     width_ = height_ = 0;
-    window_width_ = window_height_ = 0;
+    window_width_ = window_height_ = window_again_ = 0;
     witness_.restart(), blind_.restart(), none_.restart(), exact_.restart();
     plain_ = torn_ = apart_ = false;
     missed_[0] = missed_[1] = 0;
@@ -335,12 +370,17 @@ bool OwnViewsPictures::interface_seen(OwnViewsRoute& route, bool apart, bool sce
     }
     // In a scene: a menu taken apart says nothing of the interface over the game. Told to
     // the launcher, it means that the views can be of an eye's exact size.
-    if (apart && !lifted && route.on && scene) route.interface_is("apart");
+    if (apart && (!lifted || route.can(kKnownFill)) && route.on && scene) route.interface_is("apart");
     return wanted;
 }
 
 void OwnViewsPictures::tell_window(OwnViewsRoute& route) {
     const ViewsBlock* const told = route.views();
+    if (told && told->window_again != window_again_) {
+        window_again_ = told->window_again;
+        route.say("Side by side: the game went back to a window of its own: asked again for the one it was "
+                  "started with (%ld)", window_again_);
+    }
     if (!told || told->window_width <= 0 ||
         (told->window_width == window_width_ && told->window_height == window_height_))
         return;
@@ -348,9 +388,12 @@ void OwnViewsPictures::tell_window(OwnViewsRoute& route) {
     window_height_ = told->window_height;
     const LONG across = told->screen_width, down = told->screen_height;
     const bool wider = window_width_ > across || window_height_ > down;
+    const bool full = window_width_ == across && window_height_ == down &&
+                      (LONG(width_) > across || LONG(height_) > down);
     route.say("Side by side: the game's window is %ldx%ld on a screen of %ldx%ld: %s",
               window_width_, window_height_, across, down,
-              !wider ? "the pointer reaches all of it"
+              full ? "it went to full screen with a larger picture, where its menus do not follow the pointer"
+              : !wider ? "the pointer reaches all of it"
               : told->mouse > 0 ? "the capture carries the pointer across the whole of it"
                                 : "the pointer reaches only the part on the screen");
 }
@@ -378,6 +421,7 @@ void OwnViewsPictures::draw(ID3D11DeviceContext* ctx, OwnViewsRoute& route, cons
     if (told) {
         views_float(told->wanted, route.halves.horizon);
         views_float(told->spacing_wanted, route.spacing);
+        views_float(told->weapon_wanted, route.weapon);
     }
     if (made) {
         SideBySideSettings cut = route.halves;
@@ -391,7 +435,6 @@ void OwnViewsPictures::draw(ID3D11DeviceContext* ctx, OwnViewsRoute& route, cons
     }
     offer(route.halves, side_by_side_offset(route.halves.fov, route.halves.difference),
           "the game's own framing");
-    tell_window(route);
     {
         D3D11_TEXTURE2D_DESC size{};
         ComPtr<ID3D11Resource> resource;
@@ -405,6 +448,7 @@ void OwnViewsPictures::draw(ID3D11DeviceContext* ctx, OwnViewsRoute& route, cons
                       height_, width_ / 2, height_);
         }
     }
+    tell_window(route);
     const int framings = (made ? 1 : 0) | (route.by_file() ? 2 : 0);
     if (framings != framings_known_) {
         witness_.restart();
@@ -422,12 +466,17 @@ void OwnViewsPictures::draw(ID3D11DeviceContext* ctx, OwnViewsRoute& route, cons
     // Views of exactly an eye's size, where they are wanted and can be had.
     ExactEyes::Picture size;
     size.now_ms = frame.now_ms;
-    size.apart = frame.over.layer && !frame.lifted;
+    size.apart = frame.over.layer && (!frame.lifted || route.can(kKnownFill));
+    size.lifted = frame.lifted;
     size.drawn = none_.drawn();
     size.eye = frame.output;
     if (told) {
         size.room = {uint32_t(told->half_width), uint32_t(told->half_height)};
         size.given = {uint32_t(told->given_width), uint32_t(told->given_height)};
+        const uint32_t filled = uint32_t(told->filled);
+        size.filled = {filled >> 16, filled & 0xffff};
+        const uint32_t copied = uint32_t(told->copied);
+        size.copied = {copied >> 16, copied & 0xffff};
     }
     size.can = route.exact && made && route.can(kKnownRectangle) && framing(made, offsets[0]) == 0 &&
                blind_.lost() < 0 && frame.output.width && size.room.width == width_ / 2 &&
@@ -439,8 +488,9 @@ void OwnViewsPictures::draw(ID3D11DeviceContext* ctx, OwnViewsRoute& route, cons
                           exact_.ask().width, exact_.ask().height, size.room.width, size.room.height);
                 break;
             case ExactEyes::Step::kept:
-                route.say("Side by side: the views are exactly %ux%u", exact_.ask().width,
-                          exact_.ask().height);
+                route.say("Side by side: the views are exactly %ux%u%s", exact_.ask().width,
+                          exact_.ask().height, size.filled.width ? "; the capture copies them again into the "
+                          "rest of the window, so that the interface comes apart" : "");
                 break;
             case ExactEyes::Step::back:
                 route.say("Side by side: the views take all their room again: %s", exact_.why());
@@ -473,7 +523,10 @@ void OwnViewsPictures::draw(ID3D11DeviceContext* ctx, OwnViewsRoute& route, cons
                     route.say("Side by side: the game follows: the views are exactly %ux%u",
                               exact_.ask().width, exact_.ask().height);
                 else
-                    route.say("Side by side: the views take all their room again: %s", exact_.why());
+                    route.say("Side by side: the views take all their room again: %s (under them, detail "
+                              "%.3f for their %.3f and change %.3f for their %.3f)", exact_.why(),
+                              look->rest_detail, (std::max)(look->detail[0], look->detail[1]),
+                              look->rest_change, look->change);
             }
             if (!none_.plain() && blind_.see(*look, pair)) {
                 if (blind_.lost() >= 0) {

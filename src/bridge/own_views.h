@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <vector>
 
 #include <windows.h>
 
@@ -56,13 +57,30 @@ struct ViewsBlock {
     volatile LONG spacing_wanted;              // float: 1 is the game's own; not a number: 1
     // By the engine, once the player asks where a colour is born; taken back by the capture:
     volatile LONG steps;
-    LONG reserved[4];
+    // Taken from what was reserved. By the engine: how far apart the eyes are for what the
+    // player holds, for 1 of the game's own distance; 0 or not a number: kWeaponShare.
+    volatile LONG weapon_wanted;
+    volatile LONG weapon_meshes;               // by the capture: how many are drawn so
+    // By the capture: the size of the views it copied again into the rest of their halves,
+    // in the picture it sent last, see views_size; 0: none.
+    volatile LONG filled;
+    // By the capture: how many times the game went back to a window of its own and was asked
+    // again for the one it was started with.
+    volatile LONG window_again;
+    // By the capture (since 0.6.9; nothing before): the size of the two views, as the game
+    // itself copied them into its last picture, see views_size; 0: it does not, or not both.
+    volatile LONG copied;
 };
 constexpr uint32_t kViewsMagic = 0x56334A53;   // "SJ3V"
 constexpr uint32_t kViewsVersion = 2;
 constexpr LONG kKnownRectangle = 1, kKnownFraming = 2, kKnownSpacing = 4, kKnownShort = 8;
+constexpr LONG kKnownFill = 16;                // it can fill what smaller views leave bare
+inline uint32_t views_size(int width, int height) { return uint32_t(width) << 16 | uint32_t(height & 0xffff); }
 constexpr float kSpacingLeast = 0.25f, kSpacingMost = 2.0f;
 constexpr float kViewsHorizon = 0.02f;         // until the engine says
+// A weapon in the hand is half a metre away or less: with the eyes as far apart as the
+// scene wants them it does not fuse, at a quarter of that it does (Guns of Eschaton).
+constexpr float kWeaponShare = 0.25f, kWeaponLeast = 0.1f;
 
 inline float views_float(const volatile LONG& bits) {
     const LONG b = bits;
@@ -131,8 +149,8 @@ struct ProjectionSite : FunctionSite {
 };
 
 // The functions of Unreal's stereo emulation are entries of one table. One of them, that
-// gives each view its half of the picture, is the same in every game to one byte: the
-// table is found by it. The others sit at known places, and each is recognised by its
+// gives each view its half of the picture, is the same to one byte in every game built by
+// one compiler: the table is found by it. The others sit at known places, and each is recognised by its
 // own body before anything is done with it.
 enum class FramingForm : uint32_t { unknown = 0, long_form = 1, short_form = 2 };
 struct StereoTable {
@@ -154,6 +172,19 @@ struct StereoTable {
 // `image`: a program as Windows lays it out in memory: a loaded module, or its file
 // mapped as an image. Nothing is written.
 StereoTable find_stereo_table(const void* image);
+
+// The game's own function that changes the size of its picture, Unreal's
+// FSystemResolution::RequestResolutionChange: `void (int32 width, int32 height, int32 how)`,
+// 2 for a window. It only notes what is wanted; the game does it at its next picture. The
+// one function of the program that writes a size as "%dx%d%s". Null when there is none, or
+// several: see `why`.
+struct ResizeSite {
+    void* function = nullptr;
+    uint32_t rva = 0;
+    ViewsState why = ViewsState::not_found;
+};
+ResizeSite find_resize_function(const void* image);
+
 // Whether the program knows the argument at all: the word emulatestereo, whole, in its
 // data. Without it (Unreal 4, or taken out by the game's makers) nothing can be asked.
 // Neither function can bring the process down: a program with a page that cannot be read,
@@ -186,6 +217,29 @@ public:
     static bool install(const FunctionSite& site, ViewsBlock* told);
     static void remove();
 };
+
+// Where the game lately put an eye: what tells the constants of a view from any other, and
+// which way the middle of the two eyes is.
+struct EyeStand {
+    double at[3] = {};      // in the game's own units
+    double aside[3] = {};   // from the middle of the two eyes to it
+    float metre = 100;      // how many units make one
+    bool operator==(const EyeStand&) const = default;
+};
+class EyeStands {
+public:
+    static constexpr size_t kKept = 48;        // more than a dozen pictures of two views
+    void add(const EyeStand& s);
+    std::vector<EyeStand> kept() const;        // oldest first
+private:
+    mutable SRWLOCK lock_ = SRWLOCK_INIT;
+    EyeStand all_[kKept];
+    size_t next_ = 0, count_ = 0;
+};
+// Filled by the position's hook.
+EyeStands& eye_stands();
+// How far apart the eyes are for what the player holds, for 1 as the scene's are now.
+float weapon_share(const ViewsBlock& told);
 
 // The entries given back, until no thread of the game is inside our functions any more:
 // for the moment before they are unloaded. False: one still is, after `most_ms`.

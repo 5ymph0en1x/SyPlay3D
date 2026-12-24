@@ -64,6 +64,9 @@ public:
                     ID3D12CommandQueue* depth_queue = nullptr,Stamp12 stamp = {},
                     bool probe_only = false,SignalOrigin origin = {},uint64_t receipt_token=0,
                     FollowMode follow=FollowMode::Off,const Picture& watch={});
+    // What was submitted last, and whether the card is done with it.
+    uint64_t submitted() const { return done_value_; }
+    bool done(uint64_t submission) const { return !done_ || done_->GetCompletedValue() >= submission; }
     bool can_watch() const { return signals_ && signals_->can_watch(); }
     bool ready_to_recover() const { return signals_ && signals_->ready(); }
     bool continuous() const { return signals_ && signals_->continuous(); }

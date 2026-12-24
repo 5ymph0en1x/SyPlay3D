@@ -37,6 +37,7 @@ const char* way_to_the_screen(int mode);
 struct Slip {
     double at = 0, sleep_ms = 0;
     int refreshes = 0, gpu_pending = 0;
+    double present_ms = 0;               // the longest Present lately: the driver holds it while our copies wait
 };
 
 struct SequentialStats {

@@ -1,4 +1,4 @@
-SyPlay3D  |  Windows x64  |  0.6.0
+SyPlay3D  |  Windows x64  |  0.7.0
 
 Unofficial fan project. CD PROJEKT RED has not endorsed or approved it.
 For Windows 10 or 11 x64 with .NET Framework 4.8. Steam is optional.
@@ -14,14 +14,49 @@ IN THREE STEPS
 In Test 3D, the orange ball should be nearer than the blue one. If the
 blue one wins, check which picture each eye is getting.
 
-UPGRADING FROM 0.4.0
+UPGRADING
 
 Extract the whole ZIP into a fresh folder. Open SyPlay3D.exe and keep
 runtime beside it. Your games, settings and learned profiles are kept.
-A game prepared with 0.3.0 or 0.4.0 can play from its depth at once.
-The capture add-on has changed. Close the game and choose Setup >
-Update capture add-on to get everything below. The game's two eyes
-need it. Recreate shortcuts if you moved the launcher.
+Recreate shortcuts if you moved the launcher.
+The capture add-on is new. A game prepared with an earlier version can
+play from its depth at once. The game's two eyes need the new one,
+and so does the cure for streets of horizontal lines: close the game
+and choose Setup > Update capture add-on.
+
+NEW IN 0.7.0
+
+* Cyberpunk 2077: a marker and its distance now sit on what they
+  cover, not on one sheet with the map. Ctrl+Alt+M puts them back.
+* The Leap Motion is checked again before it restarts.
+* A preparation cut short is not started again without you.
+* A game that fills the graphics card no longer makes the picture
+  jump from one eye to the other.
+* Cyberpunk 2077: a street whose lines all run the same way no
+  longer flattens the relief every few seconds.
+* Ctrl+Alt+C in relief also keeps two seconds of every depth the
+  game draws, to find where holograms and glass are kept.
+* S.T.A.L.K.E.R. 2 is recognised as a game that draws both eyes.
+* Exact opens at once for a game whose program is recognised.
+* A game that leaves the window it was started in is asked back.
+* Reflections in the wrong colour can be turned off, like the blur.
+* So can the old pictures that pile up on water in the right eye.
+* A game that puts both eyes on the left gets its right one back.
+* The weapon in your hand no longer splits in two. The scene keeps
+  its depth. Walk a few steps first.
+* The keys for the two eyes show on the screen what they changed.
+* S.T.A.L.K.E.R. 2: turn off Async compute in its graphics options,
+  or the right eye loses the sunlight. The launcher tells you.
+* A menu that blurs the scene behind it is no longer cut in two.
+* Without HDR, more games show their whole interface to each eye.
+* Exact no longer needs HDR in Direct3D 12 games.
+* No more "No depth" while a game draws both eyes.
+* Exact works in Full-SBS and follows a resized window.
+* Exact stays through a loading screen, a menu or a dark night.
+* Covers say which 3D a game has: Native 3D, 3D or 3D to try.
+* A cover says Update when the game's two eyes need one.
+* Ctrl+Alt+0 puts the interface back on the screen too.
+* The engine's log erases its oldest lines and keeps to 64 MB.
 
 NEW IN 0.6.0
 
@@ -67,14 +102,20 @@ game's program without starting it and says whether it can.
 Sharpness, on the same page: Light keeps the game's resolution, and
 each eye gets half of its width. Maximum draws the largest picture.
 Exact asks for views of exactly the size of your screen's eye, half
-of what Maximum draws. It opens after a first game in Light, once
-the game was seen sending its interface on its own: with Unreal
-Engine that is with HDR on. Without HDR, choose Maximum.
+of what Maximum draws, once SyPlay3D has taken the interface off the
+picture. In Direct3D 12 that works with or without HDR. Until then it
+costs as much as Maximum. If the launcher does not recognise the
+game's program, Exact opens after a first game in Light.
 
   Ctrl+Alt+Left, Right      the scene behind or in front
   Ctrl+Alt+Up, Down         how far apart the eyes are
+  Ctrl+Alt+W                the same, for the weapon in your hand only
   Ctrl+Alt+Page Up, Down    the interface closer or further away
   Ctrl+Alt+S                two views or one, and back
+
+The new value shows at the top of the picture. Held down, Up and Down
+stop at 100 %, the game's own distance: press again to go further.
+If it says the weapon is not found yet, walk a few steps.
 
 These are kept for each game. If one eye loses its scenery, the
 other is shown to both and SyPlay3D says what to turn off: most
@@ -82,16 +123,21 @@ often the upscaler. Title screens and films are shown flat. If a
 game draws a single view, choose Depth.
 Never use a capture add-on in a game with anti-cheat.
 
-Two lines SyPlay3D may ask to write in the game's own settings:
+What SyPlay3D may ask to write in the game's own settings:
 
 * Game.ini, when Maximum or Exact needs a window larger than the
   screen. The file is read-only while the line is there.
 * Engine.ini, to turn off the game's depth blur. Unreal Engine can
   draw it wrong in the right eye, which then fills with neon colours.
   Tried in Valor Mortis only. A game can put its own value on top.
+  A second line turns off Lumen's reflections, when they leave sparks
+  of colour on metal and wet ground. A third turns off a smoothing of
+  what is seen through water, when old pictures pile up there. Both
+  are offered for S.T.A.L.K.E.R. 2.
 
 You are asked first, once per game, and any original is kept beside
-it. To change your mind: Relief > Turn off the game's depth blur.
+it. To change your mind: the switches "Turn off the game's ..." under
+Relief.
 Remove 3D gives the game its own files back.
 
 SHUTTER GLASSES
@@ -351,7 +397,7 @@ HUD detection also checks for stationary text over a moving background.
 Validated preferences are stored separately from profiles in
 captures\AutoCorrect. SyPlay3D leaves the image alone when unsure.
 
-Ctrl+Alt+0 compares with 2D. In Cyberpunk, Ctrl+Alt+M switches objective placement.
+Ctrl+Alt+0 compares with 2D. Ctrl+Alt+M puts the game's markers on what they cover, or back.
 Ctrl+Alt+Up or Down adjusts depth for this session. The launcher's
 preferences are saved separately. Quitting the game stops the renderer.
 Stop 3D leaves the game running. After a crash, reconnect the same display
@@ -417,7 +463,9 @@ depth without a usable depth-stencil view and array-only D3D12 depth are
 outside the current capture path.
 
 Ctrl+Alt+C on a flat picture saves it as a PNG with two seconds of capture
-measurements. It can contain private screen content. Keep it local.
+measurements. In relief the same measurements, for every depth the game
+draws, go into a folder named after the capture. Both can contain private
+screen content. Keep them local.
 
 In a Direct3D 12 game shown from its own two eyes, the text report also
 says what each eye held before and after each drawing step. If one eye

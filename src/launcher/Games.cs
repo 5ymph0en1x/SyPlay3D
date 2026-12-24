@@ -19,6 +19,10 @@ namespace SyPlay {
         public Color Shade;
     }
 
+    // What a cover says of the 3D in its game: none there; there, and never seen yet; built from the depth; the game's own
+    // two eyes. Or that the large button updates before it plays.
+    internal enum Sign { None, Untried, Depth, TwoEyes, Update }
+
     internal sealed class Game : INotifyPropertyChanged {
         public event PropertyChangedEventHandler PropertyChanged;
         public string Title { get; set; }
@@ -36,7 +40,7 @@ namespace SyPlay {
         public bool Local { get; private set; }
         public bool Eligible { get { return Choices.Contains(Exe) && !Restricted; } }
         public string Source { get; private set; }          // the store it comes from, in the player's language
-        public string Spoken { get { return Title+", "+Detail; } }
+        public string Spoken { get { return Title+", "+Detail+(String.IsNullOrEmpty(SignText) ? "" : ", "+SignText)+(Waiting ? ", "+waiting : ""); } }
         internal bool Asked;                                // its pictures are read, or being read
         Painting painting;
         internal Painting Painting { get { return painting; } set { painting=value; Say(); } }
@@ -52,11 +56,13 @@ namespace SyPlay {
             return brush;
         } }
         static Color Opaque(Color colour) { colour.A=255; return colour; }
-        // The capture add-on is beside it: seen, not verified. The state line says whether it can play.
-        public Visibility EquippedShown { get { return Eligible && Addon.Beside(Exe) ? Visibility.Visible : Visibility.Collapsed; } }
+        // Seen, not verified: the state line says whether it can play.
+        public Sign Sign { get; private set; }
+        public string SignText { get; private set; }
+        public bool Waiting { get; private set; }           // a later capture is there for it, and it plays without
+        string waiting;
         internal void Say() { if(PropertyChanged!=null) PropertyChanged(this,new PropertyChangedEventArgs("")); }
         public string Detail { get; set; }
-        public string Tint { get; set; }
         public string Tip { get; private set; }
         public string HideLabel { get; private set; }
         public override string ToString() { return Title; }
@@ -64,13 +70,20 @@ namespace SyPlay {
             Official=Eligible && !Standalone && ProfileCatalog.IsOfficial(SteamId,Exe,AppFiles.Profiles);
             Local=Eligible && unique && ProfileCatalog.HasLocal(ProfileName,folder);
         }
-        public void Describe(bool fr,bool useLocal) {
+        // `saved`: what the player set for it, and what was seen of its two eyes; null, nothing yet.
+        public void Describe(bool fr,bool useLocal,Preferences saved) {
             Source=Standalone ? Locale.Text("Outside Steam",fr) : "Steam";
             bool official=Official;
             bool local=Eligible && Local;
+            bool eyes=Eligible && saved!=null && ReliefRoute.Eyes(saved,Exe), seen=eyes && saved.Views.Seen(Exe);
             Detail=Locale.Text(Restricted ? "Protected, no 3D" : !Eligible ? "No 64-bit program" :
-                official ? "Verified profile" : local ? "Learned on this PC" : "Not tested yet",fr);
-            Tint=!Eligible ? "#9DAEC3" : official ? "#73F0D8" : local ? "#99C8FF" : "#FFD199";
+                official ? "Verified profile" : seen ? "Tested on this PC" : local ? "Learned on this PC" : "Not tested yet",fr);
+            bool behind=false;
+            Sign=!Eligible || !Addon.Beside(Exe,out behind) ? Sign.None : eyes && behind ? Sign.Update :
+                seen ? Sign.TwoEyes : !eyes && (official || local) ? Sign.Depth : Sign.Untried;
+            SignText=Sign==Sign.None ? "" : Locale.Text(Sign==Sign.Update ? "Update" : Sign==Sign.TwoEyes ? "Native 3D" : Sign==Sign.Depth ? "3D" : "3D to try",fr);
+            Waiting=Sign!=Sign.None && Sign!=Sign.Update && behind;
+            waiting=Locale.Text("Capture add-on update available",fr);
             string note=official ? (Locale.Text("Profile verified by the author of SyPlay3D.",fr)) : "";
             if(local) {
                 if(official) note+="\n";

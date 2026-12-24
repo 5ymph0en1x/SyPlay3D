@@ -98,6 +98,13 @@ public:
         return eye_linear_[index].Get();
     }
     const Texture& disparity() const { return disp_; }
+    // The depth before anything is compressed: x = relief_px() * (nearness / plane - 1),
+    // y = 1 held by the player. Of the depth's own size.
+    const Texture& closed() const { return closed_; }
+    ID3D11ShaderResourceView* plane_view() const { return plane_srv_.Get(); }
+    float relief_px() const { return relief_px_; }
+    // The last picture came without a depth: the eyes are the same.
+    bool flat() const { return flat_; }
     // 1 = part of what the player holds (DepthLayout::own_from).
     const Texture& held() const { return held_; }
     const Texture& info() const { return info_; }
@@ -126,6 +133,8 @@ private:
     ComPtr<ID3D11Buffer> power_;
     ComPtr<ID3D11UnorderedAccessView> power_uav_;
     bool first_ = true;
+    bool flat_ = true;
+    float relief_px_ = 0;
     float missing_ms_ = 0;
     DepthLayout last_layout_;
     uint32_t last_dw_ = 0, last_dh_ = 0;

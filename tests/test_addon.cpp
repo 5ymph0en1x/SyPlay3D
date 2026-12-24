@@ -36,7 +36,15 @@ namespace fs = std::filesystem;
 
 namespace {
 
-constexpr wchar_t kBridge[] = L"test_addon";
+// A folder and a link of its own for each run at the same time ("SYPLAY_TEST_LANE").
+const std::string& place() {
+    static const std::string name = [] {
+        const char* lane = std::getenv("SYPLAY_TEST_LANE");
+        return std::string("addon_test") + (lane ? lane : "");
+    }();
+    return name;
+}
+std::wstring bridge_here() { return std::wstring(place().begin(), place().end()); }
 
 enum class Runtime { Standard, Compatibility, CaptureOnly };
 Runtime test_runtime() {
@@ -64,7 +72,7 @@ class GameRun {
 public:
     // A trick of the Direct3D 12 game begins with "12:".
     GameRun(const std::string& trick, const std::string& more, Runtime mode = test_runtime())
-        : dir_(here() / "addon_test") {
+        : dir_(here() / place()) {
         const bool twelve = trick.rfind("12:", 0) == 0;
         const std::string exe = twelve ? "sj3d_fakegame12.exe" : "sj3d_fakegame.exe";
         fs::create_directories(dir_);
@@ -77,7 +85,7 @@ public:
         put(mode == Runtime::Standard ? SJ3D_RESHADE : SJ3D_RESHADE69, "dxgi.dll");
         std::ofstream(dir_ / "ReShade.ini")
             << "[ADDON]\nDisabledAddons=Generic Depth,Effect Runtime Sync\n\n"
-               "[GENERAL]\nNoReloadOnInit=1\n\n[OVERLAY]\nTutorialProgress=4\n\n[SJ3D]\nBridge=test_addon\n";
+               "[GENERAL]\nNoReloadOnInit=1\n\n[OVERLAY]\nTutorialProgress=4\n\n[SJ3D]\nBridge=" << place() << "\n";
         std::ofstream(dir_ / "SyPlay3D.install", std::ios::binary)
             << (mode == Runtime::CaptureOnly ? "SyPlay 3D v3 CaptureOnly\n" : "SyPlay 3D v2\n");
 
@@ -132,6 +140,8 @@ struct Seen {
     // The interface alone, beside a picture that came without it.
     bool over = false, same_over = false, color_is_clean = false;
     // Two views and an interface straight over them ("unreal_sdr"): over many pictures.
+    uint32_t filled = 0;            // what the capture told the engine of smaller views
+    uint32_t copied = 0;            // and of the size the game copies them in
     int pictures = 0, with_clean = 0, wrong_colour = 0, wrong_clean = 0, wrong_numbers = 0;
     int laid_error = 0;            // the interface found, laid back: steps of 255, the worst
     int inked = 0;                 // how many places it was found in
@@ -185,12 +195,12 @@ int number_of_views(Gpu& engine, const BridgeFrame& frame, ID3D11ShaderResourceV
         std::memcpy(&n[eye], &bytes[(4 * size_t(frame.width) + 4 + eye * frame.width / 2) * 4], 4);
     return n[0] == n[1] ? int(n[0] & 1023) : -1;
 }
-// The same everywhere but on those two numbers.
+// The same everywhere but on those two numbers, there again every `each` rows.
 bool same_but_numbers(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b, uint32_t w,
-                      uint32_t h) {
+                      uint32_t h, uint32_t each) {
     if (a.size() != b.size() || a.size() != size_t(w) * h * 4) return false;
     for (uint32_t y = 0; y < h; ++y) for (uint32_t eye = 0; eye < 2; ++eye) {
-        const uint32_t skip = y < 32 ? 32 : 0;
+        const uint32_t skip = y % each < 32 ? 32 : 0;
         const size_t at = (size_t(y) * w + eye * w / 2 + skip) * 4;
         if (std::memcmp(&a[at], &b[at], (w / 2 - skip) * 4)) return false;
     }
@@ -205,15 +215,19 @@ int channel(const std::vector<uint8_t>& bytes, size_t pixel, int c, bool ten) {
 }
 
 // One picture of "unreal_sdr", against the truth and against itself.
-void look_at_views(Gpu& engine, const BridgeFrame& frame, const FrameData& truth, Seen& seen) {
+void look_at_views(Gpu& engine, const BridgeFrame& frame, const FrameData& truth, Seen& seen, bool exact) {
+    const uint32_t each = exact ? 180 : truth.height;
     ++seen.pictures;
     const auto colour = bytes_of(engine, frame.color.Get());
     const int number = number_of_views(engine, frame, frame.color.Get());
-    if (!same_but_numbers(colour, truth.rgba, truth.width, truth.height)) ++seen.wrong_colour;
+    if (!same_but_numbers(colour, truth.rgba, truth.width, truth.height, each)) ++seen.wrong_colour;
     if (!frame.clean) return;
     ++seen.with_clean;
-    if (!same_but_numbers(bytes_of(engine, frame.clean.Get()), truth.clean, truth.width,
-                          truth.height))
+    const auto clean = bytes_of(engine, frame.clean.Get());
+    // Under a smaller view is that very view, its number too.
+    const size_t row = size_t(truth.width) * 4 * each;
+    if (!same_but_numbers(clean, truth.clean, truth.width, truth.height, each) ||
+        (exact && std::memcmp(&clean[0], &clean[row], clean.size() - row)))
         ++seen.wrong_clean;
     // Both views of this very picture, and not of another.
     if (number < 0 || number != number_of_views(engine, frame, frame.clean.Get()))
@@ -240,7 +254,7 @@ void look_at_views(Gpu& engine, const BridgeFrame& frame, const FrameData& truth
 }
 
 Seen play(const std::string& trick, const std::string& more = "--frames 150",
-          Runtime mode = test_runtime(), bool steps = false) {
+          Runtime mode = test_runtime(), bool steps = false, uint64_t ask_at = 0) {
     const bool late_command=trick=="12:indirect_queue" || trick=="12:zero_count_queue" ||
                             trick=="12:empty_queue";
     const bool competing=trick=="12:early_queue" || trick=="12:early_partial_queue" ||
@@ -267,11 +281,20 @@ Seen play(const std::string& trick, const std::string& more = "--frames 150",
     std::string err;
     uint64_t truth_at = 0;
     bool asked = false;
+    const bool exact = trick.size() > 6 && !trick.compare(trick.size() - 6, 6, "_exact");
+    ViewsLink views;
     for (int i = 0; i < 6000 && game.running(); ++i, Sleep(5)) {
+        // The engine's part: views of 320x180, in halves of 320x360.
+        if (sdr && bridge.connected() && (views.block() || views.open(bridge.producer_pid()))) {
+            InterlockedExchange(&views.block()->eye_width, exact ? 320 : 0);
+            InterlockedExchange(&views.block()->eye_height, exact ? 180 : 0);
+            seen.filled = uint32_t(views.block()->filled);
+            seen.copied = uint32_t(views.block()->copied);
+        }
         if (bridge.connected() && !bridge.producer_alive()) bridge.disconnect();
         if (!bridge.connected()) {
             asked = false;
-            bridge.connect(engine.device.Get(), kBridge, err);
+            bridge.connect(engine.device.Get(), bridge_here().c_str(), err);
             continue;
         }
         if (competing && signals.attach(bridge.producer_id())) {
@@ -315,7 +338,7 @@ Seen play(const std::string& trick, const std::string& more = "--frames 150",
             });
             CHECK(!lost);
         }
-        if (!asked && !surveying && !sdr) {
+        if (!asked && !surveying && !sdr && frame.info.frame_id >= ask_at) {
             // As the engine does when the player asks where a colour is born.
             if (steps) {
                 ViewsLink link;
@@ -347,8 +370,8 @@ Seen play(const std::string& trick, const std::string& more = "--frames 150",
         // A later picture for sure: made after the truth, by a game that stands still.
         if (!seen.truth || frame.info.frame_id < truth_at + 3) continue;
         if (surveying && frame.info.frame_id<truth_at+75) continue;
-        if (sdr) look_at_views(engine, frame, truth, seen);
-        if (!asked && (!sdr || seen.pictures >= 10)) { bridge.ask_diary(); asked=true; }
+        if (sdr) look_at_views(engine, frame, truth, seen, exact);
+        if (!asked && (!sdr || seen.pictures >= 10) && frame.info.frame_id >= ask_at) { bridge.ask_diary(); asked=true; }
         seen.picture = true;
         seen.flat = frame.info.flat;
         seen.reversed = frame.info.reversed_depth;
@@ -393,11 +416,13 @@ Seen play(const std::string& trick, const std::string& more = "--frames 150",
     seen.exit_code = game.wait();
     CHECK(seen.truth && seen.picture);
     CHECK(seen.exit_code == 0);
-    CHECK_MSG(seen.torn == 0, "%d of %d", seen.torn, seen.pairs);
+    // This one shows a picture late what it draws: its depth is the next picture's. With two
+    // views no depth is of any use.
+    if (trick != "12:unreal_sdr_ahead_queue") CHECK_MSG(seen.torn == 0, "%d of %d", seen.torn, seen.pairs);
     CHECK(seen.flat || seen.pairs > 0);
     // What ReShade found still held at the end. In Direct3D 12 it says so of the queue
     // and the swap chain by itself, without any add-on: only the device is looked at.
-    const std::string log = contents(here() / "addon_test" / "ReShade.log");
+    const std::string log = contents(here() / place() / "ReShade.log");
     if (mode != Runtime::Standard) {
         CHECK(log.find("version '6.9.1.") != std::string::npos);
         CHECK((log.find("capture only requested for this process") != std::string::npos) ==
@@ -525,10 +550,10 @@ TEST(addon_recorder) {
     if (!ready()) return;
     const int before = failures();
     GameRun game("cleared", "--frames 2000");
-    const fs::path dir = here() / "addon_test" / "recorded";
+    const fs::path dir = here() / place() / "recorded";
     fs::remove_all(dir);
     const std::string line = "\"\"" + (here() / "sj3d_record.exe").string() +
-                             "\" --bridge test_addon --every 0.3 --max 3 --wait 20 --dir \"" +
+                             "\" --bridge " + place() + " --every 0.3 --max 3 --wait 20 --dir \"" +
                              dir.string() + "\" > \"" + dir.string() + ".txt\" 2>&1\"";
     const int code = std::system(line.c_str());
     CHECK(code == 0);
@@ -647,7 +672,7 @@ PoolSeen play_pool(const std::string& trick,int frames,const char* debug=" --deb
     unsigned after=0,opened=0;
     while (game.running()) {
         if (bridge.connected() && !bridge.producer_alive()) break;
-        if (!bridge.connected() && !bridge.connect(engine.device.Get(),kBridge,err)) { Sleep(5); continue; }
+        if (!bridge.connected() && !bridge.connect(engine.device.Get(),bridge_here().c_str(),err)) { Sleep(5); continue; }
         if (routes.attach(bridge.producer_id()))
             routes.drain(bridge.engine_generation(),[&](const RouteEvent& e) {
                 if (!std::strncmp(e.action,"lineage-",8) && ++opened<=4) std::printf("    %s\n",e.report().c_str());
@@ -719,12 +744,12 @@ TEST(addon12_flat_capture_receives_grids) {
     BridgeConsumer bridge;
     FlatCapture capture;
     std::string err;
-    const auto stem=here()/"addon_test"/"capture_flat";
+    const auto stem=here()/place()/"capture_flat";
     fs::remove_all(stem);
     unsigned pictures=0;
     std::optional<unsigned> grids;
     while (game.running() && !grids) {
-        if (!bridge.connected() && !bridge.connect(engine.device.Get(),kBridge,err)) { Sleep(5); continue; }
+        if (!bridge.connected() && !bridge.connect(engine.device.Get(),bridge_here().c_str(),err)) { Sleep(5); continue; }
         BridgeFrame frame;
         if (bridge.acquire(engine.ctx.Get(),frame,100) && ++pictures==60)
             CHECK(capture.start(bridge.producer_id(),bridge.engine_generation(),stem,double(GetTickCount64())));
@@ -732,6 +757,38 @@ TEST(addon12_flat_capture_receives_grids) {
     }
     std::printf("    %s\n",capture.report().c_str());
     CHECK(grids && *grids>=10 && capture.report().find("against (left")!=std::string::npos);
+    bridge.disconnect();
+}
+
+// Key C in relief, with the real sensor: the depth it chose and the one it refused.
+TEST(addon12_relief_capture_receives_every_depth) {
+    if (!ready()) return;
+    GameRun game("12:decoy","--frames 900");
+    Gpu engine=new_gpu();
+    BridgeConsumer bridge;
+    FlatCapture capture;
+    std::string err;
+    const auto stem=here()/place()/"capture_relief";
+    fs::remove_all(stem);
+    unsigned relief=0;
+    std::optional<unsigned> grids;
+    while (game.running() && !grids) {
+        if (!bridge.connected() && !bridge.connect(engine.device.Get(),bridge_here().c_str(),err)) { Sleep(5); continue; }
+        BridgeFrame frame;
+        if (bridge.acquire(engine.ctx.Get(),frame,100) && !frame.info.flat && ++relief==30)
+            CHECK(capture.start(bridge.producer_id(),bridge.engine_generation(),stem,double(GetTickCount64()),{},
+                                "Relief capture"));
+        grids=capture.tick(double(GetTickCount64()));
+    }
+    const auto& text=capture.report();
+    std::map<std::string,int> depths;
+    for (size_t at=text.find("\n  R");at!=text.npos;at=text.find("\n  R",at+1)) {
+        const auto line=text.substr(at+3,text.find('\n',at+1)-at-3);
+        std::printf("    %s\n",line.c_str());
+        ++depths[line.substr(0,line.find(' '))];
+    }
+    CHECK_MSG(relief>=30 && grids && *grids>=4 && depths.size()>=2 && text.starts_with("Relief capture: "),
+              "%u pictures in relief, %zu depths: %.300s",relief,depths.size(),text.c_str());
     bridge.disconnect();
 }
 
@@ -769,7 +826,7 @@ TEST(addon12_depth_queue_lifecycle_same_texture_loses_its_route) {
     };
     uint64_t before=0,during=0,after=0;
     for (int i=0;i<2000 && game.running();++i,Sleep(5)) {
-        if (!bridge.connected()) { bridge.connect(engine.device.Get(),kBridge,err); continue; }
+        if (!bridge.connected()) { bridge.connect(engine.device.Get(),bridge_here().c_str(),err); continue; }
         if (!life.attach(bridge.producer_id())) continue;
         if(route_log.attach(bridge.producer_id())) {
             CHECK(!route_log.drain(bridge.engine_generation(),[&](const RouteEvent& e) {
@@ -905,7 +962,7 @@ static void receipt_to_packed_present(bool bubbles,bool surfaces=false) {
     // gap_queue starts varying writer submissions and removing saved
     // copies after picture 90. Cross several such events before stopping.
     while(game.running() && (stereo<24 || previous<140) && GetTickCount64()<deadline) {
-        if(!bridge.connected() && !bridge.connect(gpu.device.Get(),kBridge,err)){Sleep(5);continue;}
+        if(!bridge.connected() && !bridge.connect(gpu.device.Get(),bridge_here().c_str(),err)){Sleep(5);continue;}
         if(memory) {
             bridge.regional_depth(true);
             memory->attach(bridge.producer_id(),bridge.engine_generation());
@@ -993,7 +1050,7 @@ TEST(addon12_depth_queue_walk_into_the_dark) {
     std::string err,last;
     unsigned carried=0,lit=0,dark=0,flat=0,run=0,longest=0;
     for (int i=0;i<4000 && game.running();++i) {
-        if (!bridge.connected()) { bridge.connect(engine.device.Get(),kBridge,err); Sleep(5); continue; }
+        if (!bridge.connected()) { bridge.connect(engine.device.Get(),bridge_here().c_str(),err); Sleep(5); continue; }
         bridge.regional_depth(true);
         if (routes.attach(bridge.producer_id()))
             routes.drain(bridge.engine_generation(),[&](const RouteEvent& e) {
@@ -1026,7 +1083,7 @@ TEST(addon12_depth_queue_comes_back_after_a_gap_in_the_dark) {
     std::string err,story;
     unsigned lit=0,before=0,after[5]{},flat[5]{};
     for (int i=0;i<4000 && game.running();++i) {
-        if (!bridge.connected()) { bridge.connect(engine.device.Get(),kBridge,err); Sleep(5); continue; }
+        if (!bridge.connected()) { bridge.connect(engine.device.Get(),bridge_here().c_str(),err); Sleep(5); continue; }
         bridge.regional_depth(true);
         if (routes.attach(bridge.producer_id()))
             routes.drain(bridge.engine_generation(),[&](const RouteEvent& e) {
@@ -1067,7 +1124,7 @@ TEST(addon12_relay_current_colour_while_queue_unconfirmed) {
     uint64_t previous=0;
     const auto deadline=GetTickCount64()+30000;
     while (game.running() && GetTickCount64()<deadline) {
-        if (!bridge.connected() && !bridge.connect(engine.device.Get(),kBridge,err)) {
+        if (!bridge.connected() && !bridge.connect(engine.device.Get(),bridge_here().c_str(),err)) {
             Sleep(5); continue;
         }
         bridge.inertia(true);
@@ -1199,7 +1256,7 @@ TEST(addon12_depth_queue_and_texture_exclusions) {
         const bool paired=name=="other_queue" || name=="worker_queue";
         const auto seen=play("12:"+name,paired?"--frames 300 --debug":"--frames 110 --debug");
         CHECK(seen.same_color && seen.stats.failed==0 && said(seen,"state 0xC0"));
-        const auto log=contents(here()/"addon_test"/"ReShade.log");
+        const auto log=contents(here()/place()/"ReShade.log");
         if (name=="one_queue" || paired) {
             CHECK(!seen.flat && seen.depth_error==0 && seen.pairs>=12);
             if (paired) {
@@ -1254,6 +1311,13 @@ TEST(addon12_two_views_with_their_interface_apart) {
     CHECK_MSG(seen.stats.apart > seen.stats.sent / 2, "%u of %u", seen.stats.apart,
               seen.stats.sent);
 }
+// S.T.A.L.K.E.R. 2, 23 December 2026: it reads its own settings after its start and leaves
+// the window it was given for a smaller one. It is asked again, by its own function, once.
+TEST(addon12_two_views_keep_the_window_they_were_started_in) {
+    if (!ready()) return;
+    const std::string line = "--frames 500 --debug -emulatestereo -windowed -ResX=640 -ResY=360 -ForceRes";
+    CHECK_MSG(play("12:own_window", line).exit_code == 0, "it is not back in its window");
+}
 // The other ways a game may end such a frame: its whole copies asked as copies of a
 // region, with no box or with one that is all of the picture; the layer laid on the
 // shown picture itself; the picture kept once more after the layer was laid.
@@ -1270,6 +1334,86 @@ TEST(addon12_two_views_with_their_interface_apart_in_other_ways) {
         CHECK_MSG(seen.stats.apart > seen.stats.sent / 2, "%s: %u of %u", trick,
                   seen.stats.apart, seen.stats.sent);
     }
+}
+// A menu that blurs what is behind it (S.T.A.L.K.E.R. 2, 23 December 2026): one draw onto
+// both the picture and the layer, in the middle of the menu. It was taken for a picture put
+// there, and the menu went half in each eye. What is blurred goes with the picture.
+TEST(addon12_two_views_with_a_menu_that_blurs_what_is_behind_it) {
+    if (!ready()) return;
+    for (Runtime mode : {Runtime::Standard, Runtime::Compatibility}) {
+        const Seen seen = play("12:unreal_veil", "--frames 400 --debug -emulatestereo", mode);
+        CHECK_MSG(seen.over && seen.same_over && seen.color_is_clean && !seen.same_color, "%s", seen.diary.c_str());
+        CHECK_MSG(seen.stats.apart > seen.stats.sent / 2, "%u of %u", seen.stats.apart, seen.stats.sent);
+    }
+}
+// The weapon in the player's hand (Guns of Eschaton, 22 December 2026: with the eyes as far
+// apart as the scene's it does not fuse). It alone is drawn with its eyes closer together,
+// exactly as the game would have drawn it; the rest does not move. The game compares.
+TEST(addon12_two_views_bring_the_weapon_together) {
+    if (!ready()) return;
+    for (Runtime mode : {Runtime::Standard, Runtime::Compatibility}) {
+        const Seen seen = play("12:unreal_weapon", "--frames 400 --debug -emulatestereo", mode, false, 150);
+        CHECK(seen.exit_code == 0 && seen.same_color && !seen.flat);
+        CHECK_MSG(said(seen, "held by the player: 2 meshes, drawn with the eyes 25 %") &&
+                  said(seen, "goes with the player: 600 indices"), "%s", seen.diary.c_str());
+    }
+}
+// S.T.A.L.K.E.R. 2, 23 December 2026: 4201 of its 4206 draws are written where only the card
+// reads them, the weapon's too. Nothing of them is known here but which indices they take,
+// and whether they take any. The weapon comes together all the same, and only the weapon.
+TEST(addon12_two_views_bring_an_indirect_weapon_together) {
+    if (!ready()) return;
+    for (Runtime mode : {Runtime::Standard, Runtime::Compatibility}) {
+        const Seen seen = play("12:unreal_weapon_indirect", "--frames 400 --debug -emulatestereo", mode, false, 150);
+        CHECK_MSG(seen.exit_code == 0 && seen.same_color && !seen.flat, "%d: %s", int(seen.exit_code), seen.diary.c_str());
+        CHECK_MSG(said(seen, "held by the player: 1 meshes, drawn with the eyes 25 %") &&
+                  said(seen, "goes with the player: counted by the card"), "%s", seen.diary.c_str());
+    }
+}
+// The gun itself, that same day: Nanite draws it, from a table both eyes share. Its pieces
+// are moved aside for the one eye, then for the other, wherever that table is read, and back
+// for the shadows; the box the player walks past stays. Nothing else the game has bound is
+// lost. The arms, drawn as ever, come together beside it. Two pieces of the world in five,
+// and one of the gun's two, go by another number than their place: in that game it was one in
+// four, and hardly any look at the table was believed.
+TEST(addon12_two_views_bring_a_nanite_weapon_together) {
+    if (!ready()) return;
+    for (Runtime mode : {Runtime::Standard, Runtime::Compatibility}) {
+        const Seen seen = play("12:unreal_weapon_nanite", "--frames 400 --debug -emulatestereo", mode, false, 150);
+        CHECK_MSG(seen.exit_code == 0 && seen.same_color && !seen.flat, "%d: %s", int(seen.exit_code), seen.diary.c_str());
+        CHECK_MSG(said(seen, "held by the player: 2 meshes") && said(seen, "drawn by Nanite: 2 held by the player") &&
+                  said(seen, "the table: found"), "%s", seen.diary.c_str());
+        CHECK_MSG(said(seen, "HELD") && said(seen, ", by another number: "), "%s", seen.diary.c_str());
+    }
+}
+// Where no piece is named back by what it belongs to, the table is not laid out as it is
+// known: nothing in it is touched, whatever goes with the player.
+TEST(addon12_two_views_leave_pieces_of_another_table) {
+    if (!ready()) return;
+    const Seen seen = play("12:unreal_weapon_nanite_foreign", "--frames 400 --debug -emulatestereo", Runtime::Standard, false, 150);
+    CHECK_MSG(seen.exit_code == 0 && seen.same_color, "%d: %s", int(seen.exit_code), seen.diary.c_str());
+    CHECK_MSG(said(seen, "drawn by Nanite: 0 held by the player, moved aside for each eye 0 times") &&
+              said(seen, "held by the player: 2 meshes"), "%s", seen.diary.c_str());
+}
+// With "Async compute" the card finds them while it draws the other eye: nothing can be
+// moved in between. They stay as they were, and the report says why.
+TEST(addon12_two_views_leave_pieces_found_beside_the_drawing) {
+    if (!ready()) return;
+    const Seen seen = play("12:unreal_weapon_nanite_beside", "--frames 400 --debug -emulatestereo", Runtime::Standard, false, 150);
+    CHECK_MSG(seen.exit_code == 0 && seen.same_color, "%d: %s", int(seen.exit_code), seen.diary.c_str());
+    CHECK_MSG(said(seen, "BESIDE the drawing") && said(seen, "held by the player: 2 meshes"), "%s", seen.diary.c_str());
+}
+// Where the view cannot be read, nothing changes and the report says what was found.
+TEST(addon12_two_views_leave_a_weapon_they_cannot_place) {
+    if (!ready()) return;
+    const Seen eyes = play("12:unreal_weapon_eyes", "--frames 400 --debug -emulatestereo", Runtime::Standard, false, 150);
+    CHECK(eyes.exit_code == 0 && eyes.same_color);
+    CHECK_MSG(said(eyes, "held by the player: 0 meshes") && said(eyes, "a view whose eye is not one of those placed") &&
+              said(eyes, "to a metre"), "%s", eyes.diary.c_str());
+    const Seen lens = play("12:unreal_weapon_lens", "--frames 400 --debug -emulatestereo", Runtime::Standard, false, 150);
+    CHECK(lens.exit_code == 0 && lens.same_color);
+    CHECK_MSG(said(lens, "held by the player: 0 meshes") && said(lens, "no constants of a view at a draw") &&
+              said(lens, "bytes at"), "%s", lens.diary.c_str());
 }
 // Where a colour is born (Valor Mortis, 22 December 2026: neon in the right view alone):
 // asked for, each step says what either eye held before it, and the picture is the same.
@@ -1308,7 +1452,7 @@ TEST(addon12_one_view_keeps_its_interface_in) {
 // Unreal without HDR, told to draw its own two views (Hellraiser, 21 and 22 December
 // 2026): the interface is blended straight over both. The picture goes as the game shows
 // it, and once more as its views made it, before the interface.
-void sdr_goes_without_its_interface_too(const std::string& trick, Runtime mode) {
+Seen sdr_goes_without_its_interface_too(const std::string& trick, Runtime mode) {
     const Seen seen = play(trick, "--frames 500 --debug -emulatestereo", mode);
     const char* const name = trick.c_str();
     std::printf("    %s: %d pictures, %d with the clean one; laid back, %d of 255 off at worst, "
@@ -1326,6 +1470,27 @@ void sdr_goes_without_its_interface_too(const std::string& trick, Runtime mode) 
               seen.diary.c_str());
     CHECK_MSG(seen.stats.apart > seen.stats.sent / 2 && !seen.stats.failed, "%s: %u of %u", name,
               seen.stats.apart, seen.stats.sent);
+    return seen;
+}
+// Guns of Eschaton, 22 December 2026: both views are copied into the left half, the right
+// one over the left one. Each goes where it belongs, whatever the order its lists were
+// recorded in; and there is no more interface to be found than in the game that does well.
+TEST(addon12_two_views_copied_to_the_left_are_put_right) {
+    if (!ready()) return;
+    const int inked = sdr_goes_without_its_interface_too("12:unreal_sdr", test_runtime()).inked;
+    for (Runtime mode : {Runtime::Standard, Runtime::Compatibility}) {
+        if (mode == Runtime::Compatibility && !fs::exists(SJ3D_RESHADE69)) {
+            std::printf("    NOT DONE: ReShade 6.9.1 missing\n");
+            continue;
+        }
+        for (const char* trick : {"12:unreal_sdr_left", "12:unreal_sdr_left_early", "12:unreal_sdr_left_back"}) {
+            const Seen seen = sdr_goes_without_its_interface_too(trick, mode);
+            CHECK_MSG(std::abs(seen.inked - inked) * 50 <= inked, "%s: %d inked, %d in the good one", trick,
+                      seen.inked, inked);
+            CHECK_MSG(said(seen, "each is put back in its half"), "%s: %s", trick, seen.diary.c_str());
+        }
+    }
+    CHECK(!said(play("12:unreal_sdr", "--frames 500 --debug -emulatestereo"), "put back in its half"));
 }
 TEST(addon12_two_views_sdr_interface_over_them) {
     if (!ready()) return;
@@ -1344,6 +1509,46 @@ TEST(addon12_two_views_sdr_in_other_ways) {
                               "12:unreal_sdr_resize", "12:unreal_sdr_again", "12:unreal_sdr_kept"})
         sdr_goes_without_its_interface_too(trick, test_runtime());
 }
+// Guns of Eschaton, 23 December 2026: the heads-up display was split between the eyes. The
+// game puts its picture together on one queue and copies it onto the shown one on another.
+// Once the card itself has shown which picture that copy is of, all goes as with one queue.
+TEST(addon12_two_views_sdr_across_two_queues) {
+    if (!ready()) return;
+    for (Runtime mode : {Runtime::Standard, Runtime::Compatibility}) {
+        if (mode == Runtime::Compatibility && !fs::exists(SJ3D_RESHADE69)) {
+            std::printf("    NOT DONE: ReShade 6.9.1 missing\n");
+            continue;
+        }
+        for (const char* trick : {"12:unreal_sdr_queue", "12:unreal_sdr_left_queue"}) {
+            const Seen seen = sdr_goes_without_its_interface_too(trick, mode);
+            CHECK_MSG(said(seen, "two queues: ") && said(seen, ", 0 against"), "%s: %s", trick, seen.diary.c_str());
+        }
+    }
+}
+// Views of an eye's exact size, in a window twice as large: the capture copies each again
+// into what is left of its half, in the game's picture and in ours, before the interface.
+// It then comes apart all over the window.
+TEST(addon12_two_views_sdr_of_an_eyes_exact_size) {
+    if (!ready()) return;
+    for (Runtime mode : {Runtime::Standard, Runtime::Compatibility}) {
+        if (mode == Runtime::Compatibility && !fs::exists(SJ3D_RESHADE69)) {
+            std::printf("    NOT DONE: ReShade 6.9.1 missing\n");
+            continue;
+        }
+        for (const char* trick : {"12:unreal_sdr_exact", "12:unreal_sdr_bars_exact", "12:unreal_sdr_back_exact",
+                                  "12:unreal_sdr_left_exact", "12:unreal_sdr_left_queue_exact"}) {
+            const Seen seen = sdr_goes_without_its_interface_too(trick, mode);
+            CHECK_MSG(seen.inked > 25000, "%s: %d inked", trick, seen.inked);
+            CHECK_MSG(seen.filled == views_size(320, 180), "%s: told %dx%d", trick, int(seen.filled >> 16),
+                      int(seen.filled & 0xffff));
+            CHECK_MSG(seen.copied == views_size(320, 180), "%s: copied %dx%d", trick, int(seen.copied >> 16),
+                      int(seen.copied & 0xffff));
+            CHECK_MSG(said(seen, "each view, 320x180, copied again"), "%s: %s", trick, seen.diary.c_str());
+        }
+    }
+    const Seen whole = play("12:unreal_sdr", "--frames 500 --debug -emulatestereo");
+    CHECK(!whole.filled && whole.copied == views_size(320, 360));
+}
 // Whenever ours cannot be the picture without its interface, none is sent, and the diary
 // says why. The picture itself goes as before, with its depth when there is one.
 TEST(addon12_two_views_sdr_in_doubt_keep_their_interface) {
@@ -1354,7 +1559,10 @@ TEST(addon12_two_views_sdr_in_doubt_keep_their_interface) {
         {"12:unreal_sdr_between", "no interface was drawn over it"},
         {"12:unreal_sdr_stale", "the views copied do not cover all of it"},
         {"12:unreal_sdr_each", "each view has an interface or an effect of its own"},
-        {"12:unreal_sdr_smaller", "its views were not copied into it"}};
+        {"12:unreal_sdr_smaller", "its views were not copied into it"},
+        {"12:unreal_sdr_covered_exact", "something opaque was drawn over its views before any interface"},
+        {"12:unreal_sdr_each_exact", "each view has an interface or an effect of its own"},
+        {"12:unreal_sdr_ahead_queue", "the card has not shown that they are of this picture"}};
     for (const auto& [trick, why] : doubts) {
         const Seen seen = play(trick, "--frames 500 --debug -emulatestereo");
         CHECK_MSG(seen.pictures >= 20 && !seen.with_clean && !seen.over && !seen.layer,
@@ -1367,6 +1575,7 @@ TEST(addon12_two_views_sdr_in_doubt_keep_their_interface) {
         CHECK_MSG(seen.stats.apart <= (stale ? 20u : 0u) && !seen.stats.failed, "%s: %u apart",
                   trick, seen.stats.apart);
         CHECK_MSG(stale || !seen.wrong_colour, "%s", trick);
+        CHECK_MSG(!seen.filled, "%s: told the engine that all is well", trick);
     }
 }
 // The same games drawing one view: no copy is made, and nothing changes for them.
@@ -1442,7 +1651,7 @@ TEST(addon12_order_indoor_cycles_keep_sending_live_pictures) {
     unsigned live[6]{},stereo[6]{},first[6]{},torn=0;
     while (game.running()) {
         if (bridge.connected() && !bridge.producer_alive()) break;
-        if (!bridge.connected() && !bridge.connect(engine.device.Get(),kBridge,err)) { Sleep(5); continue; }
+        if (!bridge.connected() && !bridge.connect(engine.device.Get(),bridge_here().c_str(),err)) { Sleep(5); continue; }
         BridgeFrame frame;
         if (!bridge.acquire(engine.ctx.Get(),frame,100)) { Sleep(1); continue; }
         const auto id=frame.info.frame_id;

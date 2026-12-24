@@ -17,9 +17,19 @@
 
 namespace sj3d {
 
-// Whom it speaks to: the journal, a line at a time; the launcher, a line of its own.
+// What a key just set, for the player to see in the game.
+struct OwnViewsNote {
+    enum Of : uint8_t { eyes, weapon, screen, two_eyes, filled } of;
+    float value;                // of 1; yes or no for the last two
+    bool known = true;          // the weapon: found, so that the key does something
+    bool can = true;            // it can be set in this game
+};
+
+// Whom it speaks to: the journal, a line at a time; the launcher, a line of its own; the
+// player, on the screen.
 struct OwnViewsVoice {
     std::function<void(const std::string&)> journal, launcher;
+    std::function<void(const OwnViewsNote&)> note;
 };
 
 // What lasts as long as the engine: the settings, the keys, the game connected.
@@ -33,13 +43,16 @@ public:
     bool exact = false;         // views of exactly an eye's size, see ExactEyes
     SideBySideSettings halves;
     float spacing = 1.0f;       // how far apart the cameras are, for 1 of the game's own
+    float weapon = kWeaponShare;   // the same for what the player holds, never above it
     // In front of the screen, as a share of the width: the interface's, which the other
     // route sets too. Null: not followed.
     float* interface_depth = nullptr;
 
     void load();                // the settings kept for every game
-    // A key of this route's: done, kept, told. False: not one of its keys.
-    bool key(uintptr_t key);
+    // A key of this route's: done, kept, told. False: not one of its keys. `now_ms`: held
+    // down, a key comes again and again; how far the eyes are apart then stops at the
+    // game's own, until the key is let go.
+    bool key(uintptr_t key, uint64_t now_ms = GetTickCount64());
     // The interface was moved: kept for this game.
     void interface_moved();
 
@@ -69,6 +82,7 @@ public:
     void say(const char* format, ...) const;
 
 private:
+    void note(const OwnViewsNote& n) const { if (voice_.note) voice_.note(n); }
     void save_everywhere() const;
     void save_for_game() const;
     std::filesystem::path file_for_game() const;
@@ -81,6 +95,10 @@ private:
     SideBySideSettings common_halves_;     // what the player set for no game in particular
     unsigned game_ = 0;
     std::string views_said_, interface_said_;
+    bool weapon_said_ = false;  // that this game's was found
+    bool weapon_asked_ = false; // set before it was: the player is told when it is found
+    uintptr_t rests_ = 0;       // the key that brought the eyes back to the game's own
+    uint64_t rests_ms_ = 0;     // and when it last came
     struct Account {
         unsigned made[4] = {}, apart = 0, pictures = 0;
         double last_ms = 0, passed_ms = 0;
@@ -142,6 +160,7 @@ private:
     bool plain_ = false, torn_ = false, drawn_once_ = false;
     uint32_t width_ = 0, height_ = 0;            // the game's picture, as last told
     LONG window_width_ = 0, window_height_ = 0;  // and its window, as the capture tells it
+    LONG window_again_ = 0;                      // and how often the game was asked for it again
     bool apart_ = false;         // its interface came apart, as last told
     int missed_[2] = {};         // pictures of two views that came with it in: without a
                                  // scene, with one

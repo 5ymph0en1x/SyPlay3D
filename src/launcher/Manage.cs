@@ -103,14 +103,17 @@ namespace SyPlay {
                     else Prepare(mode);
                 });
             }
-            var blur=Find<CheckBox>("BlurOff");
-            // Its file is shown, and the line, before the yes; written at the next start in two eyes.
-            RoutedEventHandler sharp=(s,e)=>Managed(()=>{
-                if(blur.IsChecked==true) AskBlur(GameIni.Blur.Locate(game.Exe));
-                else prefs.Views.Blur.Word="no";
-            });
-            blur.Checked+=sharp;
-            blur.Unchecked+=sharp;
+            foreach(var entry in new Dictionary<string,GameIni>{{"BlurOff",GameIni.Blur},{"ReflectionsOff",GameIni.Reflections},{"RefractionsOff",GameIni.Refractions}}) {
+                var off=Find<CheckBox>(entry.Key);
+                var line=entry.Value;
+                // Its file is shown, and the line, before the yes; written at the next start in two eyes.
+                RoutedEventHandler turn=(s,e)=>Managed(()=>{
+                    if(off.IsChecked==true) AskEngine(line.Locate(game.Exe),line);
+                    else prefs.Views.Say(line,"no");
+                });
+                off.Checked+=turn;
+                off.Unchecked+=turn;
+            }
             var interpolation=Find<CheckBox>("Interpolation");
             RoutedEventHandler change=(s,e)=>Managed(()=>prefs.FrameGeneration=interpolation.IsChecked==true);
             interpolation.Checked+=change;
@@ -192,6 +195,24 @@ namespace SyPlay {
             Text(name).Visibility=Show(words!="");
         }
 
+        // One line of the game's Engine.ini, for its two eyes.
+        void ShowEngine(string pane,GameIni line,bool eyes,string name,string help) {
+            string engine=line.Locate(game.Exe);
+            Find<Border>(pane+"Pane").Visibility=Show(eyes && engine!=null);
+            if(engine==null) return;
+            var record=prefs.Views.Blur;
+            bool written=record.Written!=null && (record.Lines??GameIni.Blur.Name).Split(' ').Contains(line.Name);
+            // Off by someone else's hand: theirs to turn on again.
+            bool theirs=!written && line.State(engine)==IniState.Conforming;
+            var off=Find<CheckBox>(pane+"Off");
+            if(theirs) help=T("Already off: the line is in the game's Engine.ini.");
+            Text(pane+"Name").Text=name;
+            Text(pane+"Text").Text=help;
+            off.IsChecked=theirs || prefs.Views.Word(line)=="yes";
+            off.IsEnabled=!theirs;
+            AutomationProperties.SetName(off,name);
+            AutomationProperties.SetHelpText(off,help);
+        }
         void ShowRelief() {
             string route=ReliefRoute.Of(prefs);
             var can=ReliefRoute.Case(prefs);
@@ -220,21 +241,15 @@ namespace SyPlay {
             Say("SharpText",LevelTip(level,screen));
             Say("SharpWhy",exact ? "" : LevelTip(EyeSharpness.Exact,screen));
 
-            string engine=GameIni.Blur.Locate(this.game.Exe);
-            Find<Border>("BlurPane").Visibility=Show(eyes && engine!=null);
-            if(engine!=null) {
-                var record=prefs.Views.Blur;
-                // Off by someone else's hand: theirs to turn on again.
-                bool theirs=record.Written==null && GameIni.Blur.State(engine)==IniState.Conforming;
-                var off=Find<CheckBox>("BlurOff");
-                Text("BlurName").Text=T("Turn off the game's depth blur");
-                Text("BlurText").Text=T(theirs ? "Already off: the line is in the game's Engine.ini." :
-                    "Unreal can get it wrong in the right eye: neon colours. A line in Engine.ini.");
-                off.IsChecked=theirs || record.Word=="yes";
-                off.IsEnabled=!theirs;
-                AutomationProperties.SetName(off,Text("BlurName").Text);
-                AutomationProperties.SetHelpText(off,Text("BlurText").Text);
-            }
+            ShowEngine("Blur",GameIni.Blur,eyes,T("Turn off the game's depth blur"),
+                T("Unreal can get it wrong in the right eye: neon colours. A line in Engine.ini."));
+            ShowEngine("Reflections",GameIni.Reflections,eyes,T("Turn off the game's Lumen reflections"),
+                T("Unreal can get them wrong in the right eye: sparks of colour. A line in Engine.ini."));
+            ShowEngine("Refractions",GameIni.Refractions,eyes,T("Turn off the game's smoothing behind water"),
+                T("Unreal can get it wrong in the right eye: old pictures pile up. A line in Engine.ini."));
+            Find<Border>("AsyncPane").Visibility=Show(eyes && AsyncOn);
+            Text("AsyncName").Text=T("The game's Async compute is on");
+            Text("AsyncText").Text=T("With it, the right eye loses the sunlight and the weapon stays double. Turn it off in the game's graphics options.");
 
             bool glasses=prefs.Format=="sequential";
             var box=Find<CheckBox>("Interpolation");

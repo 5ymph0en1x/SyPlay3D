@@ -50,6 +50,8 @@ int main(int argc, char** argv) try {
     // The replay's layer is the game's interface alone, and its picture comes without
     // it: as the capture sends a game that draws its own two views.
     const bool over = args.flag("--over");
+    // As the capture sends such a game: no depth comes with its pictures.
+    const bool no_depth = args.flag("--no-depth");
     const char* replay = args.value("--replay");
     const int resize_every = int(args.number("--resize-every", 0));
     const uint32_t burn = uint32_t((std::max)(args.number("--burn", 0), 0.0));
@@ -65,7 +67,8 @@ int main(int argc, char** argv) try {
         std::fprintf(stderr,
                      "sj3d_source [--size 2560x1440] [--fps 60] [--frames N] [--seconds N] "
                      "[--reversed] [--hud | --baked-hud] [--weapon]\n            "
-                     "[--resize-every N] [--burn rounds] [--warp] [--replay capture.sj3d] [--whole-views] [--over]\n");
+                     "[--resize-every N] [--burn rounds] [--warp] [--replay capture.sj3d] [--whole-views] [--over]\n            "
+                     "[--no-depth]\n");
         return 2;
     }
     const Gpu gpu = make_gpu(warp);
@@ -170,7 +173,7 @@ int main(int argc, char** argv) try {
             InterlockedExchangeAdd(&told->calls, 2);
         const Publish result = bridge.publish(gpu.ctx.Get(),
             replay ? recorded.color.tex.Get() : scene.color().tex.Get(),
-            replay ? recorded.depth.srv.Get() : scene.depth().srv.Get(),info,
+            no_depth ? nullptr : replay ? recorded.depth.srv.Get() : scene.depth().srv.Get(),info,
             laid_over ? recorded.layer.tex.Get() :
             replay ? recorded.clean.tex.Get() : view.hud && !baked_hud ? clean.color().tex.Get() : nullptr,
             laid_over ? Extra::Over : Extra::Clean);

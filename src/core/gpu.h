@@ -36,6 +36,16 @@ struct Gpu {
 // on the card that made them. Null = the default card.
 Gpu make_gpu(bool warp, const LUID* adapter = nullptr);
 
+// Puts a device's work before the game's on the card. Returns the priority obtained,
+// 0 if none. At times Windows serves the program in front, so the game, before every
+// ordinary priority (1 to 15), however high: with a game that fills the card, a copy of
+// 0.3 ms then waited 22 ms for its turn. What brings those times on is not known: the same
+// trial passed, failed and passed again within minutes. kBeforeTheGame is the first
+// priority that goes before the game in both cases, without administrator rights;
+// the next ones interrupt the game more roughly, and their worst waits are longer.
+constexpr int kBeforeTheGame = 16;
+int go_before_the_game(ID3D11Device* device);
+
 class ShaderLibrary {
 public:
     explicit ShaderLibrary(std::filesystem::path dir = resources() / L"shaders");

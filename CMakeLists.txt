@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(SyPlay3D VERSION 0.6.0 LANGUAGES CXX)
+project(SyPlay3D VERSION 0.7.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -22,9 +22,9 @@ target_link_libraries(sj3d_bridge PUBLIC d3d11 dxgi dxguid d3dcompiler)
 
 add_library(sj3d_core STATIC
     src/core/gpu.cpp src/core/process.cpp src/core/unreal_stereo.cpp src/core/layout.cpp src/core/frame_file.cpp src/core/capture.cpp
-    src/core/profile.cpp src/core/paths.cpp src/core/autocalibrate.cpp src/core/learned_game.cpp
+    src/core/profile.cpp src/core/paths.cpp src/core/journal_file.cpp src/core/autocalibrate.cpp src/core/learned_game.cpp
     src/relief/layers.cpp src/relief/autocorrect.cpp src/relief/steady.cpp src/relief/inertia.cpp
-    src/relief/relief.cpp src/relief/interface.cpp src/relief/interface_lift.cpp src/relief/packer.cpp src/relief/side_by_side.cpp src/relief/views_watch.cpp
+    src/relief/relief.cpp src/relief/interface.cpp src/relief/markers.cpp src/relief/interface_lift.cpp src/relief/packer.cpp src/relief/side_by_side.cpp src/relief/views_watch.cpp
     src/relief/colour.cpp src/relief/framegen.cpp src/relief/nvidia_flow.cpp src/relief/embedded_hud.cpp
     src/relief/hud_text.cpp src/relief/text_reader.cpp src/relief/text_boxes.cpp
     src/relief/ocr_client.cpp src/scene/scene.cpp)
@@ -57,7 +57,8 @@ set(SYPLAY_RESHADE_DIR "${CMAKE_SOURCE_DIR}/third_party/reshade" CACHE PATH "ReS
 if(EXISTS "${SYPLAY_RESHADE_DIR}/include/reshade.hpp")
     add_library(sylc_jeux3d MODULE
         src/addon/common.cpp src/addon/addon_d3d11.cpp src/addon/addon_d3d12.cpp
-        src/addon/depth_snapshot.cpp src/addon/pass_log.cpp src/addon/step_trace.cpp)
+        src/addon/depth_snapshot.cpp src/addon/pass_log.cpp src/addon/step_trace.cpp
+        src/addon/weapon_eyes.cpp src/addon/indirect_hook.cpp src/addon/nanite_eyes.cpp)
     set_target_properties(sylc_jeux3d PROPERTIES PREFIX "" SUFFIX ".addon64")
     target_include_directories(sylc_jeux3d SYSTEM PRIVATE "${SYPLAY_RESHADE_DIR}/include")
     target_link_libraries(sylc_jeux3d PRIVATE sj3d_bridge sj3d_watch)
@@ -72,7 +73,7 @@ foreach(app source engine still record autocalibrate framegen)
     target_link_libraries(sj3d_${app} PRIVATE sj3d_core)
 endforeach()
 target_sources(sj3d_engine PRIVATE src/apps/views_of.cpp src/apps/own_views_route.cpp src/apps/screen.cpp src/apps/nvidia_mode.cpp src/apps/leia.cpp
-                                   src/apps/live_calibration.cpp src/apps/learned_memory.cpp src/apps/calibration_display.cpp
+                                   src/apps/live_calibration.cpp src/apps/learned_memory.cpp src/apps/calibration_display.cpp src/apps/screen_card.cpp
                                    src/apps/leia_output.cpp src/apps/katanga_output.cpp src/apps/flat_capture.cpp)
 add_library(sj3d_shutter STATIC src/apps/vblank_clock.cpp src/apps/sequential_output.cpp
     src/apps/eye_light.cpp src/apps/leap_glasses.cpp)
@@ -149,12 +150,13 @@ add_executable(sj3d_tests src/apps/nvidia_mode.cpp tests/tests.cpp tests/test_de
     tests/test_bridge_hard.cpp tests/test_relief_hard.cpp tests/test_autocorrect.cpp tests/test_continuity.cpp tests/test_conviction.cpp
     src/addon/depth_snapshot.cpp
     src/addon/step_trace.cpp
+    src/addon/weapon_eyes.cpp src/addon/indirect_hook.cpp src/addon/nanite_eyes.cpp
     tests/test_bridge_addon.cpp tests/test_frame_watch.cpp tests/test_addon.cpp
     tests/test_interface.cpp tests/test_interface_lift.cpp tests/test_parts.cpp tests/test_embedded_hud.cpp tests/test_hud_text.cpp tests/test_layers.cpp tests/test_steady.cpp tests/test_inertia.cpp tests/test_markers.cpp tests/test_pacer.cpp tests/test_bridge12.cpp
     tests/test_colour.cpp tests/test_address_table.cpp tests/test_autocalibrate.cpp tests/test_learned_game.cpp tests/test_framegen.cpp
     tests/test_plane_state.cpp tests/test_leia.cpp src/apps/leia_output.cpp src/apps/live_calibration.cpp src/apps/learned_memory.cpp
-    src/apps/calibration_display.cpp src/apps/flat_capture.cpp src/apps/katanga_output.cpp src/apps/views_of.cpp src/apps/own_views_route.cpp
-    tests/test_katanga.cpp tests/test_side_by_side.cpp tests/test_process.cpp tests/test_unreal_stereo.cpp tests/test_own_views.cpp tests/test_own_views_route.cpp tests/test_step_trace.cpp tests/test_wide_window.cpp tests/test_sequential.cpp tests/test_leap_glasses.cpp tests/test_leap_tool.cpp)
+    src/apps/calibration_display.cpp src/apps/screen_card.cpp src/apps/flat_capture.cpp src/apps/katanga_output.cpp src/apps/views_of.cpp src/apps/own_views_route.cpp
+    tests/test_katanga.cpp tests/test_side_by_side.cpp tests/test_process.cpp tests/test_unreal_stereo.cpp tests/test_own_views.cpp tests/test_own_views_route.cpp tests/test_step_trace.cpp tests/test_weapon_eyes.cpp tests/test_nanite_eyes.cpp tests/test_wide_window.cpp tests/test_sequential.cpp tests/test_leap_glasses.cpp tests/test_leap_tool.cpp)
 target_link_libraries(sj3d_tests PRIVATE d3d12 sj3d_shutter sj3d_core sj3d_watch sj3d_leaptool user32 gdi32)
 
 # The renderer remains buildable without the CUDA toolkit. Only the engine

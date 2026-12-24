@@ -142,18 +142,19 @@ bool command(IAMVideoProcAmp* amp, uint32_t magic) {
     return true;
 }
 
-// `backup` null: only the firmware is checked, as before a switch in the tool this comes from.
-bool this_is_the_one(IMFMediaSource* source, const Registers* backup, const Say& say) {
-    uint8_t kept[0xA0]{}, here[0xA0]{};
-    if (backup) memcpy(kept, backup->bytes.data(), sizeof(kept));
-    if (!read_registers(source, here)) { say("its registers cannot be read: refused"); return false; }
-    say(line("slot in use 0x%02X, firmware %02X %02X", here[0], here[2], here[3]));
-    if (here[0] != 0x08 || here[2] != 0x11 || here[3] != 0x00) { say("not the maker's 1.7.0 in the second slot: refused"); return false; }
-    if (backup && memcmp(kept, here, sizeof(kept))) { say("the backup is not this Leap's: refused"); return false; }
+// Before the write and before the switch alike, asked of the source that is then acted on: between the two, another
+// Leap may have been plugged in.
+bool this_is_the_one(IMFMediaSource* source, const Registers& kept, const Say& say) {
+    uint8_t read[0xA0]{};
+    if (!read_registers(source, read)) { say("its registers cannot be read: refused"); return false; }
+    Registers here;
+    std::memcpy(here.bytes.data(), read, sizeof read);
+    say(line("slot in use 0x%02X, firmware %02X %02X", read[0], read[2], read[3]));
+    if (const char* why = not_the_one(here, kept)) { say(std::string(why) + ": refused"); return false; }
     return true;
 }
 
-bool flash(std::span<const uint8_t> given, const Registers& backup, bool for_good, const Say& say) {
+bool flash(std::span<const uint8_t> given, const Registers& kept, bool for_good, const Say& say) {
     std::vector<uint8_t> image(given.begin(), given.end());
     if (!sound(image)) { say("the image is not sound: refused"); return false; }
     image.resize((image.size() + 255) / 256 * 256, 0xFF);
@@ -164,7 +165,7 @@ bool flash(std::span<const uint8_t> given, const Registers& backup, bool for_goo
     ComPtr<IAMVideoProcAmp> amp;
     ComPtr<IAMCameraControl> cam;
     if (!ok(source->QueryInterface(IID_PPV_ARGS(&amp)), "settings", say) || !ok(source->QueryInterface(IID_PPV_ARGS(&cam)), "camera", say)) return closed(false);
-    if (!this_is_the_one(source.Get(), &backup, say)) return closed(false);
+    if (!this_is_the_one(source.Get(), kept, say)) return closed(false);
     if (!shake_hands(source.Get())) { say("handshake refused"); return closed(false); }
     say(line("image sound, %zu bytes for the free slot (0x010000)", image.size()));
     if (!for_good) { say("nothing written: checks only"); return closed(true); }
@@ -186,12 +187,12 @@ bool flash(std::span<const uint8_t> given, const Registers& backup, bool for_goo
     return true;
 }
 
-bool flip(bool for_good, const Say& say) {
+bool flip(const Registers& kept, bool for_good, const Say& say) {
     ComPtr<IMFMediaSource> source = open_leap();
     if (!source) { say("no Leap Motion found"); return false; }
     const auto closed = [&](bool result) { source->Shutdown(); return result; };
     ComPtr<IAMVideoProcAmp> amp;
-    if (!ok(source->QueryInterface(IID_PPV_ARGS(&amp)), "settings", say) || !this_is_the_one(source.Get(), nullptr, say)) return closed(false);
+    if (!ok(source->QueryInterface(IID_PPV_ARGS(&amp)), "settings", say) || !this_is_the_one(source.Get(), kept, say)) return closed(false);
     if (!shake_hands(source.Get())) { say("handshake refused"); return closed(false); }
     if (!for_good) { say("nothing done: checks only"); return closed(true); }
     amp->Set(VideoProcAmp_Sharpness, 0x30, VideoProcAmp_Flags_Manual);
@@ -310,8 +311,8 @@ public:
     bool flash(std::span<const uint8_t> image, const Registers& kept, bool for_good, Log& log) override {
         return leaptool::flash(image, kept, for_good, [&](std::string said) { log.say(now(), std::move(said)); });
     }
-    bool flip(const Registers&, bool for_good, Log& log) override {       // the firmware alone is checked again
-        return leaptool::flip(for_good, [&](std::string said) { log.say(now(), std::move(said)); });
+    bool flip(const Registers& kept, bool for_good, Log& log) override {
+        return leaptool::flip(kept, for_good, [&](std::string said) { log.say(now(), std::move(said)); });
     }
 
     bool mark(Mark& out) override {

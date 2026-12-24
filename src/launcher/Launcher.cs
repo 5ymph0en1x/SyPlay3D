@@ -6,6 +6,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -19,8 +20,8 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("SyPlay3D")]
 [assembly: AssemblyProduct("SyPlay3D")]
-[assembly: AssemblyVersion("0.6.0.0")]
-[assembly: AssemblyInformationalVersion("0.6.0")]
+[assembly: AssemblyVersion("0.7.0.0")]
+[assembly: AssemblyInformationalVersion("0.7.0")]
 
 namespace SyPlay {
     internal sealed partial class Launcher {
@@ -141,7 +142,7 @@ namespace SyPlay {
             Preferences saved;
             bool enabled=lib.Profiles.TryGetValue(item.Key,out saved) && saved!=null ?
                 saved.AutoCalibrate : !item.Official;
-            item.Describe(Fr,enabled);
+            item.Describe(Fr,enabled,item==game ? prefs : saved);
             if(item==game) ShowGameLine();
         }
         void ReadProfiles() {
@@ -378,8 +379,19 @@ namespace SyPlay {
                 ok=false;
             }
             Text("State").Text=msg;
+            // Its first sentence carries, what follows explains.
+            var line=Text("StateLine");
+            AutomationProperties.SetName(line,msg);
+            int lead=FirstSentence(msg);
+            line.Inlines.Clear();
+            line.Inlines.Add(new System.Windows.Documents.Run(msg.Substring(0,lead)){FontWeight=FontWeights.SemiBold});
+            if(lead<msg.Length) line.Inlines.Add(new System.Windows.Documents.Run(msg.Substring(lead)){Foreground=Quieter});
             Find<System.Windows.Shapes.Ellipse>("Lamp").Fill=
                 new SolidColorBrush(ok?Color.FromRgb(100,243,208):Color.FromRgb(255,188,112));
+        }
+        static readonly Brush Quieter=new SolidColorBrush(Color.FromRgb(0xD3,0xDE,0xEC));
+        internal static int FirstSentence(string words) {
+            return Regex.Match(words,@"\A[^\n]*?(?:[.!?…](?= )|(?=\n)|\z)").Length;
         }
         void Refresh() { Refresh(true); }
         void Refresh(bool readDisplays,List<Output> outputs=null) {
@@ -389,7 +401,7 @@ namespace SyPlay {
             Text("TargetLabel").Text=T("Screen");
             Text("ModeLabel").Text=T("3D format");
             Text("OutputLabel").Text=T("Where this game is shown");
-            Text("DepthLabel").Text=T("Relief");
+            Text("DepthLabel").Text=T("Relief strength");
             AutomationProperties.SetName(Find<Slider>("Strength"),T("Strength of the relief"));
             B("Play").Content=T("Play in 3D");
             B("Demo").Content=T("Test 3D · 10 s");
@@ -472,10 +484,11 @@ namespace SyPlay {
         StartupHistory History(bool report=false) {
             if(preview || game==null || !game.Eligible || catalog.Count(g=>g.Eligible &&
                Games.Same(Path.GetFileName(g.Exe),Path.GetFileName(game.Exe)))!=1) return new StartupHistory();
-            return StartupHistory.Read(AppFiles.Log,game.Exe,report);
+            return StartupHistory.Read(AppFiles.Log,AppFiles.PreviousLog,game.Exe,report);
         }
         void Inspect() {
             InspectGame();
+            if(game!=null) Describe(game);
             ShowManage();
         }
         void InspectGame() {
@@ -785,6 +798,7 @@ namespace SyPlay {
                 foreach(var line in added) {
                     if(line.Key.GiveBack(line.Value)==IniReturn.Changed)
                         left+=(left==""?"":" ")+String.Format(T("{0} has changed since: it was left as it is."),line.Key.File);
+                    if(line.Key==GameIni.Blur) views.Reflections=views.Refractions=null;
                     Save();
                 }
                 if(owned!=null) Addon.Remove(game,owned);

@@ -33,6 +33,19 @@ bool write_all(const fs::path& file, const std::string& text) {
     return !out.fail();
 }
 
+// The same, not over before the disk itself has it.
+bool write_through(const fs::path& file, const std::string& text) {
+    std::error_code ec;
+    fs::create_directories(file.parent_path(), ec);
+    const HANDLE out = CreateFileW(file.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
+                                   FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, nullptr);
+    if (out == INVALID_HANDLE_VALUE) return false;
+    DWORD done = 0;
+    const bool whole = WriteFile(out, text.data(), DWORD(text.size()), &done, nullptr) && done == text.size() &&
+                       FlushFileBuffers(out);
+    return CloseHandle(out) && whole;
+}
+
 // Universal time: the hour of the player's own clock would say where they live.
 std::string now_iso() {
     SYSTEMTIME t;
@@ -83,9 +96,7 @@ bool Store::accepted(const std::string& id) const {
 bool Store::accept(const std::string& id, const std::string& tool_version) {
     if (!write_all(of(id, L"accepted.txt"), "accepted " + now_iso() + "\ntool " + tool_version + "\nimage " + kImageSha256 + "\n"))
         return false;
-    std::error_code ec;
-    fs::remove(of(id, L"failed.txt"), ec);
-    return accepted(id) && !failed(id);
+    return accepted(id);
 }
 
 bool Store::failed(const std::string& id) const {
@@ -93,7 +104,19 @@ bool Store::failed(const std::string& id) const {
     return fs::exists(of(id, L"failed.txt"), ec);
 }
 
-void Store::fail(const std::string& id, const std::string& why) { write_all(of(id, L"failed.txt"), "failed " + now_iso() + "\n" + why + "\n"); }
+bool Store::begin(const std::string& id) {
+    return write_through(of(id, L"failed.txt"), "began " + now_iso() + "\nthis preparation did not end\n") && failed(id);
+}
+
+bool Store::fail(const std::string& id, const std::string& why) {
+    return write_through(of(id, L"failed.txt"), "failed " + now_iso() + "\n" + why + "\n");
+}
+
+bool Store::done(const std::string& id) {
+    std::error_code ec;
+    fs::remove(of(id, L"failed.txt"), ec);
+    return !failed(id);
+}
 
 void Store::report(const std::string& id, const std::string& text) { write_all(id.empty() ? folder_ / L"report.txt" : of(id, L"report.txt"), text); }
 

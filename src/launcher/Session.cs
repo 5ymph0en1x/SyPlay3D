@@ -69,17 +69,23 @@ namespace SyPlay {
         public uint Sent;
         public bool Repeated { get { return Stops>=2; } }
 
-        public static StartupHistory Read(string log,string exe,bool report=false) {
+        // `previous`: the half of the log before this one. Its end counts while this one is short.
+        public static StartupHistory Read(string log,string previous,string exe,bool report=false) {
             if(String.IsNullOrEmpty(exe)) return new StartupHistory();
+            int limit=report?4*1024*1024:256*1024;
+            string now=End(log,limit), before=now.Length<limit ? End(previous,limit-now.Length) : "";
+            return Parse(new StringReader(before+now),Path.GetFileName(exe));
+        }
+        static string End(string log,int limit) {
             try {
-                using(var fs=File.Open(log,FileMode.Open,FileAccess.Read,FileShare.ReadWrite))
+                // Delete: the engine may turn to its other half meanwhile.
+                using(var fs=File.Open(log,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete))
                 using(var reader=new StreamReader(fs)) {
-                    int limit=report?4*1024*1024:256*1024;
                     if(fs.Length>limit) { fs.Seek(-limit,SeekOrigin.End); reader.ReadLine(); }
-                    return Parse(reader,Path.GetFileName(exe));
+                    return reader.ReadToEnd();
                 }
             } catch(IOException) {} catch(UnauthorizedAccessException) {}
-            return new StartupHistory();
+            return "";
         }
         internal static StartupHistory Parse(TextReader reader,string name) {
             var history=new StartupHistory();

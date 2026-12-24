@@ -1192,6 +1192,21 @@ TEST(depth_survey_film_over_a_hidden_world_closes) {
     }
 }
 
+// Cyberpunk 2077, 24 December 2026: in a street whose contours all run one way
+// the relief went away every eight seconds, with nothing against the depth.
+TEST(depth_survey_one_way_contours_keep_the_relief) {
+    constexpr auto Along=WitnessVerdict::Along;
+    WitnessedSurvey s;
+    for (int i=0;i<5;++i) s.measure(s.weak(),Yes);
+    CHECK(s.shown());
+    for (int i=0;i<100;++i) CHECK_MSG(s.measure(s.weak(),Along,90),"lost at reading %d",i);
+    // Three contradictions still close it, and such contours never open a way.
+    for (int i=0;i<3;++i) s.measure(s.weak(),No,90);
+    CHECK(!s.shown());
+    WitnessedSurvey closed;
+    for (int i=0;i<40;++i) CHECK(!closed.measure(closed.weak(),Along,90));
+}
+
 TEST(depth_survey_fade_returns_after_five_agreements) {
     WitnessedSurvey s;
     for (int i=0;i<5;++i) s.measure(s.weak(),Yes);

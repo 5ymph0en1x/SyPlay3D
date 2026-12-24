@@ -22,6 +22,13 @@ struct Registers {
 // The maker's 1.7.0 running from the second slot: the only kind this was proven on.
 inline bool supported(const Registers& r) { return r.bytes[0] == 0x08 && r.bytes[2] == 0x11 && r.bytes[3] == 0x00; }
 
+// Null: `here` was read from the very Leap whose registers were `kept`, and it is of that kind. Otherwise, why not.
+// The firmware alone would not do: every supported Leap has the same.
+inline const char* not_the_one(const Registers& here, const Registers& kept) {
+    if (!supported(here)) return "not the maker's 1.7.0 in the second slot";
+    return here == kept ? nullptr : "the registers kept are not this Leap's";
+}
+
 // What the USB shows: nothing, the maker's firmware (f182:0003), our loader (f182:0b00), the emitter (f182:0b01),
 // or more than one Leap Motion.
 enum class Seen { Absent, Stock, Loader, Emitter, Several };

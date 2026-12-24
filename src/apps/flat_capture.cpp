@@ -42,8 +42,10 @@ std::vector<uint8_t> flat_rgba(const FlatPicture& p) {
     return out;
 }
 
-bool FlatCapture::start(LONG64 producer,uint32_t generation,std::filesystem::path stem,double now,FlatPicture picture) {
+bool FlatCapture::start(LONG64 producer,uint32_t generation,std::filesystem::path stem,double now,FlatPicture picture,
+                        std::string title) {
     if(busy()) return false;
+    title_=std::move(title);
     attached_=channel_.attach(producer,generation);
     stem_=std::move(stem);
     picture_=std::move(picture);
@@ -63,7 +65,9 @@ std::optional<unsigned> FlatCapture::tick(double now) {
         channel_.close();               // the sensor stops sending at once
         running_=false;
         writing_=std::async(std::launch::async,[stem=stem_,picture=std::move(picture_),grids=std::move(grids_),
-                                                attached=attached_]{ return write(stem,picture,grids,attached); });
+                                                attached=attached_,title=title_]{
+            return write(stem,picture,grids,attached,title);
+        });
         grids_.clear();
         picture_={};
     }
@@ -73,15 +77,15 @@ std::optional<unsigned> FlatCapture::tick(double now) {
         report_=std::move(done.report);
         return done.count;
     } catch(const std::exception& e) {
-        report_=std::string("Flat capture: not written, ")+e.what();
+        report_=title_+": not written, "+e.what();
         return 0u;
     }
 }
 
 FlatCapture::Written FlatCapture::write(const std::filesystem::path& stem,const FlatPicture& picture,
-                                        const Grids& grids,bool attached) {
+                                        const Grids& grids,bool attached,const std::string& title) {
     Written out;
-    struct Kind { unsigned votes[3]{}; float centre=0,rival=0; std::map<std::string,unsigned> winners; };
+    struct Kind { unsigned votes[4]{}; float centre=0,rival=0; std::map<std::string,unsigned> winners; };
     std::map<std::string,Kind> kinds;
     std::string details;
     if(!grids.empty()) std::filesystem::create_directories(stem);
@@ -89,8 +93,10 @@ FlatCapture::Written FlatCapture::write(const std::filesystem::path& stem,const 
         out.count+=GridArchive::write(stem,*g);
         const auto c=compare_grid(*g);
         const auto r=read_witnesses(c);
+        // A line for each depth: in relief, two of one size found at one place are the whole point.
         char name[96];
-        std::snprintf(name,sizeof name,"%ux%u %s",g->tag.dw,g->tag.dh,site_name(DepthSite(g->tag.site)));
+        std::snprintf(name,sizeof name,"R%llu %ux%u %s",static_cast<unsigned long long>(g->tag.resource),
+                      g->tag.dw,g->tag.dh,site_name(DepthSite(g->tag.site)));
         auto& k=kinds[name];
         ++k.votes[int(r.verdict)];
         k.centre+=r.centre;
@@ -100,18 +106,18 @@ FlatCapture::Written FlatCapture::write(const std::filesystem::path& stem,const 
     }
     const auto rgba=flat_rgba(picture);
     if(!rgba.empty()) save_png(stem.string()+".png",picture.width,picture.height,rgba.data());
-    out.report="Flat capture: "+std::to_string(out.count)+" depth grids";
+    out.report=title+": "+std::to_string(out.count)+" depth grids";
     if(!attached) out.report+=": the sensor in this game does not send its grids, update it";
     else if(grids.empty()) out.report+=": no depth was measured";
     for(const auto& [name,k]:kinds) {
-        const unsigned n=k.votes[0]+k.votes[1]+k.votes[2];
+        const unsigned n=k.votes[0]+k.votes[1]+k.votes[2]+k.votes[3];
         std::string winner="none";
         unsigned most=0;
         for(const auto& [w,times]:k.winners) if(times>most) { most=times; winner=w; }
         char line[256];
-        std::snprintf(line,sizeof line,"\n  %s, %u grids: %u agree, %u neutral, %u against (%s), centre %.3f, best witness %.3f",
+        std::snprintf(line,sizeof line,"\n  %s, %u grids: %u agree, %u neutral, %u against (%s), %u along one-way contours, centre %.3f, best witness %.3f",
             name.c_str(),n,k.votes[int(WitnessVerdict::Agree)],k.votes[int(WitnessVerdict::Neutral)],
-            k.votes[int(WitnessVerdict::Against)],winner.c_str(),k.centre/n,k.rival/n);
+            k.votes[int(WitnessVerdict::Against)],winner.c_str(),k.votes[int(WitnessVerdict::Along)],k.centre/n,k.rival/n);
         out.report+=line;
     }
     out.report+=details;

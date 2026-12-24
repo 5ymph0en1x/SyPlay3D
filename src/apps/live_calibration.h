@@ -34,6 +34,9 @@ public:
     ~LiveCalibration();
     // Call until a final result is returned. A null frame polls pending work.
     std::optional<Calibration> tick(const BridgeFrame* frame, double now_ms);
+    // Called instead of tick while the game draws its own two views: they come without
+    // depth and miss nothing. What was gathered stays, the wait for depth begins again.
+    void rest();
     // Read on the render thread only. The worker publishes via the future.
     const CalibrationProgress& progress() const { return progress_; }
 
@@ -46,6 +49,7 @@ private:
         void read(void* output) const;
         void colour(std::vector<uint8_t>& out, ColorSpace space) const;
     };
+    CalibrationPhase collecting(double now_ms) const;
     void release_maps();
     Calibration analyse();
 

@@ -180,8 +180,9 @@ private:
     std::vector<Edge> edges;
 };
 
-// A conservative CPU probe for the optional detector in markers.hlsl.
-// Require a gold ring, stem, open sides and a two-sided caption.
+// A conservative CPU probe of its own for a game that pins objectives on its world: a
+// gold ring, stem, open sides and a two-sided caption. The engine looks for no drawing
+// (markers.hlsl), and goes without this.
 bool has_marker(const FrameData& f) {
     const int w = int(f.width), h = int(f.height);
     if (h < 540 || w > 8192 || h > 8192) return false;
@@ -454,7 +455,9 @@ void overlay_calibration(Profile& base, const Profile& measured) {
         base.convergence = measured.convergence;
         base.follow = measured.follow;
     }
-    if (measured.objective_markers) base.objective_markers = measured.objective_markers;
+    // On unless the profile says otherwise: what the player wrote there is not overruled.
+    if (measured.objective_markers && !base.objective_markers)
+        base.objective_markers = measured.objective_markers;
     if (measured.hdr_peak && *measured.hdr_peak >= base.hdr_white.value_or(203.f))
         base.hdr_peak = measured.hdr_peak;
 }

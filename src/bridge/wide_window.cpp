@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <cwchar>
 #include <iterator>
 
 #include <windowsx.h>
@@ -75,6 +76,50 @@ void carry_pointer_message(MSG& message, const WindowSpan& span) {
     message.lParam = MAKELPARAM(WORD(short(p.x)), WORD(short(p.y)));
 }
 
+SIZE asked_window(const wchar_t* command_line) {
+    if (!started_with(command_line, L"-windowed") || !started_with(command_line, L"-ForceRes")) return {};
+    const auto number = [&](const wchar_t* name) {
+        const size_t length = std::wcslen(name);
+        for (const wchar_t* at = command_line; *at; ++at) {
+            if ((at != command_line && at[-1] != L' ' && at[-1] != L'\t' && at[-1] != L'"') ||
+                _wcsnicmp(at, name, length) != 0)
+                continue;
+            wchar_t* end = nullptr;
+            const unsigned long n = std::wcstoul(at + length, &end, 10);
+            const bool whole = end != at + length && (!*end || *end == L' ' || *end == L'\t' || *end == L'"');
+            return whole && n >= 64 && n <= 16384 ? long(n) : 0L;
+        }
+        return 0L;
+    };
+    const SIZE asked{number(L"-ResX="), number(L"-ResY=")};
+    return asked.cx && asked.cy ? asked : SIZE{};
+}
+
+SIZE shown_size(SIZE picture, const WindowSpan& window) {
+    const SIZE screen{window.screen.right - window.screen.left, window.screen.bottom - window.screen.top};
+    const bool full = screen.cx > 0 && screen.cy > 0 && window.size.cx == screen.cx &&
+                      window.size.cy == screen.cy;
+    return full ? window.size : picture;
+}
+
+bool WindowKeeper::look(SIZE shown, uint64_t now) {
+    if (!asked_.cx || !asked_.cy || shown.cx <= 0 || shown.cy <= 0) return false;
+    if (shown.cx == asked_.cx && shown.cy == asked_.cy) {
+        other_since_ = 0;
+        if (!well_since_) well_since_ = now;
+        if (now - well_since_ >= kWellMs) in_a_row_ = 0;
+        return false;
+    }
+    well_since_ = 0;
+    if (!other_since_) other_since_ = now;
+    if (now - other_since_ < kOtherMs || (in_all_ && now - asked_at_ < kAgainMs) ||
+        in_a_row_ >= kInARow || in_all_ >= kInAll)
+        return false;
+    asked_at_ = now;
+    ++in_a_row_, ++in_all_;
+    return true;
+}
+
 // ---- in the game ---------------------------------------------------------------
 
 namespace {
@@ -94,6 +139,28 @@ WindowSpan span_now() {
         InterlockedExchange(&told->window_width, span.size.cx);
     }
     return span;
+}
+
+// The game's own function that changes its picture's size, and the size it was started
+// with. `g_keeper` is the thread's that owns the window, and its alone.
+using Resize = void (*)(int32_t width, int32_t height, int32_t how);
+constexpr int32_t kAsWindow = 2;     // Unreal's EWindowMode::Windowed
+std::atomic<Resize> g_resize{nullptr};
+SIZE g_asked{};
+std::atomic<uint64_t> g_picture{0};
+WindowKeeper g_keeper;
+
+void keep_window() {
+    const Resize resize = g_resize.load(std::memory_order_acquire);
+    const HWND window = g_window.load(std::memory_order_relaxed);
+    const uint64_t picture = g_picture.load(std::memory_order_relaxed);
+    if (!resize || !window || !picture ||
+        GetWindowThreadProcessId(window, nullptr) != GetCurrentThreadId())
+        return;
+    const SIZE shown = shown_size({long(picture >> 32), long(picture & 0xffffffff)}, span_now());
+    if (!g_keeper.look(shown, GetTickCount64())) return;
+    resize(g_asked.cx, g_asked.cy, kAsWindow);
+    InterlockedIncrement(&g_told.load(std::memory_order_relaxed)->window_again);
 }
 
 // What Windows itself offers, until the game's own entries are known.
@@ -145,6 +212,7 @@ HWND WINAPI window_under(POINT where) {
 // its window is rewritten on the way. (The function that waits is left alone: a
 // thread may sit in it for as long as the game runs.)
 BOOL WINAPI peek_message(LPMSG message, HWND of, UINT first, UINT last, UINT how) {
+    keep_window();
     const BOOL there = g_peek.load(std::memory_order_relaxed)(message, of, first, last, how);
     if (there && message && message->hwnd &&
         message->hwnd == g_window.load(std::memory_order_relaxed) &&
@@ -233,6 +301,8 @@ void MouseHook::remove() {
         if (*g_replaced[i].slot == g_replaced[i].ours)
             write_entry(g_replaced[i].slot, g_replaced[i].before);
     g_count = 0;
+    g_resize.store(nullptr);
+    g_picture.store(0);
     g_window.store(nullptr);
     g_told.store(&g_nowhere);
 }
@@ -240,6 +310,18 @@ void MouseHook::remove() {
 void MouseHook::window(HWND window) {
     g_window.store(window);
     span_now();
+}
+
+void MouseHook::keep(void* resize, SIZE asked) {
+    g_resize.store(nullptr);
+    if (!resize || !asked.cx || !asked.cy) return;
+    g_asked = asked;
+    g_keeper.restart(asked);
+    g_resize.store(reinterpret_cast<Resize>(resize), std::memory_order_release);
+}
+
+void MouseHook::picture(uint32_t width, uint32_t height) {
+    g_picture.store(uint64_t(width) << 32 | height, std::memory_order_relaxed);
 }
 
 }  // namespace sj3d

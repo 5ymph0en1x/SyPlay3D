@@ -32,6 +32,7 @@ namespace SyPlay {
         public static readonly string ReShade691 = Path.Combine(Root, Packaged ? "ReShade64-6.9.1.dll" : @"third_party\reshade\ReShade64-6.9.1.dll");
         public static readonly string Captures = Path.Combine(Packaged ? Data : Root,"captures");
         public static readonly string Log = Path.Combine(Captures,"engine.log");
+        public static readonly string PreviousLog = Path.Combine(Captures,"engine.previous.log");   // the half before it: core/journal_file.h
         public static readonly string Learned = Path.Combine(Captures,"AutoCalibrate");
         public static readonly string Profiles = Path.Combine(Root,"profiles");
         public static bool Complete() {

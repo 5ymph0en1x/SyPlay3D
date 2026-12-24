@@ -421,9 +421,10 @@ TEST(side_by_side_watches_the_picture_it_is_given) {
                                  D3D11_BIND_SHADER_RESOURCE, pixels.data(), w * 16);
     SideBySide halves(gpu().device.Get(), shaders());
     std::optional<SideBySideMeasure> seen;
-    for (int i = 0; i < 400 && !seen; ++i) {
+    // In time, not in tries: the card may have other work.
+    for (const auto until = GetTickCount64() + 10000; !seen && GetTickCount64() < until;) {
         seen = halves.watch(gpu().ctx.Get(), whole.srv.Get(), false);
-        if (!seen) gpu().ctx->Flush();
+        if (!seen) gpu().ctx->Flush(), Sleep(1);
     }
     CHECK(seen && seen->score > 0.9f && close_to(seen->offset, 0.25f, 0.006f));
 }
@@ -517,6 +518,21 @@ TEST(side_by_side_lays_the_whole_interface_over_each_eye) {
     right = grab(halves.eye(1).tex.Get());
     CHECK(left.at(18, 32)[0] == 51 && left.at(24, 32)[0] == 255 && left.at(50, 32)[0] == 255);
     CHECK(right.at(13, 32)[0] == 255 && right.at(18, 32)[0] == 255 && right.at(45, 32)[0] == 102);
+
+    // The plain picture asked for, to compare: nothing in front of the screen any more, the
+    // interface no more than the scene. The two eyes are one and the same picture.
+    SideBySideSettings plain = whole_views();
+    plain.flat = true;
+    halves.render(gpu().ctx.Get(), whole.srv.Get(), plain, ew, eh, near_one);
+    const Image flat_left = grab(halves.eye(0).tex.Get()), flat_right = grab(halves.eye(1).tex.Get());
+    halves.render(gpu().ctx.Get(), whole.srv.Get(), plain, ew, eh, {over.srv.Get()});
+    const Image on_screen = grab(halves.eye(0).tex.Get());
+    int apart = 0, moved = 0;
+    for (int y = 0; y < eh; ++y) for (int x = 0; x < ew; ++x) for (int c = 0; c < 3; ++c) {
+        apart += flat_left.at(x, y)[c] != flat_right.at(x, y)[c];
+        moved += flat_left.at(x, y)[c] != on_screen.at(x, y)[c];
+    }
+    CHECK_MSG(apart == 0 && moved == 0, "%d between the eyes, %d from the screen", apart, moved);
 }
 
 // On an HDR screen the eyes hold light: the interface's white is as bright as asked,
@@ -815,9 +831,61 @@ TEST(views_smaller_eyes_are_asked_looked_at_and_kept_or_given_back) {
     see(exact, still), see(exact, ignored), see(exact, ignored);
     CHECK(exact.step() == Step::kept);
     CHECK(see(exact, ignored) && exact.step() == Step::back && !exact.ask().width);
+    // Once is not for good: it is asked again, and has to be proven again.
+    const auto asked_again = [&] {
+        p.given = p.room;
+        pass(8);
+        CHECK(exact.step() == Step::waiting && exact.used_y() == 1.0f);
+        pass(260);
+        CHECK(exact.step() == Step::asked);
+        p.given = exact.ask();
+        pass(8);
+        CHECK(exact.step() == Step::proving);
+    };
+    asked_again();
+    see(exact, ignored), see(exact, ignored);
+    CHECK(see(exact, ignored) && exact.step() == Step::back);
+    p.given = p.room;
+    pass(8);
+    CHECK(exact.step() == Step::refused);            // it no longer follows, then
+    // One that follows, stops, follows: the third time within minutes is the last.
+    until_kept();
+    for (int fall = 1; fall <= ExactEyes::kFalls; ++fall) {
+        see(exact, ignored), see(exact, ignored);
+        CHECK(see(exact, ignored) && exact.step() == Step::back);
+        if (fall == ExactEyes::kFalls) break;
+        asked_again();
+        see(exact, followed), see(exact, followed);
+        CHECK(exact.step() == Step::kept);
+    }
     p.given = p.room;
     pass(8);
     CHECK(exact.step() == Step::refused);
+    // Minutes apart, they are not counted together.
+    until_kept();
+    for (int fall = 0; fall < 2 * ExactEyes::kFalls; ++fall) {
+        pass(int(ExactEyes::kLongStayMs / 16) + 1);
+        see(exact, ignored), see(exact, ignored);
+        CHECK(see(exact, ignored) && exact.step() == Step::back);
+        asked_again();
+        see(exact, followed), see(exact, followed);
+        CHECK(exact.step() == Step::kept);
+    }
+
+    // A menu, a loading picture, a film over the whole window: what moves under the views
+    // is not them, for no two views are seen above. It says nothing of the game.
+    SideBySideMeasure covered = ignored;
+    covered.score = 0.1f;
+    for (int i = 0; i < 50; ++i) CHECK(!see(exact, covered));
+    CHECK(exact.step() == Step::kept && !exact.doubtful());
+    exact.restart();
+    p.given = p.room;
+    pass(260);
+    p.given = {2560, 1440};
+    pass(8);
+    for (int i = 0; i < 5; ++i) CHECK(!see(exact, covered));
+    CHECK(exact.step() == Step::proving);
+    CHECK(!see(exact, followed) && see(exact, followed) && exact.step() == Step::kept);
 
     // Asked for and taken back over and over: left there. Long stays do not count.
     int stays = 0;
@@ -840,17 +908,162 @@ TEST(views_smaller_eyes_are_asked_looked_at_and_kept_or_given_back) {
         CHECK_MSG(stays == (length == 10 ? ExactEyes::kShortStays - 1 : 12), "%d stays", stays);
     }
 
-    // Nothing moves on the picture: nothing is told; tried again later, three times.
+    // The window takes another size and the eye keeps its own: what the views fill of
+    // their halves is no longer the same, and is not cut as before.
+    until_kept();
+    CHECK(exact.used_x() == 1.0f && exact.used_y() == 0.5f);
+    p.room = {3200, 1800};                           // from 5120x2880 to 6400x1800
+    pass(1);
+    CHECK_MSG(exact.hold() && exact.ask().width == 2560 && exact.ask().height == 1440 &&
+              exact.used_x() == 0.8f && exact.used_y() == 0.8f, "step %d, %.3f x %.3f of a half",
+              int(exact.step()), exact.used_x(), exact.used_y());
+    pass(8);
+    CHECK(exact.step() == Step::kept && !exact.hold());      // proven already
+    // The same while it is still being asked for, or looked at.
+    for (const Step at : {Step::asked, Step::proving}) {
+        exact.restart();
+        p.room = p.given = {2560, 2880};
+        pass(260);
+        CHECK(exact.step() == Step::asked);
+        p.given = {2560, 1440};
+        if (at == Step::proving) pass(8);
+        CHECK(exact.step() == at && exact.used_y() == 0.5f);
+        p.room = {3200, 1800};
+        pass(1);
+        CHECK(exact.step() == Step::asked && exact.used_x() == 0.8f && exact.used_y() == 0.8f);
+    }
+
+    // Nothing moves on the picture, or it is dark: nothing is told. It holds the picture
+    // each time: not tried again before there is something to see. Then, three times.
+    SideBySideMeasure whole = a_look(0.8f, 0.3f, 0.3f), dark = a_look(0.8f, 0.03f, 0.03f);
+    whole.compared = dark.compared = true, whole.change = dark.change = 0.08f;
+    for (const bool light : {false, true}) {
+        p.room = p.given = {2560, 2880};
+        exact.restart();
+        int asked = 0;
+        for (int i = 0; i < 4000 && exact.step() != Step::refused; ++i) {
+            const Step before = exact.step();
+            p.given = exact.ask().width ? exact.ask() : p.room;
+            pass(1);
+            if (exact.step() == Step::proving) see(exact, still);
+            else if (exact.step() == Step::waiting && i % 20 == 0) see(exact, light ? whole : dark);
+            asked += before != Step::asked && exact.step() == Step::asked;
+        }
+        CHECK_MSG(asked == (light ? ExactEyes::kTries : 1) && (exact.step() == Step::refused) == light,
+                  "%d times, step %d", asked, int(exact.step()));
+    }
+
+    // Without HDR the interface is taken back from the picture. The capture copies each
+    // view into the rest of its half for that, and says so: that is the proof.
+    const auto fills = [&] { p.given = p.filled = {2560, 1440}; };
     exact.restart();
-    int asked = 0;
+    p.can = p.drawn = p.apart = p.lifted = true, p.room = p.given = {2560, 2880}, p.filled = {};
+    pass(260);
+    CHECK(exact.step() == Step::asked);
+    fills();
+    pass(8);
+    CHECK(exact.step() == Step::proving && exact.hold());
+    CHECK(!see(exact, ignored) && !see(exact, ignored) && !see(exact, ignored));  // of the copies
+    pass(8);
+    CHECK(exact.step() == Step::kept && exact.used_y() == 0.5f);
+    for (int i = 0; i < 9; ++i) CHECK(!see(exact, ignored) && !exact.doubtful());
+    // A film with no interface to take apart: the halves are full, and all is well.
+    p.apart = p.lifted = false;
+    pass(2000);
+    CHECK(exact.step() == Step::kept);
+    // They no longer are: nothing keeps the interface apart then.
+    p.filled = {};
+    pass(1000);
+    CHECK(exact.step() == Step::back);
+    // The game follows, by all signs, and the capture finds no view to copy: smaller ones
+    // are worth nothing. Tried again, and not for ever.
+    exact.restart();
+    p.apart = p.lifted = true, p.room = p.given = {2560, 2880}, p.filled = {};
+    int tried = 0;
     for (int i = 0; i < 4000 && exact.step() != Step::refused; ++i) {
         const Step before = exact.step();
         p.given = exact.ask().width ? exact.ask() : p.room;
         pass(1);
-        if (exact.step() == Step::proving) see(exact, still);
-        asked += before != Step::asked && exact.step() == Step::asked;
+        if (exact.step() == Step::proving) see(exact, followed);
+        CHECK(exact.step() != Step::kept);
+        tried += before != Step::asked && exact.step() == Step::asked;
     }
-    CHECK(asked == ExactEyes::kTries && exact.step() == Step::refused);
+    CHECK(tried == ExactEyes::kTries && exact.step() == Step::refused);
+    // And one that does not follow at all is seen as soon as with HDR.
+    exact.restart();
+    p.given = p.room;
+    pass(260);
+    p.given = {2560, 1440};
+    pass(8);
+    see(exact, ignored), see(exact, ignored);
+    CHECK(see(exact, ignored) && exact.step() == Step::back);
+    p.lifted = false;
+
+    // S.T.A.L.K.E.R. 2, 23 December 2026: at night nothing on the picture tells, and old
+    // pictures under the views are taken for the views. But the game copies each view into
+    // its picture itself: their size is there, whatever they show.
+    exact.restart();
+    p.can = p.drawn = p.apart = true, p.filled = {}, p.room = p.given = p.copied = {2560, 2880};
+    const auto obeys = [&] { p.given = p.copied = {2560, 1440}; };
+    pass(260);
+    obeys();
+    pass(8);
+    CHECK(exact.step() == Step::kept && exact.used_y() == 0.5f);         // nothing was held longer
+    for (int i = 0; i < 9; ++i) CHECK(!see(exact, ignored) && !exact.doubtful());
+    CHECK(exact.step() == Step::kept);
+    // Its word comes some pictures after the size: waited for.
+    exact.restart();
+    p.given = p.copied = p.room;
+    pass(260);
+    p.given = {2560, 1440};
+    pass(8);
+    CHECK(exact.step() == Step::proving);
+    obeys();
+    pass(8);
+    CHECK(exact.step() == Step::kept);
+    // A loading picture: no view is copied for seconds, and nothing is concluded of it.
+    p.copied = {};
+    pass(400);
+    for (int i = 0; i < 9; ++i) CHECK(!see(exact, ignored));
+    CHECK(exact.step() == Step::kept);
+    // Once in a while a view of another size: nothing either. For good: it no longer follows.
+    p.copied = p.room;
+    pass(7);
+    obeys();
+    pass(1);
+    CHECK(exact.step() == Step::kept);
+    p.copied = p.room;
+    pass(8);
+    CHECK(exact.step() == Step::back && !std::strcmp(exact.why(), "the views fill their halves again"));
+    p.given = p.room;
+    pass(270);
+    CHECK(exact.step() == Step::asked);                                  // and asked again
+    obeys();
+    pass(8);
+    CHECK(exact.step() == Step::kept);
+    // One that never does, seen at once, and not asked again.
+    exact.restart();
+    p.given = p.copied = p.room;
+    pass(260);
+    p.given = {2560, 1440};
+    pass(8);
+    CHECK(exact.step() == Step::proving);
+    pass(8);
+    CHECK(exact.step() == Step::back);
+    p.given = p.room;
+    pass(8);
+    CHECK(exact.step() == Step::refused);
+    // An interface taken back from the picture needs the capture's copies all the same.
+    exact.restart();
+    p.lifted = true, p.given = p.copied = p.room;
+    pass(260);
+    obeys();
+    pass(30);
+    CHECK(exact.step() == Step::proving);
+    p.filled = {2560, 1440};
+    pass(8);
+    CHECK(exact.step() == Step::kept);
+    p.lifted = false, p.filled = p.copied = {};
 
     // A window no larger than the eyes, a capture that cannot, an interface painted in:
     // never asked.
@@ -887,10 +1100,10 @@ TEST(side_by_side_takes_views_smaller_than_their_halves) {
         SideBySide halves(gpu().device.Get(), shaders());
         std::optional<SideBySideMeasure> seen;
         int looks = 0;
-        for (int i = 0; i < 800 && looks < 2; ++i) {
+        for (const auto until = GetTickCount64() + 10000; looks < 2 && GetTickCount64() < until;) {
             const auto one = halves.watch(gpu().ctx.Get(), whole.srv.Get(), false, 1, 1.0f, 0.5f);
             if (one) seen = one, ++looks;
-            else gpu().ctx->Flush();
+            else gpu().ctx->Flush(), Sleep(1);
         }
         CHECK(looks == 2 && seen->score > 0.9f && close_to(seen->offset, 0.25f, 0.006f) &&
               seen->detail[0] > 0.1f && seen->detail[1] > 0.1f);

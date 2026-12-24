@@ -24,6 +24,22 @@ namespace SyPlay {
         internal const string Release0516 = "350200F926861E32D626C6326EFB47D59EBF92E98783ECE8D9398BF66F5EA55A";
         internal const string Release0517 = "9B8B8D72BF9211656225EF26EC13793A92E344054773D63EA4A19DBB1D57295B";
         internal const string Release0518 = "3C3EF5C3FA35842B5020058B4432CE1DA0C11FBB8238EB85FC53F3C71365E3F7";
+        // The last that left the pieces Nanite draws of a weapon as far apart as the scene.
+        // 0.6.12 and 0.6.13: the last that let go of the relief where every contour runs one way.
+        internal const string Release0612 = "B47829F71FD97E6242A79ACC9266C6645C1ECEA95E6FAB368929CFCEA82355B5";
+        // The last that left a game in a full screen it went to by itself.
+        internal const string Release0611 = "C3126F53634D7331B3F3A41FEF8CEF3D0FA2C15FE9B3611A077DF3E6824AE70A";
+        internal const string Release0610 = "A6F054BAC74A3E84981B684DDC9DF6DE3A2DEF2BFF5D3F48AB46EC47BFB74742";
+        internal const string Release069 = "6BE87C672440BF22A10075B13BD63E7D5A28DC9B736BB508808E00A271E808BA";
+        internal const string Release068 = "87E34FEE083ED2849C1AFB59BAD347B597DF281C76CD807EA531A7DC13EC197B";
+        // 0.6.6 and 0.6.7 share the same capture add-on.
+        internal const string Release066 = "F06BAA3B54EA9929C090A0DB4EC8D16A5B6A5CC993B1E42013B118F3E0ABBBC6";
+        internal const string Release065 = "DC02D7ECB03DBCC247D78B9EB35B4D8C690FB5B059340B3F5362BFA850D59A6A";
+        internal const string Release064 = "20E17595DA2280172B270B8423E82EDD3575EE124AC72BA2703F86D135306F65";
+        internal const string Release063 = "C4AF3142698F6936687039ADE43CCAEEAF0FCF36A1AB66D1DF9572BC740B6F88";
+        internal const string Release062 = "BDB7E0369EB78835378059E486329713663EDE219DF8F573E0AAC0AD20B4019E";
+        // 0.5.22 through 0.6.1: the last capture that let a game copy both its views to the left.
+        internal const string Release060 = "6B17B44CB10279FBF9E2FAA7C34AD6143AE68ACD75C31DB38005636F753FEE90";
         // 0.5.20 and 0.5.21 share the same capture add-on.
         internal const string Release0520 = "03AE15420242672355F99B4BB4A9EDA3DA0C0808C097DC048A5FCF7D1BC837D6";
         internal const string Release0519 = "8EDD1E6FE1F5057505C93911634467A32937B70F1F588DA0EBE8CDA0D8E06BE2";
@@ -129,7 +145,7 @@ namespace SyPlay {
         // What a mode has, or had in an earlier SyPlay3D.
         static bool RuntimeOf(CaptureMode mode,string hash) { return hash==RuntimeHash(mode) || (mode!=CaptureMode.Standard && hash==Full69); }
         static bool SupportsModes(string hash) {
-            return hash!=null && (hash==PluginHash || hash==Release0520 || hash==Release0519 || hash==Release0518 || hash==Release0517 || hash==Release0516 || hash==Release058 || hash==Release057 || hash==Release055 || hash==Release054 || hash==Release052 || hash==Release051 || hash==Release050 ||
+            return hash!=null && (hash==PluginHash || hash==Release0612 || hash==Release0611 || hash==Release0610 || hash==Release069 || hash==Release068 || hash==Release066 || hash==Release065 || hash==Release064 || hash==Release063 || hash==Release062 || hash==Release060 || hash==Release0520 || hash==Release0519 || hash==Release0518 || hash==Release0517 || hash==Release0516 || hash==Release058 || hash==Release057 || hash==Release055 || hash==Release054 || hash==Release052 || hash==Release051 || hash==Release050 ||
                 hash==Release040 || hash==Release030 || hash==LocalSmallPass || hash==LocalDepth ||
                 hash==BeforeQueueReport ||
                 hash==BeforeCrossQueue || hash==BeforeQueueAlias || hash==BeforeQueueStamp ||
@@ -305,16 +321,28 @@ namespace SyPlay {
             files.Outdated=!old && !runtimeOff && !captureOff && Behind(hash) && files.Files.ContainsKey(Name) &&
                 (proof.StartsWith("SyPlay 3D v2\n",StringComparison.Ordinal) ||
                  proof.StartsWith(CaptureHeader+"\n",StringComparison.Ordinal));
-            // These builds already have queue diagnostics. Preserve the local depth fixes.
-            files.DiagnosticUpdate=files.Outdated && hash!=Release030 && hash!=LocalSmallPass && hash!=LocalDepth;
+            files.DiagnosticUpdate=files.Outdated && Better(hash);
             return files;
         }
+        // These builds already have queue diagnostics. Preserve the local depth fixes.
+        static bool Better(string hash) { return hash!=Release030 && hash!=LocalSmallPass && hash!=LocalDepth; }
 
-        // The capture is in the game's folder, whatever its version: one look, nothing opened.
-        internal static bool Beside(string game) {
+        // The capture is in the game's folder and not paused, for the covers: its receipt is read, nothing is verified.
+        // `behind`: by its word, the one shipped here is a later one.
+        internal static bool Beside(string game,out bool behind) {
+            behind=false;
             if(String.IsNullOrEmpty(game)) return false;
             string dir=Path.GetDirectoryName(game);
-            return File.Exists(Path.Combine(dir,Name)) || File.Exists(Path.Combine(dir,OldName));
+            if(File.Exists(Path.Combine(dir,InactiveRuntime))) return false;
+            if(!File.Exists(Path.Combine(dir,Name))) return File.Exists(Path.Combine(dir,OldName));
+            try {
+                var receipt=new FileInfo(Path.Combine(dir,Receipt));
+                if(receipt.Exists && receipt.Length<=4096) {
+                    string[] said=File.ReadAllText(receipt.FullName).Split('\n');
+                    behind=said.Length==4 && (Upgradable(said[1]) || (Behind(said[1]) && Better(said[1])));
+                }
+            } catch(IOException) {} catch(UnauthorizedAccessException) {}
+            return true;
         }
 
         public static Check Inspect(string game) {

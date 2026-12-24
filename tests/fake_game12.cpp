@@ -16,16 +16,21 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "apps/args.h"
 #include "core/frame_file.h"
+#include "fake_resize.h"
 #include "fake_stereo.h"
+#include "fake_weapon.h"
 
 using Microsoft::WRL::ComPtr;
 using namespace sj3d;
+
+extern const void* const kStereoTable[];      // at the end
 
 namespace {
 
@@ -67,6 +72,12 @@ Texture2D<float4> layer : register(t1);
 float4 LayPS(Out i) : SV_Target {
     const float4 over = layer[int2(i.pos.xy)];
     return float4(picture[int2(i.pos.xy)].rgb * (1 - over.a) + over.rgb * over.a, 1);
+}
+// What is behind a menu, dimmed; and the layer emptied where that is, by the same draw.
+void VeilPS(Out i, out float4 behind : SV_Target0, out float4 empty : SV_Target1) {
+    behind = picture[int2(i.pos.xy)];
+    if (any(i.pos.xy >= 32)) behind.rgb *= 0.5;
+    empty = 0;
 }
 float4 HalfPS(Out i) : SV_Target { return layer[2 * int2(i.pos.xy)]; }
 float4 HudPS(Out i) : SV_Target {
@@ -135,6 +146,8 @@ constexpr UINT kAll = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
 class Game {
 public:
     static constexpr int kTruth = 45;   // after the resize
+    int truth_at() const { return kTruth + ahead(); }   // when it is shown
+    bool exact() const { return sdr() && trick_.size() > 6 && !trick_.compare(trick_.size() - 6, 6, "_exact"); }
     bool late_command() const {
         return trick_=="indirect_queue" || trick_=="empty_queue" || trick_=="zero_count_queue";
     }
@@ -162,7 +175,7 @@ public:
         const D3D12_COMMAND_QUEUE_DESC queue = {};
         must(device_->CreateCommandQueue(&queue, IID_PPV_ARGS(&queue_)), "the queue");
         if (competing() || trick_=="other_queue" || trick_=="mixed_queue" || trick_=="worker_queue" ||
-            trick_=="alias_queue" || trick_=="partial_queue" || stamped())
+            trick_=="alias_queue" || trick_=="partial_queue" || stamped() || sdr_queues())
             must(device_->CreateCommandQueue(&queue,IID_PPV_ARGS(&render_)),"scene queue");
         must(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_)), "a fence");
         wake_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -247,6 +260,12 @@ public:
     void frame(int index) {
         if ((trick_ == "resize" || trick_ == "unreal_sdr_resize") && index == 30)
             resize(512, 288, true);
+        // Its own settings, read after its start; then whatever its own function noted.
+        if (trick_ == "own_window" && index == 30) resize(480, 270, true);
+        if (fake_resize::wanted.times != heard_) {
+            heard_ = fake_resize::wanted.times;
+            resize(UINT(fake_resize::wanted.width), UINT(fake_resize::wanted.height), true);
+        }
         // Requiem's startup sequence at quarter resolution, in a hidden window.
         // The last reset keeps the dimensions and follows a live SDR -> PQ switch.
         if (trick_ == "hdr_startup") {
@@ -282,6 +301,22 @@ public:
         begin(lists_[0].Get());
         std::vector<ID3D12CommandList*> views;
         if (sdr()) views = record_views(shown, index);
+        if (trick_.rfind("unreal_weapon", 0) == 0) {
+            using fake_weapon::Held;
+            if (!held_)
+                held_ = std::make_unique<Held>(device_.Get(), trick_ == "unreal_weapon_eyes"   ? Held::Kind::other_eyes
+                                                              : trick_ == "unreal_weapon_lens" ? Held::Kind::other_lens
+                                                              : trick_ == "unreal_weapon_indirect" ? Held::Kind::indirect
+                                                              : trick_ == "unreal_weapon_nanite" ? Held::Kind::nanite
+                                                              : trick_ == "unreal_weapon_nanite_beside" ? Held::Kind::nanite_beside
+                                                              : trick_ == "unreal_weapon_nanite_foreign" ? Held::Kind::nanite_foreign
+                                                                                               : Held::Kind::usual);
+            LARGE_INTEGER from, to;
+            QueryPerformanceCounter(&from);
+            views.push_back(held_->record(kStereoTable, index));
+            QueryPerformanceCounter(&to);
+            if (index >= 100) recorded_ += to.QuadPart - from.QuadPart, ++records_;
+        }
         second.join();
         third.join();
         last.join();
@@ -342,14 +377,33 @@ public:
         // Some games have a thread that only submits.
         if (trick_ == "worker" || trick_=="worker_queue" || separate_lists()) std::thread(submit).join();
         else submit();
-        if (!views.empty()) queue_->ExecuteCommandLists(UINT(views.size()), views.data());
+        if (sdr_queues()) {
+            // The scene's end was on the other queue; and the last picture, still in the
+            // one it is put together in, is let go before this one is written over it.
+            if (!made_) {
+                must(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&made_)), "a fence");
+                must(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&let_go_)), "a fence");
+            }
+            must(queue_->Signal(fence_.Get(), ++value_), "the scene is over");
+            must(render_->Wait(fence_.Get(), value_), "the scene is over");
+            const UINT64 before = UINT64(index), now_made = before + 1;
+            if (ahead()) must(render_->Wait(let_go_.Get(), now_made), "the last picture is shown");
+            render_->ExecuteCommandLists(3, views.data());
+            must(render_->Signal(made_.Get(), now_made), "the picture is made");
+            if (!ahead()) must(queue_->Wait(made_.Get(), now_made), "the picture is made");
+            else if (before) must(queue_->Wait(made_.Get(), before), "the last picture is made");
+            queue_->ExecuteCommandLists(1, views.data() + 3);
+            must(queue_->Signal(let_go_.Get(), now_made), "the picture is shown");
+        } else if (!views.empty()) {
+            queue_->ExecuteCommandLists(UINT(views.size()), views.data());
+        }
         must(chain_->Present(0, 0), "Present");
         if (trick_ == "generated" || pool()) must(chain_->Present(0, 0), "Present");    // made of nothing
         queue_->Signal(fence_.Get(), ++value_);
         if (render_) must(render_->Wait(fence_.Get(),value_),"presentation done");
         now.fence = value_;
         ++count_;
-        if (index == kTruth) keep_truth();
+        if (index == truth_at()) keep_truth();
     }
 
     void save_truth(const std::filesystem::path& path) {
@@ -364,6 +418,14 @@ public:
     double shape() const { return double(width_) / double(height_); }
     unsigned long close() {
         wait_for(value_);
+        LARGE_INTEGER second;
+        QueryPerformanceFrequency(&second);
+        if (records_)
+            std::printf("the weapon: a picture recorded in %.3f ms\n",
+                        1000.0 * double(recorded_) / double(second.QuadPart) / records_);
+        if (held_)
+            if (const int wrong = held_->wrong())
+                throw Failure{"the weapon was not drawn as it should (" + std::to_string(wrong) + ")"};
         if (debug_) complain();
         ComPtr<ID3D12Device> last = device_;
         if (wake_) CloseHandle(wake_);
@@ -460,7 +522,8 @@ private:
         const auto scene_format =
             reversed() ? DXGI_FORMAT_D32_FLOAT_S8X24_UINT : DXGI_FORMAT_D24_UNORM_S8_UINT;
         const auto make = [&](const ComPtr<ID3DBlob>& vs, const ComPtr<ID3DBlob>& ps,
-                              DXGI_FORMAT target, DXGI_FORMAT depth, Test test, bool blend) {
+                              DXGI_FORMAT target, DXGI_FORMAT depth, Test test, bool blend,
+                              DXGI_FORMAT beside = DXGI_FORMAT_UNKNOWN) {
             D3D12_GRAPHICS_PIPELINE_STATE_DESC d = {};
             d.pRootSignature = signature_.Get();
             d.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
@@ -486,8 +549,9 @@ private:
                                             : reversed() ? D3D12_COMPARISON_FUNC_GREATER_EQUAL
                                                          : D3D12_COMPARISON_FUNC_LESS_EQUAL;
             d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-            d.NumRenderTargets = target == DXGI_FORMAT_UNKNOWN ? 0 : 1;
+            d.NumRenderTargets = target == DXGI_FORMAT_UNKNOWN ? 0 : beside == DXGI_FORMAT_UNKNOWN ? 1 : 2;
             d.RTVFormats[0] = target;
+            d.RTVFormats[1] = beside;
             d.DSVFormat = depth;
             d.SampleDesc.Count = 1;
             ComPtr<ID3D12PipelineState> p;
@@ -513,6 +577,8 @@ private:
                          Test::Off, false);
         lay_pso_ = make(full_vs, code("LayPS", "ps_5_0"), kShown, DXGI_FORMAT_UNKNOWN,
                         Test::Off, false);
+        veil_pso_ = make(full_vs, code("VeilPS", "ps_5_0"), kShown, DXGI_FORMAT_UNKNOWN,
+                         Test::Off, false, kLayer);
 
         if (sdr()) {
             const auto quad_vs = code("QuadVS", "vs_5_0"), put_ps = code("PutPS", "ps_5_0");
@@ -666,10 +732,12 @@ private:
     // "unreal_twice": the picture is kept once more after the layer was laid.
     // "unreal_split": the picture changes state in two halves, another change between them.
     // "unreal_neon": the lower right quarter of the picture loses its green before the layer.
+    // "unreal_veil": a menu, which blurs what is behind it by one draw onto both the picture
+    // and the layer, then draws the rest of itself.
     bool like_unreal() const {
         return trick_ == "unreal" || trick_ == "unreal_region" || trick_ == "unreal_boxed" ||
                trick_ == "unreal_direct" || trick_ == "unreal_twice" || trick_ == "unreal_neon" ||
-               trick_ == "unreal_split";
+               trick_ == "unreal_split" || trick_ == "unreal_veil";
     }
     void copy_whole(ID3D12GraphicsCommandList* list, ID3D12Resource* to, ID3D12Resource* from) {
         if (trick_ != "unreal_region" && trick_ != "unreal_boxed")
@@ -694,7 +762,16 @@ private:
     // "_again": left view, interface, right view, and the interface once more.
     // "_kept": the views are drawn on one picture, and that one copied whole onto another,
     // which gets the interface.
+    // "_left", "_left_early", "_left_back": both views are copied into the left half, the
+    // right one over the left one (Guns of Eschaton, 22 December 2026).
+    // "_queue", "_left_queue": views and interface on one queue, the copy onto the shown
+    // picture on another (Guns of Eschaton again, 23 December 2026).
+    // "..._exact": its views are of the size the engine asks for, smaller than their halves
+    // of the picture. Nothing of the game's is under them, but for "_bars_exact", which
+    // paints that black before each picture.
     // And where the picture cannot be known without its interface:
+    // "_ahead_queue": the same, each picture submitted before the last one is copied. In the
+    // order of the submissions, that copy is of the wrong picture.
     // "_bare": there is none.
     // "_covered": the whole picture is drawn anew after the views were copied.
     // "_between": left view, interface, right view.
@@ -702,8 +779,25 @@ private:
     // "_each": each view has an interface of its own.
     // "_smaller": put together at half the size, then drawn on the shown picture.
     bool sdr() const { return trick_.rfind("unreal_sdr", 0) == 0; }
-    bool sdr(const char* which) const { return trick_ == std::string("unreal_sdr_") + which; }
-    bool sdr_on_back() const { return sdr("back") || sdr("menu"); }
+    bool sdr(const char* which) const {
+        const std::string name = std::string("unreal_sdr_") + which;
+        return trick_ == name || trick_ == name + "_exact";
+    }
+    // As the game's own function says, or what took its place.
+    void ask_places() {
+        for (int eye = 0; eye < 2; ++eye) {
+            int32_t x = 0, y = 0;
+            seen_w_ = width_, seen_h_ = height_;
+            reinterpret_cast<fake_stereo::Rectangle>(fake_stereo::entry(kStereoTable, 0))(&stereo_, eye, &x, &y, &seen_w_, &seen_h_);
+        }
+    }
+    fake_stereo::Device stereo_;
+    int heard_ = 0;
+    uint32_t seen_w_ = 0, seen_h_ = 0;
+    bool sdr_queues() const { return sdr("queue") || sdr("left_queue") || ahead(); }
+    bool ahead() const { return sdr("ahead_queue"); }
+    bool sdr_on_back() const { return sdr("back") || sdr("menu") || sdr("left_back"); }
+    bool both_left() const { return trick_.rfind("unreal_sdr_left", 0) == 0; }
     DXGI_FORMAT sdr_format() const { return sdr("typeless") ? DXGI_FORMAT_R8G8B8A8_UNORM : kShown; }
     DXGI_FORMAT sdr_view() const {
         return sdr("typeless") ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : sdr_format();
@@ -765,10 +859,21 @@ private:
         // The second eye is drawn at the left of its texture, or where it will go.
         const bool kept = sdr("kept");
         const float w = float(width_ / 2), x = eye && (sdr_on_back() || kept) ? w : 0;
+        const UINT seen_w = exact() ? seen_w_ : width_ / 2, seen_h = exact() ? seen_h_ : height_;
         ID3D12Resource *const from = kept ? first_.Get() : eyes_[eye].Get(), *const to = sheet(shown);
         const auto target = at(targets_, kept ? kFirst : kEye + eye);
-        const D3D12_VIEWPORT view = {x, 0, w, float(height_), 0, 1};
+        const D3D12_VIEWPORT view = {x, 0, float(seen_w), float(seen_h), 0, 1};
         const D3D12_RECT all = {0, 0, LONG(width_), LONG(height_)};
+        if (!eye && sdr("bars") && seen_h < height_) {
+            const auto own = at(targets_, kOwn);
+            const D3D12_RECT under = {0, LONG(seen_h), LONG(width_), LONG(height_)};
+            list->OMSetRenderTargets(1, &own, FALSE, nullptr);
+            place(list, float(width_), float(height_));
+            list->RSSetScissorRects(1, &under);
+            tell(list, 1, 0, 0, 0, 0, 0, 0);
+            list->SetPipelineState(plain_pso_.Get());
+            list->DrawInstanced(6, 1, 0, 0);
+        }
         list->RSSetViewports(1, &view);
         list->RSSetScissorRects(1, &all);
         list->OMSetRenderTargets(1, &target, FALSE, nullptr);
@@ -792,17 +897,22 @@ private:
         barrier(list, from, kTarget, kSource);
         barrier(list, to, before, D3D12_RESOURCE_STATE_COPY_DEST);
         const UINT by = sdr("smaller") ? 2 : 1, half = width_ / 2;
-        D3D12_BOX box = {UINT(x), 0, 0, UINT(x) + half / by, height_ / by, 1};
+        D3D12_BOX box = {UINT(x), 0, 0, UINT(x) + seen_w / by, seen_h / by, 1};
         D3D12_TEXTURE_COPY_LOCATION src = {from, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}},
                                     dst = {to, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
-        list->CopyTextureRegion(&dst, eye * half / by, 0, 0, &src, &box);
+        list->CopyTextureRegion(&dst, both_left() ? 0 : eye * half / by, 0, 0, &src, &box);
         barrier(list, to, D3D12_RESOURCE_STATE_COPY_DEST, kTarget);
         if (index == kTruth) {
             // The truth from the views themselves, not from what they are copied into.
             dst = {clean_truth_.buffer.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
             dst.PlacedFootprint = clean_truth_.place;
-            box = {UINT(x), 0, 0, UINT(x) + half, height_, 1};
-            list->CopyTextureRegion(&dst, eye * half, 0, 0, &src, &box);
+            // Smaller than its half, it is there again beside itself and under.
+            for (UINT top = 0; top < height_; top += seen_h)
+                for (UINT left = 0; left < half; left += seen_w) {
+                    box = {UINT(x), 0, 0, UINT(x) + (std::min)(seen_w, half - left),
+                           (std::min)(seen_h, height_ - top), 1};
+                    list->CopyTextureRegion(&dst, eye * half + left, top, 0, &src, &box);
+                }
         }
         barrier(list, from, kSource, kTarget);
     }
@@ -829,7 +939,8 @@ private:
         if (sdr("bare")) return;
         if (sdr("each")) {
             for (UINT eye = 0; eye < 2; ++eye) {
-                const D3D12_VIEWPORT view = {float(eye) * w / 2, 0, w / 2, h, 0, 1};
+                const D3D12_VIEWPORT view = {float(eye) * w / 2, 0, exact() ? float(seen_w_) : w / 2,
+                                             exact() ? float(seen_h_) : h, 0, 1};
                 list->RSSetViewports(1, &view);
                 ink(list, 0, 4);
             }
@@ -913,6 +1024,7 @@ private:
             own.list->SetDescriptorHeaps(1, heaps);
             return own.list.Get();
         };
+        ask_places();
         const auto view = [&](int of, UINT eye) {
             auto* const list = open(of, eye);
             one_view(list, eye, shown, of);
@@ -923,7 +1035,7 @@ private:
             interface_over(over, shown);
             must(over->Close(), "Close");
             auto* const end = open(index, 3);
-            show(end, shown, index == kTruth);
+            show(end, shown, index == truth_at());
             must(end->Close(), "Close");
         };
         const auto list = [&](UINT what) { return views_[(index % 3) * 4 + what].list.Get(); };
@@ -938,7 +1050,7 @@ private:
             must(all->Close(), "Close");
             return {all};
         }
-        if (sdr("early")) {
+        if (sdr("early") || sdr("left_early")) {
             // The next picture's right view first of all; this one's was, a picture ago.
             if (!index) view(0, 1);
             view(index + 1, 1);
@@ -1283,7 +1395,24 @@ private:
         list->SetPipelineState(half_pso_.Get());
         list->DrawInstanced(3, 1, 0, 0);
         barrier(list, layer_.Get(), kTarget, layer_read(), 1);
+        if (truth && trick_ != "unreal_veil")        // the menu is not whole yet
+            copy_out(list, layer_.Get(), layer_read(), layer_truth_, 0);
+    }
+
+    void veil(ID3D12GraphicsCommandList4* list, D3D12_CPU_DESCRIPTOR_HANDLE target, bool truth) {
+        const D3D12_CPU_DESCRIPTOR_HANDLE whole = at(targets_, 4), both[] = {target, whole};
+        const float glyphs[8] = {};
+        barrier(list, layer_.Get(), layer_read(), kTarget, 0);
+        list->OMSetRenderTargets(2, both, FALSE, nullptr);
+        list->SetPipelineState(veil_pso_.Get());
+        list->DrawInstanced(3, 1, 0, 0);
+        list->OMSetRenderTargets(1, &whole, FALSE, nullptr);
+        list->SetGraphicsRoot32BitConstants(0, 8, glyphs, 0);
+        list->SetPipelineState(layer_pso_.Get());
+        list->DrawInstanced(3, 1, 0, 0);
+        barrier(list, layer_.Get(), kTarget, layer_read(), 0);
         if (truth) copy_out(list, layer_.Get(), layer_read(), layer_truth_, 0);
+        list->OMSetRenderTargets(1, &target, FALSE, nullptr);
     }
 
     // The last list: the finished picture, its interface, and the truth once.
@@ -1377,6 +1506,7 @@ private:
             list->SetPipelineState(finish_pso_.Get());
             list->DrawInstanced(3, 1, 0, 0);
             ID3D12Resource* const final = composed_ ? composed_.Get() : back;
+            if (trick_ == "unreal_veil") veil(list, target, truth);
             if (truth) copy_out(list, final, kTarget, clean_truth_);
             barrier(list, final, kTarget, D3D12_RESOURCE_STATE_COPY_SOURCE);
             copy_whole(list, kept_.Get(), final);
@@ -1512,7 +1642,7 @@ private:
     bool debug_ = false;
     ComPtr<ID3D12Device> device_;
     ComPtr<ID3D12CommandQueue> queue_,render_;
-    ComPtr<ID3D12Fence> fence_;
+    ComPtr<ID3D12Fence> fence_, made_, let_go_;
     HANDLE wake_ = nullptr;
     UINT64 value_ = 0, count_ = 0;
     ComPtr<IDXGISwapChain3> chain_;
@@ -1523,7 +1653,7 @@ private:
     ComPtr<ID3D12DescriptorHeap> targets_, depths_, reads_;
     ComPtr<ID3D12RootSignature> signature_;
     ComPtr<ID3D12PipelineState> shadow_pso_, scene_pso_, over_pso_, square_pso_, finish_pso_,
-        hud_pso_, idle_pso_, layer_pso_, half_pso_, lay_pso_, read_pso_, competing_pso_,
+        hud_pso_, idle_pso_, layer_pso_, half_pso_, lay_pso_, veil_pso_, read_pso_, competing_pso_,
         eye_pso_, ink_pso_, plain_pso_, put_pso_;
     ComPtr<ID3D12CommandSignature> dispatch_,indirect_draw_;
     ComPtr<ID3D12Resource> backs_[3], picture_, scene_, spare_, shadow_, other_, arguments_,
@@ -1538,6 +1668,9 @@ private:
     UINT width_ = 0, height_ = 0;
     ReadBack color_truth_, depth_truth_, layer_truth_, clean_truth_;
     FrameData truth_;
+    std::unique_ptr<fake_weapon::Held> held_;       // "unreal_weapon": beside all the rest
+    LONGLONG recorded_ = 0;
+    int records_ = 0;
 };
 
 }  // namespace
@@ -1551,6 +1684,8 @@ int main(int argc, char** argv) {
     // As an Unreal game told to draw its own two views: its pictures are the same, the
     // capture add-on reads the argument.
     const bool own_views = args.flag("-emulatestereo");
+    // The window the launcher asks for: the size this game has anyway, read by the add-on.
+    for (const char* word : {"-windowed", "-ResX=640", "-ResY=360", "-ForceRes"}) args.flag(word);
     const bool debug = args.flag("--debug");
     const int frames = int(args.number("--frames", 0));
     const auto rest = args.rest();
@@ -1577,12 +1712,13 @@ int main(int argc, char** argv) {
                 game = Game(new_window(), rest[0], debug);
             }
             game.frame(i);
-            if (i == Game::kTruth) game.save_truth(rest[1]);
+            if (i == game.truth_at()) game.save_truth(rest[1]);
             Sleep(5);
         }
         // While the device lives, the add-on is there.
+        // With "_exact", the size is somebody else's to ask.
         const int wrong =
-            own_views ? fake_stereo::taken_and_right(kStereoTable, false, game.shape()) : 0;
+            own_views && !game.exact() ? fake_stereo::taken_and_right(kStereoTable, false, game.shape()) : 0;
         if (const unsigned long left = game.close()) {
             std::printf("game: %lu references to the device are left\n", left);
             return 1;
@@ -1591,12 +1727,22 @@ int main(int argc, char** argv) {
             std::printf("game: its own views were not taken as they should (%d)\n", wrong);
             return wrong;
         }
+        // Never called but by the add-on; named here, it is in the program.
+        if (argc > 99) fake_resize::request(int(rest[0].size()), int(rest[1].size()), argc);
+        if (rest[0] == "own_window") {
+            const auto& w = fake_resize::wanted;
+            std::printf("game: asked %d times, for %dx%d (%d)\n", w.times, w.width, w.height, w.how);
+            if (w.times != 1 || w.width != 640 || w.height != 360 || w.how != 2) return 40;
+        }
         if (own_views && fake_stereo::entry(kStereoTable, 4) != fake_stereo::kShortFraming) {
             std::printf("game: its own functions were not given back\n");
             return 38;
         }
         std::printf("game: closed well\n");
         return 0;
+    } catch (const fake_weapon::Failed& f) {
+        std::printf("game: the weapon: %s failed\n", f.what);
+        return 1;
     } catch (const Failure& f) {
         std::printf("game: %s\n", f.text.c_str());
         return 1;

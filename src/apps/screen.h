@@ -9,7 +9,7 @@
 
 namespace sj3d {
 
-// One dated line in captures/engine.log.
+// One dated line in captures/engine.log, which keeps to 64 MB with the one before it.
 void journal(const char* format, ...);
 void disable_test_journal();
 

@@ -112,7 +112,7 @@
                                       Data="M0,4 L4,8 11,0" VerticalAlignment="Center" Margin="0,0,10,0"/>
                                 <Path Name="More" DockPanel.Dock="Right" Visibility="Collapsed" Stroke="#ABEBDD" StrokeThickness="1.5"
                                       Data="M0,0 L5,5 0,10" VerticalAlignment="Center" Margin="18,0,0,0"/>
-                                <TextBlock Name="Keys" DockPanel.Dock="Right" Text="{TemplateBinding InputGestureText}" Foreground="#9BB2CD"
+                                <TextBlock Name="Keys" DockPanel.Dock="Right" Text="{TemplateBinding InputGestureText}" Foreground="#C0D1E6"
                                            FontSize="12" VerticalAlignment="Center" Margin="24,0,0,0"/>
                                 <ContentPresenter ContentSource="Header" RecognizesAccessKey="True" VerticalAlignment="Center"/>
                                 <Popup Name="PART_Popup" Placement="Right" AllowsTransparency="True" Focusable="False"
@@ -368,12 +368,12 @@
             <Setter Property="FontWeight" Value="SemiBold"/>
         </Style>
         <Style x:Key="Note" TargetType="TextBlock">
-            <Setter Property="Foreground" Value="#A5BDD8"/>
+            <Setter Property="Foreground" Value="#C0D1E6"/>
             <Setter Property="FontSize" Value="12"/>
             <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
         </Style>
         <Style x:Key="Help" TargetType="TextBlock">
-            <Setter Property="Foreground" Value="#A5BDD8"/>
+            <Setter Property="Foreground" Value="#C0D1E6"/>
             <Setter Property="FontSize" Value="13"/>
             <Setter Property="TextWrapping" Value="Wrap"/>
         </Style>
@@ -626,9 +626,15 @@
                                     <Border.Background><ImageBrush ImageSource="{Binding Cover}" Stretch="UniformToFill"/></Border.Background>
                                 </Border>
                                 <Border Name="Light" CornerRadius="6" Background="Transparent" BorderBrush="#26FFFFFF" BorderThickness="1"/>
-                                <Border Visibility="{Binding EquippedShown}" HorizontalAlignment="Left" VerticalAlignment="Bottom" Margin="7" Padding="6,2" CornerRadius="4" Background="#E60C121E">
-                                    <TextBlock Text="3D" FontSize="11" FontWeight="Bold" Foreground="#83FFE1"/>
-                                </Border>
+                                <!-- What 3D there is in this game, and the dot of the Setup page when a later capture waits there. -->
+                                <StackPanel Name="Signs" Orientation="Horizontal" HorizontalAlignment="Left" VerticalAlignment="Bottom" Margin="7">
+                                    <Border Name="SignPlate" Padding="6,2" CornerRadius="4" Background="#F20C121E">
+                                        <TextBlock Name="SignWords" Text="{Binding SignText}" FontSize="11" FontWeight="Bold" Foreground="#83FFE1"/>
+                                    </Border>
+                                    <Border Name="SignWaiting" Visibility="Collapsed" Padding="5" Margin="4,0,0,0" CornerRadius="4" Background="#F20C121E">
+                                        <Ellipse Width="7" Height="7" Fill="#FFBC70" VerticalAlignment="Center"/>
+                                    </Border>
+                                </StackPanel>
                                 <Button Name="HideGame" Visibility="Hidden" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,6,6,0" Style="{StaticResource HideGameButton}"
                                         AutomationProperties.Name="{Binding HideLabel}">
                                     <Path Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" StrokeThickness="1.6"
@@ -638,6 +644,17 @@
                         </Grid>
                         <ControlTemplate.Triggers>
                             <DataTrigger Binding="{Binding Eligible}" Value="False"><Setter TargetName="Face" Property="Opacity" Value=".4"/></DataTrigger>
+                            <DataTrigger Binding="{Binding Sign}" Value="None"><Setter TargetName="Signs" Property="Visibility" Value="Collapsed"/></DataTrigger>
+                            <DataTrigger Binding="{Binding Sign}" Value="Untried"><Setter TargetName="SignWords" Property="Foreground" Value="#E1EBF7"/></DataTrigger>
+                            <DataTrigger Binding="{Binding Sign}" Value="TwoEyes">
+                                <Setter TargetName="SignPlate" Property="Background" Value="#65EED1"/>
+                                <Setter TargetName="SignWords" Property="Foreground" Value="#0B2031"/>
+                            </DataTrigger>
+                            <DataTrigger Binding="{Binding Sign}" Value="Update">
+                                <Setter TargetName="SignPlate" Property="Background" Value="#FFBC70"/>
+                                <Setter TargetName="SignWords" Property="Foreground" Value="#2A1A08"/>
+                            </DataTrigger>
+                            <DataTrigger Binding="{Binding Waiting}" Value="True"><Setter TargetName="SignWaiting" Property="Visibility" Value="Visible"/></DataTrigger>
                             <Trigger Property="IsMouseOver" Value="True">
                                 <Setter TargetName="Light" Property="Background" Value="#14FFFFFF"/>
                                 <Setter TargetName="Light" Property="BorderBrush" Value="#8065EED1"/>
@@ -693,22 +710,24 @@
                     <TextBlock FontFamily="Bahnschrift, Segoe UI" FontWeight="SemiBold" FontSize="18" VerticalAlignment="Center">SyPlay<Run Foreground="#64F3D0">3D</Run></TextBlock>
                     <TextBlock Name="ReleaseVersion" Foreground="#BDCCDF" FontSize="12" Margin="10,2,0,0" VerticalAlignment="Center"/>
                 </StackPanel>
-                <Button Name="Lang" Grid.Column="1" Style="{StaticResource Small}" Foreground="#E1EBF7" Margin="0,-4,-8,-4" HorizontalAlignment="Right"/>
+                <Button Name="Lang" Grid.Column="1" Style="{StaticResource Small}" Background="#CC0C121E" Foreground="#E1EBF7" Margin="0,-4,-8,-4" HorizontalAlignment="Right"/>
                 <Grid Grid.Row="1" Margin="0,8,24,10">
                     <Image Name="HeroLogo" MaxWidth="330" MaxHeight="120" HorizontalAlignment="Left" VerticalAlignment="Bottom" RenderOptions.BitmapScalingMode="HighQuality"/>
                     <TextBlock Name="HeroTitle" FontFamily="Bahnschrift, Segoe UI" FontWeight="SemiBold" FontSize="36" LineHeight="38" LineStackingStrategy="BlockLineHeight"
                                TextWrapping="Wrap" TextTrimming="CharacterEllipsis" VerticalAlignment="Bottom" MaxWidth="600" HorizontalAlignment="Left"/>
                 </Grid>
                 <StackPanel Grid.Row="2" Margin="0,0,24,12">
-                    <StackPanel Name="GameLine" Orientation="Horizontal" Margin="0,0,0,7">
-                        <Border Background="#CC0C121E" CornerRadius="4" Padding="8,2" Margin="0,0,9,0">
-                            <TextBlock Name="GameDetail" FontSize="12" FontWeight="SemiBold"/>
-                        </Border>
-                        <TextBlock Name="GameSource" FontSize="13" Foreground="#D3DEEC" VerticalAlignment="Center"/>
+                    <!-- What the game is stays quiet: the state line under it is the one to read. -->
+                    <StackPanel Name="GameLine" Orientation="Horizontal" Margin="1,0,0,8" Background="Transparent" HorizontalAlignment="Left">
+                        <TextBlock Name="GameSource" FontSize="13" Foreground="#C9D6E8"/>
+                        <Border Width="1" Background="#7F93AD" Margin="9,4,9,3"/>
+                        <TextBlock Name="GameDetail" FontSize="13" Foreground="#C9D6E8"/>
                     </StackPanel>
                     <DockPanel>
-                        <Ellipse Name="Lamp" Width="9" Height="9" Fill="#64F3D0" Margin="1,6,10,0" VerticalAlignment="Top"/>
-                        <TextBlock Name="State" TextWrapping="Wrap" Foreground="#F3F8FF" MaxWidth="600" HorizontalAlignment="Left"/>
+                        <Ellipse Name="Lamp" Width="8" Height="8" Fill="#64F3D0" Margin="1,8,9,0" VerticalAlignment="Top"/>
+                        <!-- State: the words, whole. StateLine: how they are drawn; a line in two weights cannot be asked for its text. -->
+                        <TextBlock Name="State" Visibility="Collapsed"/>
+                        <TextBlock Name="StateLine" TextWrapping="Wrap" FontSize="16" Foreground="#F5F8FF" MaxWidth="600" HorizontalAlignment="Left"/>
                     </DockPanel>
                     <ProgressBar Name="CalibrationBar" Height="6" Width="420" HorizontalAlignment="Left" Margin="20,8,0,0" BorderThickness="0"
                                  Foreground="#65EED1" Background="#46607F" Visibility="Collapsed"/>
@@ -885,6 +904,30 @@
                                         <TextBlock Name="BlurText" Style="{StaticResource Help}" Margin="0,2,0,0"/>
                                     </StackPanel>
                                 </DockPanel>
+                            </Border>
+                            <Border Name="ReflectionsPane" Style="{StaticResource Setting}">
+                                <DockPanel>
+                                    <CheckBox Name="ReflectionsOff" DockPanel.Dock="Right" Style="{StaticResource OnOff}" VerticalAlignment="Center" Margin="18,0,2,0"/>
+                                    <StackPanel>
+                                        <TextBlock Name="ReflectionsName" Style="{StaticResource Entry}" TextWrapping="Wrap"/>
+                                        <TextBlock Name="ReflectionsText" Style="{StaticResource Help}" Margin="0,2,0,0"/>
+                                    </StackPanel>
+                                </DockPanel>
+                            </Border>
+                            <Border Name="RefractionsPane" Style="{StaticResource Setting}">
+                                <DockPanel>
+                                    <CheckBox Name="RefractionsOff" DockPanel.Dock="Right" Style="{StaticResource OnOff}" VerticalAlignment="Center" Margin="18,0,2,0"/>
+                                    <StackPanel>
+                                        <TextBlock Name="RefractionsName" Style="{StaticResource Entry}" TextWrapping="Wrap"/>
+                                        <TextBlock Name="RefractionsText" Style="{StaticResource Help}" Margin="0,2,0,0"/>
+                                    </StackPanel>
+                                </DockPanel>
+                            </Border>
+                            <Border Name="AsyncPane" Style="{StaticResource Setting}">
+                                <StackPanel>
+                                    <TextBlock Name="AsyncName" Style="{StaticResource Entry}" TextWrapping="Wrap"/>
+                                    <TextBlock Name="AsyncText" Style="{StaticResource Help}" Margin="0,2,0,0"/>
+                                </StackPanel>
                             </Border>
                             <Border Name="InterpolationPane" Style="{StaticResource Setting}">
                                 <DockPanel>
@@ -1127,13 +1170,13 @@
         </TabControl>
         <!-- The library's own tools, at the end of the row of tabs. -->
         <StackPanel Name="LibraryTools" Grid.Row="1" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Top" Height="40" Margin="0,8,28,0">
-            <TextBlock Name="Store" Foreground="#A5BDD8" FontSize="13" VerticalAlignment="Center" Margin="0,0,14,0"/>
+            <TextBlock Name="Store" Foreground="#C0D1E6" FontSize="13" VerticalAlignment="Center" Margin="0,0,14,0"/>
             <Grid Name="SearchPane" Width="220" VerticalAlignment="Center">
                 <Grid.Style>
                     <Style TargetType="Grid"><Style.Triggers><Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value=".45"/></Trigger></Style.Triggers></Style>
                 </Grid.Style>
                 <TextBox Name="Search" Height="36" Padding="10,0" VerticalContentAlignment="Center"/>
-                <TextBlock Name="SearchHint" VerticalAlignment="Center" Margin="13,0" Foreground="#A5BDD8" IsHitTestVisible="False"/>
+                <TextBlock Name="SearchHint" VerticalAlignment="Center" Margin="13,0" Foreground="#C0D1E6" IsHitTestVisible="False"/>
             </Grid>
             <Button Name="Browse" Style="{StaticResource Quiet}" Margin="10,0,0,0" Height="36" VerticalAlignment="Center"/>
             <Button Name="Tidy" Style="{StaticResource Small}" Margin="4,0,0,0" VerticalAlignment="Center" FocusVisualStyle="{StaticResource Ring}"/>

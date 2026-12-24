@@ -1,4 +1,5 @@
 #include "addon/common.h"
+#include "addon/indirect_hook.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -157,10 +158,33 @@ bool own_views_steps() {
     return told && InterlockedExchange(&told->steps, 0) != 0;
 }
 
-void reframe_own_views(reshade::api::device*) {
-    guarded([] {
+float own_views_weapon(int meshes) {
+    ViewsBlock* const told = g_views.block();
+    if (!told) return 1;
+    InterlockedExchange(&told->weapon_meshes, meshes);
+    return weapon_share(*told);
+}
+
+ViewRoom own_views_room() {
+    const ViewsBlock* const told = g_views.block();
+    if (!told) return {};
+    return {{uint32_t(told->half_width), uint32_t(told->half_height)},
+            {uint32_t(told->given_width), uint32_t(told->given_height)}};
+}
+
+void own_views_filled(int width, int height) {
+    if (ViewsBlock* const told = g_views.block())
+        InterlockedExchange(&told->filled, LONG(views_size(width, height)));
+}
+void own_views_copied(int width, int height) {
+    if (ViewsBlock* const told = g_views.block())
+        InterlockedExchange(&told->copied, LONG(views_size(width, height)));
+}
+
+void reframe_own_views(reshade::api::device* device) {
+    guarded([device] {
         static std::once_flag once;
-        std::call_once(once, [] {
+        std::call_once(once, [device] {
             if (!own_views_mode()) return;
             g_views.create(GetCurrentProcessId());
             const StereoTable table = find_stereo_table(GetModuleHandleW(nullptr));
@@ -170,6 +194,8 @@ void reframe_own_views(reshade::api::device*) {
             if (known & kKnownRectangle && !RectangleHook::install(
                     table.at(StereoTable::kRectangle), g_views.block()))
                 known &= ~kKnownRectangle;
+            if (known & kKnownRectangle && device->get_api() == reshade::api::device_api::d3d12)
+                known |= kKnownFill;
             if (known & kKnownSpacing && !SpacingHook::install(
                     table.at(StereoTable::kSpacing), g_views.block()))
                 known &= ~kKnownSpacing;
@@ -211,6 +237,16 @@ void reframe_own_views(reshade::api::device*) {
             if (MouseHook::install(GetModuleHandleW(nullptr), g_views.block()))
                 say(reshade::log::level::info,
                     "SyPlay3D: the pointer is carried across a window larger than its screen");
+            // Started in a window of a given size, it is to stay there, whatever its own
+            // settings say when it reads them.
+            if (const SIZE asked = asked_window(GetCommandLineW()); asked.cx) {
+                const ResizeSite resize = find_resize_function(GetModuleHandleW(nullptr));
+                MouseHook::keep(resize.function, asked);
+                std::snprintf(text, sizeof text, "SyPlay3D: the window of %ldx%ld it was started with is %s "
+                              "(+%X)", asked.cx, asked.cy, resize.function ? "kept" : "not kept: the game's "
+                              "own function was not recognised", resize.rva);
+                say(reshade::log::level::info, text);
+            }
         });
     });
 }
@@ -221,6 +257,7 @@ void own_views_picture(reshade::api::swapchain* chain, bool) {
         if (!chain->get_back_buffer_count()) return;
         const auto desc = chain->get_device()->get_resource_desc(chain->get_back_buffer(0));
         ProjectionHook::picture(desc.texture.width, desc.texture.height);
+        MouseHook::picture(desc.texture.width, desc.texture.height);
         MouseHook::window(static_cast<HWND>(chain->get_hwnd()));
     });
 }
@@ -243,6 +280,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID closing) {
             sj3d::RectangleHook::remove();
             sj3d::SpacingHook::remove();
             sj3d::MouseHook::remove();
+            sj3d::IndirectHook::remove();
             if (sj3d::own_views_mode()) sj3d::wait_for_calls(200);
         }
         reshade::unregister_addon(module);

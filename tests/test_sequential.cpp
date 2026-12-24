@@ -877,6 +877,23 @@ TEST(sequential_output_presents_and_takes_pairs) {
     CHECK_MSG(s.shown_ms > 1000 && s.shown_ms < 2500, "%g ms shown", s.shown_ms);
 }
 
+// At times Windows serves the program in front before every ordinary priority, 1 to 15: a
+// game that fills the card then kept each copy of ours for a whole picture of its own, and the
+// glasses opened on the other eye's. From 16 on, ours goes first.
+TEST(sequential_output_goes_before_the_program_in_front) {
+    if (no_screen()) return;
+    ComPtr<IDXGIDevice> dxgi;
+    ComPtr<IDXGIAdapter> adapter;
+    DXGI_ADAPTER_DESC card = {};
+    check(test::gpu().device.As(&dxgi), "device");
+    check(dxgi->GetAdapter(&adapter), "card");
+    check(adapter->GetDesc(&card), "card");
+    const TestWindow window;
+    const auto out = output_on(window);
+    CHECK_MSG(out->gpu_priority() == (card.VendorId == 0x8086 ? 7 : 16), "priority %d",
+              out->gpu_priority());
+}
+
 // The engine also reads the game, its window and its keys: whatever the card is busy
 // with, handing a pair over costs it nothing, and it is asked for the next one only once
 // the card is done with this one. Asked earlier, the card would fall further behind.
@@ -1179,7 +1196,35 @@ Ran engine(const std::wstring& arguments) {
 
 bool says(const Ran& ran, const char* words) { return ran.said.find(words) != std::string::npos; }
 
+// The engine on the software renderer, hidden, with the test game that draws `how`.
+Ran engine_with_game(const std::wstring& how) {
+    wchar_t self[MAX_PATH];
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    std::wstring line = L"\"" + (std::filesystem::path(self).parent_path() / L"sj3d_source.exe").wstring() +
+                        L"\" --warp --size 480x270 --fps 20 --seconds 9 " + how;
+    STARTUPINFOW start = {sizeof start};
+    PROCESS_INFORMATION game = {};
+    if (!CreateProcessW(nullptr, line.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr,
+                        &start, &game)) return {};
+    Ran ran = engine(L"--session sj3d_source.exe --signal anaglyph --warp --test-session --autocalibrate --wait 8");
+    TerminateProcess(game.hProcess, 0);
+    CloseHandle(game.hProcess);
+    CloseHandle(game.hThread);
+    return ran;
+}
+
 }  // namespace
+
+// A game that draws its own two views sends them without depth: nothing is missing, and
+// nothing is said to be. The same game, one view and no depth: said, as before.
+TEST(engine_two_views_are_not_told_they_miss_depth) {
+    const Ran one = engine_with_game(L"--no-depth");
+    CHECK_MSG(says(one, "SYPLAY CONNECTED") && says(one, "SYPLAY CALIBRATION WAIT") &&
+              says(one, "SYPLAY CALIBRATION NO_DEPTH"), "%lu: %s", one.code, one.said.c_str());
+    const Ran two = engine_with_game(L"--no-depth -emulatestereo");
+    CHECK_MSG(says(two, "SYPLAY CONNECTED") && says(two, "SYPLAY VIEWS ARGUMENT yes") &&
+              !says(two, "SYPLAY CALIBRATION"), "%lu: %s", two.code, two.said.c_str());
+}
 
 TEST(sequential_engine_refuses_without_the_glasses_clock) {
     const Ran ran = engine(L"--signal sequential");

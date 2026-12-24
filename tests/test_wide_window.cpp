@@ -1,9 +1,12 @@
+#include <thread>
+
 #include <windows.h>
 #include <windowsx.h>
 
 #include "bridge/own_views.h"
 #include "bridge/wide_window.h"
 #include "check.h"
+#include "fake_resize.h"
 
 using namespace sj3d;
 
@@ -103,6 +106,72 @@ TEST(wide_window_rewrites_pointer_messages) {
     CHECK(plain.lParam == MAKELPARAM(100, 50));
 }
 
+// What the launcher asks of the game, in Unreal's words; nothing less makes a window to keep.
+TEST(wide_window_reads_the_window_asked) {
+    const auto is = [](const wchar_t* line, long w, long h) {
+        const SIZE s = asked_window(line);
+        return s.cx == w && s.cy == h;
+    };
+    CHECK(is(L"\"C:\\A game\\G.exe\" -emulatestereo -windowed -ResX=5120 -ResY=2880 -ForceRes", 5120, 2880));
+    CHECK(is(L"G.exe -forceres -RESX=3840 \"-resy=2160\" -Windowed", 3840, 2160));
+    CHECK(is(L"G.exe -emulatestereo -ResX=5120 -ResY=2880 -ForceRes", 0, 0));
+    CHECK(is(L"G.exe -windowed -ResX=5120 -ResY=2880", 0, 0));
+    CHECK(is(L"G.exe -windowed -ResX=5120 -ForceRes", 0, 0));
+    CHECK(is(L"G.exe -windowed -ResX=x -ResY=2880 -ForceRes", 0, 0));
+    CHECK(is(L"G.exe -windowed -NoResX=5120 -ResY=2880 -ForceRes", 0, 0));
+    CHECK(is(L"G.exe -windowed -ResX=512000 -ResY=2880 -ForceRes", 0, 0) && is(nullptr, 0, 0));
+}
+
+// S.T.A.L.K.E.R. 2, 23 December 2026: started in 5120 x 2880, back to its full screen of
+// 2560 x 1440 five seconds later. Asked again, not fought with.
+TEST(wide_window_asks_again_for_the_window_it_was_started_with) {
+    WindowKeeper keeper;
+    const SIZE asked{5120, 2880}, own{2560, 1440}, none{};
+    CHECK(!keeper.look(own, 1));                 // nothing asked: nothing kept
+    keeper.restart(asked);
+    uint64_t t = 1000;
+    const auto run = [&](SIZE seen, uint64_t ms) {
+        int times = 0;
+        for (const uint64_t end = t + ms; t < end; t += 10) times += keeper.look(seen, t);
+        return times;
+    };
+    CHECK(run(asked, 5000) == 0 && run(none, 3000) == 0);
+    CHECK(run(own, 900) == 0 && run(own, 200) == 1);         // a second, then at once
+    CHECK(run(asked, 60000) == 0);                           // done as told
+    CHECK(run(own, 500) == 0 && run(asked, 100) == 0 && run(own, 900) == 0);   // on its way
+    CHECK(run(asked, 20000) == 0);
+    // It does not listen: a few times, some seconds apart, then left alone.
+    CHECK(run(own, 4500) == 1 && run(own, 60000) == WindowKeeper::kInARow - 1);
+    // Right for a moment only is not enough to begin again; for long, it is.
+    CHECK(run(asked, 5000) == 0 && run(own, 60000) == 0);
+    CHECK(run(asked, 11000) == 0 && run(own, 2000) == 1);
+    // And never for ever.
+    int times = 0;
+    for (int i = 0; i < 100; ++i) times += run(own, 2000), times += run(asked, 12000);
+    CHECK_MSG(times == WindowKeeper::kInAll - 6, "%d", times);
+}
+
+// The same game, a few seconds later: its settings say full screen, and it goes there by
+// itself. Windows then gives it a window of the screen's size and stretches its picture, which
+// stays as large as asked: the menus are laid out for 5120, and the pointer goes to 2560.
+TEST(wide_window_sees_a_full_screen_behind_a_picture_of_the_right_size) {
+    const SIZE picture{5120, 2880};
+    const auto seen = [&](const WindowSpan& window) {
+        const SIZE s = shown_size(picture, window);
+        return s.cx * 10000 + s.cy;
+    };
+    CHECK(seen(span_of(0, 0, 2560, 1440, 0, 0, 2560, 1440)) == 25601440);
+    CHECK(seen(span_of(2560, 0, 2560, 1440, 2560, 0, 2560, 1440)) == 25601440);
+    // In its window, wherever that is; on its way, out of sight, or gone: as the picture is.
+    for (const WindowSpan& window : {span_of(0, 0, 2560, 1440, 0, 0, 5120, 2880), WindowSpan{},
+                                     span_of(0, 0, 2560, 1440, -1280, -720, 5120, 2880),
+                                     span_of(0, 0, 2560, 1440, 100, 100, 1600, 900),
+                                     span_of(0, 0, 2560, 1440, 0, 0, 0, 0)})
+        CHECK(seen(window) == 51202880);
+    // On a screen as large as the picture there is nothing to put right.
+    CHECK(seen(span_of(0, 0, 5120, 2880, 0, 0, 5120, 2880)) == 51202880);
+}
+
 // This very program plays the game: its own entries for Windows' pointer functions
 // are replaced, its window is twice its screen, and it reads its pointer as a game does.
 TEST(wide_window_carries_the_pointer_of_a_game) {
@@ -168,6 +237,35 @@ TEST(wide_window_carries_the_pointer_of_a_game) {
         carried = seen.x != before.x || seen.y != before.y;
     }
     CHECK(still && !carried);
+
+    // Back to a size of its own, the game is asked for the one it was started with, by its
+    // own function, on the thread that reads the window's messages and on no other.
+    fake_resize::wanted = {};
+    MouseHook::keep(reinterpret_cast<void*>(&fake_resize::request), {long(2 * width), long(2 * height)});
+    MouseHook::picture(uint32_t(width), uint32_t(height));
+    const auto read_messages = [&](DWORD ms) {
+        for (const ULONGLONG end = GetTickCount64() + ms; GetTickCount64() < end; Sleep(5))
+            PeekMessageW(&message, nullptr, WM_APP + 9, WM_APP + 9, PM_REMOVE);
+    };
+    std::thread([&] { read_messages(1200); }).join();
+    CHECK(!fake_resize::wanted.times);
+    read_messages(1200);
+    CHECK(fake_resize::wanted.times == 1 && fake_resize::wanted.width == 2 * width &&
+          fake_resize::wanted.height == 2 * height && fake_resize::wanted.how == 2 && told.window_again == 1);
+    MouseHook::picture(uint32_t(2 * width), uint32_t(2 * height));
+    // Its picture is right again, but its window is still its screen's size: a full screen.
+    MouseHook::keep(reinterpret_cast<void*>(&fake_resize::request), {long(2 * width), long(2 * height)});
+    read_messages(1200);
+    CHECK(fake_resize::wanted.times == 2 && fake_resize::wanted.width == 2 * width &&
+          fake_resize::wanted.how == 2 && told.window_again == 2);
+    // In the window it was started with, it is left alone, and a click goes where it is made.
+    SetWindowPos(window, nullptr, left, top, 2 * width, 2 * height, SWP_NOZORDER | SWP_NOACTIVATE);
+    MouseHook::keep(reinterpret_cast<void*>(&fake_resize::request), {long(2 * width), long(2 * height)});
+    read_messages(1200);
+    CHECK(fake_resize::wanted.times == 2 && told.window_again == 2);
+    PostMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(width / 2 + 100, height / 2 + 50));
+    CHECK(PeekMessageW(&message, window, WM_LBUTTONDOWN, WM_LBUTTONDOWN, PM_REMOVE));
+    CHECK(GET_X_LPARAM(message.lParam) == 201 && GET_Y_LPARAM(message.lParam) == 101);
 
     // Gone: the program's own entries are Windows' again.
     SetWindowPos(window, nullptr, left, top, 2 * width, 2 * height, SWP_NOZORDER | SWP_NOACTIVATE);
